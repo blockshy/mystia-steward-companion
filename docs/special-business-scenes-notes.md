@@ -1,6 +1,6 @@
 # 特殊经营游戏规则
 
-更新日期：2026-08-19
+更新日期：2026-11-07
 
 本文只记录已由游戏元数据、BepInEx #783 interop、IDA/Hex-Rays 和实机日志确认的特殊经营原生规则。Mod 如何选择和执行方案见[特殊经营实现](special-business-implementation.md)，验证状态与复测清单见[特殊经营验证](special-business-validation.md)。不得把 Mod 的保守策略写成游戏原生门槛。
 
@@ -37,10 +37,12 @@ HUD 目标不是订单 identity，也不直接写入普通 `RecommendationState`
 
 相关数据类型为 `GameData.Profile.DLC2_KoishiBossData`。
 
-- 第一阶段按普客料理和酒水的喜好 Tag 总命中数改判：`0 -> Exbad`、`1 -> Bad`、`2 -> Normal`、`>= 3 -> Good`；达到 `Good` 增加挑战分。
+- 第一阶段按普客料理和酒水的喜好 Tag 总命中数改判，料理流行喜爱 Tag 不计入：`0 -> Exbad`、`1 -> Bad`、`2 -> Normal`、`>= 3 -> Good`；达到 `Good` 增加挑战分。该回调忽略传入的基础评价，不能套用精确 ID 订单的普通公式。
 - 第二阶段只有原始评价为 `ExGood` 时继续检查当前轮换料理 Tag，再按运行时数据计分。
 - 第三阶段分身接受传入的 `Normal`、`Good` 或 `ExGood`。命中当前目标 Tag 时改为 `ExGood`，未命中时改为 `Normal`；“原生必须 ExGood”是不正确的结论。
 - 古明地恋本体的数据包含护盾、揭示的正面/厌恶料理 Tag、酒水 Tag、投食目标分和等级效果数组。数值来自当前运行时资产，不在代码或文档中写死。
+- 本体护盾阶段检查料理揭示喜好数减厌恶数是否至少为揭示喜好数量减一，并要求揭示的酒水 Tag 全部满足；护盾恢复期与破防期分别处理。
+- 本体破防后的实际投食分是 `levelToDamageDic[料理等级] + levelToDamageDic[酒水等级]`，累加到当前投食进度。评价另按等级合计 `>=8` 为完美、`>=5` 为满意、其余为普通；该分支没有喜恶扣投食分、售价兜底或把分数限制为七分的规则。原生回调 RVA 为 `0x75D310`。
 - `guestId=2006` 不能单独区分本体与分身；分身具有 `GhostInChallenge` spawn type，本体还需要阶段、订单形态和 controller 证据。
 
 ## 幽幽子挑战与重修
@@ -60,14 +62,14 @@ HUD 目标不是订单 identity，也不直接写入普通 `RecommendationState`
 | `>= 8` | `ExGood` |
 | `>= 5` | `Good` |
 | `>= 2` | `Normal` |
-| `< 2` | 不进入上述评价档 |
+| `< 2` | 原生 `Null=5`，不进入上述评价档 |
 
 ### 重修版第三阶段
 
 `Challenge_Yuyuko` 存在两种不同订单语义：
 
 - `SpecialOrder` 使用标准 Tag 点单评价：料理/酒水点单建立基础 `Normal=2`，再按最终完整 Tag 中额外喜好/厌恶调整。
-- 精确料理/酒水 `NormalOrder` 先由原料理和原酒水匹配建立 `Normal=2`，后续只统计实际生效的厨具、价格、大份以及相对原配方新增的 modifier Tag；原料理基础 Tag 不能重复计分。
+- 精确料理/酒水 `NormalOrder` 先由原料理和原酒水匹配建立 `Normal=2`；存在 modifier 时，最终新增 Tag 任一命中喜好则为 `Good=3`。厨具、价格、大份及加料必须按最终差集判断，原料理基础 Tag 不能重复计分，多个新增喜好也不在此基础路径累加为完美。
 
 结果路径保留传入评价：`Good` / `ExGood` 按运行时配置推进，`Normal` 清理订单但不推进，负面评价可能触发厨具锁定等处罚。具体数值不写死。
 

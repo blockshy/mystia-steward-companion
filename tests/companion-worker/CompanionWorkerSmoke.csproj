@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 真实父子进程与协议故障测试，仅运行合成纯数据，不连接游戏或修改安装目录。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 真宿主A/B有自己的显式引用项目，不能被此协议专项的递归默认Compile吸入。 -->
+    <Compile Remove="benchmark/**/*.cs" />
+    <ProjectReference Include="../../modules/companion-worker/MystiaStewardCompanion.Worker.csproj" />
+    <ProjectReference Include="../../modules/companion-business/MystiaStewardCompanion.Business.csproj" />
+  </ItemGroup>
+</Project>

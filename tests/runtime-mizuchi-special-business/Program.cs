@@ -703,7 +703,8 @@ static string FindRepositoryRoot()
 
 static void AssertContains(string value, string fragment, string message)
 {
-    if (!value.Contains(fragment, StringComparison.Ordinal))
+    // Git 工作区可使用 CRLF；源码契约只约束内容及顺序，不应因平台换行误报缺少调用。
+    if (!value.Replace("\r\n", "\n").Contains(fragment.Replace("\r\n", "\n"), StringComparison.Ordinal))
     {
         throw new InvalidOperationException($"{message} Missing: {fragment}");
     }
@@ -711,7 +712,8 @@ static void AssertContains(string value, string fragment, string message)
 
 static void AssertNotContains(string value, string fragment, string message)
 {
-    if (value.Contains(fragment, StringComparison.Ordinal))
+    // 禁止项采用同样的归一规则，不能让多行危险调用借 CRLF 绕过反向断言。
+    if (value.Replace("\r\n", "\n").Contains(fragment.Replace("\r\n", "\n"), StringComparison.Ordinal))
     {
         throw new InvalidOperationException($"{message} Unexpected: {fragment}");
     }

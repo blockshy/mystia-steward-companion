@@ -4,7 +4,7 @@ import { verifyProjectionCache } from './projection-cache.mjs';
 import { verifyPageCache } from './page-cache.mjs';
 
 // 本夹具直接比较生产缓存与无缓存求解的完整 JSON，不维护另一套候选算法。
-// 每个场景使用独立上下文标记保证首请求真正未命中，再检查仅另一侧标签变化可复用。
+// 每个场景使用独立上下文标记保证首请求真正未命中，再检查已核实的等价变化与真实依赖边界。
 const ingredient = (id, name, tags) => ({ id, name, tags, price: id, level: 1, description: '', type: '', dlc: 0, from: {} });
 const ingredients = [ingredient(1, '基础豆腐', ['素']), ingredient(2, '蘑菇', ['鲜']), ingredient(3, '蜂蜜', ['甜'])];
 const recipes = [
@@ -28,8 +28,9 @@ const basis = {
 };
 const requests = [];
 const scenarios = [];
-function addScenario(label, kind, change, hit, different = false) {
+function addScenario(label, kind, change, hit, different = false, prepare = () => {}) {
   const original = structuredClone(basis);
+  prepare(original);
   original.context.candidateCacheTestCase = label;
   const changed = structuredClone(original);
   change(changed);
@@ -59,11 +60,35 @@ addScenario('food-exclusion', 'food', value => { value.context.excludedIngredien
 addScenario('beverage-exclusion', 'beverage', value => { value.context.excludedBeverageIds = [21]; }, false, true);
 addScenario('food-catalog', 'food', value => { value.data.recipes[0].price = 100; }, false, true);
 addScenario('beverage-catalog', 'beverage', value => { value.data.beverages[0].price = 100; }, false, true);
-// 本次只排除另一侧顶层标签，不顺便合并其它看似无关的输入，防止缓存契约无意扩大。
-addScenario('food-keeps-beverage-stock', 'food', value => { value.context.ownedBeverageQty[21] = 1; }, false);
+// 完整食品链不读取酒水数量，且食材数量仅产生max(0,5-quantity)压力；真实context不改。
+// 这里完整比较候选、条件和材料目录，不能只验证最终首项或靠命中计数掩盖输出差异。
+addScenario('food-ignores-beverage-stock', 'food', value => { value.context.ownedBeverageQty[21] = 1; }, true);
+for (const quantity of [98, 5, -1]) addScenario(`food-pressure-99-to-${quantity}`, 'food',
+  value => { value.context.ownedIngredientQty[2] = quantity; }, true, false,
+  value => { value.context.ownedIngredientQty[2] = 99; });
+for (const quantity of [4, 0]) addScenario(`food-pressure-99-to-${quantity}`, 'food',
+  value => { value.context.ownedIngredientQty[2] = quantity; }, false, true,
+  value => { value.context.ownedIngredientQty[2] = 99; });
+addScenario('food-pressure-missing', 'food', value => { delete value.context.ownedIngredientQty[2]; }, false, true,
+  value => { value.context.ownedIngredientQty[2] = 99; });
+addScenario('food-pressure-nonnumeric', 'food', value => { value.context.ownedIngredientQty[2] = '99'; }, false, true,
+  value => { value.context.ownedIngredientQty[2] = 99; });
 addScenario('beverage-keeps-food-target', 'beverage', value => {
   value.demand.specialFoodTarget = { enforcement: 'require', match: 'any', tags: ['鲜'] };
 }, false);
+// 完整流行事实与可用性都属于候选缓存输入。任一侧变化必须与无缓存重算一致，
+// 不能只把旧 scalar 字段纳入键，或把读取失败的 false 当成有效空列表。
+const fullPopularity = { popularityTagsAvailable: true, popularFoodTags: [], popularHateFoodTags: [],
+  popularBeverageTags: [], popularHateBeverageTags: [] };
+for (const kind of ['food', 'beverage']) {
+  for (const field of ['popularFoodTags', 'popularHateFoodTags', 'popularBeverageTags', 'popularHateBeverageTags']) {
+    addScenario(`${kind}-${field}`, kind, value => { value.context[field] = [field.includes('Beverage') ? '水果' : '鲜']; },
+      false, kind === 'food' ? field.includes('Food') : field.includes('Beverage'),
+      value => Object.assign(value.context, structuredClone(fullPopularity)));
+  }
+  addScenario(`${kind}-popularity-unavailable`, kind, value => { value.context.popularityTagsAvailable = false; }, false, true,
+    value => Object.assign(value.context, structuredClone(fullPopularity)));
+}
 for (const kind of ['food', 'beverage']) requests.push({ operation: 'candidate-ownership',
   args: { ...structuredClone(basis), kind, options: kind === 'food' ? { requiredExtraIngredientIds: [2] } : {} } });
 

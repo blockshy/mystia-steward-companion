@@ -1,11 +1,13 @@
 # 日志与诊断
 
-更新日期：2026-11-07
+更新日期：2026-11-08
 
 本文说明聚合日志、运行时诊断、BepInEx 控制台和诊断包的职责。运行时数据本身如何采集见
 [运行时数据提供器](runtime-provider.md)，本地 API 的认证和暴露范围见 [本地 API](local-api.md)。
 
 ## 总原则
+
+推荐进程隔离后，`Worker process window` 单独记录worker的分配、GC、计算时间与IPC字节，每五秒保留汇总及首条/最慢/末条三个有界样本，换epoch或关闭时排出余量。游戏侧后台阶段的 `allocatedBytes` 仍仅覆盖同步调度线程，不包含异步管道读写或HTTP线程的全部分配；不得用它冒充游戏进程总量，也不得把worker回收解释为游戏CLR暂停。两侧以输入版本、epoch及请求序号关联，详情见[计算进程](recommendation-worker.md)。
 
 可观测性只能观察和解释业务行为，不能成为业务行为的输入。日志、诊断采样、导出失败或控制台窗口异常都不
 得改变推荐、自动化、任务、游戏 UI 或本地 API 的正常响应。
@@ -30,13 +32,13 @@ BepInEx 日志源中的 Mod、自动化和运行时消息，并写为带时间�
 滚动和清理只管理聚合日志自己的命名空间，不截断、不移动、不删除 BepInEx `LogOutput.log`、
 Unity Player 日志或其他 Mod 的文件。
 
-每次写入都在服务锁内重新确认当前路径健康状态。若用户或外部程序移动/删除活动文件，下一条日志会恢复到
+后台消费者每次写入都在服务锁内重新确认当前路径健康状态。若用户或外部程序移动/删除活动文件，下一条日志会恢复到
 新的有效段，并重置与旧文件相关的去重签名。实现不依赖文件 watcher 或高频轮询，也不为“等待日志”预建空
 文件。
 
 ### 主线程性能窗口
 
-性能窗口和逐帧关联在主线程冻结为不可变字符串后，通过 `AppendDeferredSection` 交给单个后台消费者。提交不取得写盘锁、不等待 Flush；队列上限为128段和2MiB字符串预算，满时丢弃新增诊断并累计 `droppedSections`，不影响游戏。后台按提交时刻写入完整段落，保持轮换和写入器恢复规则；关闭或重配日志时排空旧代记录，迟到的旧记录不得写入新文件。普通事件及自动化日志仍沿用原同步路径。写盘耗时只表示相关证据，不能仅凭一个窗口推断所有帧卡顿均来自日志。
+性能窗口、普通段落、自动化和 BepInEx 监听事件统一交给单个后台消费者。调用线程冻结文本、时间、原线程号及订单上下文，队列不保存 Unity 对象或可变事件参数。提交不取得写盘锁、不等待 Flush；每次启用拥有独立的128条/2MiB托管文本预算，容量不足或单条超限时整条拒绝，并分类型累计损失摘要及最大超限大小。后台按生产时间写入完整段落，保持轮换和写入器恢复规则；关闭或重配日志时停止准入并排空旧会话，迟到记录不得写入新文件。HTTP 诊断导出通过 `FlushPending` 等待已提交记录，游戏每帧和动作入口不得调用该方法。写入失败不重放结果未知的原记录；损失摘要失败时保留计数，等待后续记录或显式排空再尝试，避免坏盘无限重试。日志仍为尽力记录，不能凭单一窗口断言所有卡顿均来自写盘。
 
 开启现有聚合日志后，`StewardOverlayController` 将阶段耗时汇总到同一目录的
 `BepInEx/config/MystiaStewardCompanion/aggregate-mod.log` 及其轮转段。查找 channel `performance`
@@ -63,17 +65,37 @@ Unity Player 日志或其他 Mod 的文件。
 `action.rare.complete`、`action.normal.complete` 分别记录整个运行时动作服务调用，**包含服务内部执行
 门禁、反射与原生调用，不能解释为纯原生函数耗时**。`action.refresh.rare` / `action.refresh.normal`
 单独记录动作后原有强制经营刷新；失败或等待结果仍按原条件刷新。队列代次与权限检查未因此省略。
-阶段键最多 96 个，以容纳全扩展窗口和新增子阶段，同时保留固定容量上限。
+阶段键最多 192 个，超限观测单独计数，不能静默遗漏后添加的固定子阶段。
 
 普客动作进一步记录 `action.normal.lookup`（查单）、`beverage`（送酒）、`delivery`（送料理）、
 `collect`（取出已完成料理）、`cook`（开锅）和 `settle`（评价及原有收尾）；
-`action.normal.requestLog`、`action.log` 分离现有同步日志调用。座位高亮首次创建记录
+`action.normal.requestLog`、`action.log` 记录调用线程的诊断准备与入队成本；怪诞请求另以
+`action.wacky.requestLog.context`、`format`、`enqueue` 区分原上下文读取、格式化与提交。
+这些范围不包含后台磁盘写入，比较旧日志时应核对版本。座位高亮首次创建记录
 `ui.seat.whiteSprite` 总段及 `textureCreate`、`pixelFill`、`textureUpload`、`spriteGeometry` 子段。
 这些固定键只包装既有调用，不预热原生动作、不新增像素写入或日志，不改变对象销毁及每帧身份守卫。
 作用域按主线程和 Controller 所有权绑定；日志关闭、窗口销毁或替换后旧作用域不再回写。
 
-`MSC-FRAME-STALL v1` 在相同日志中补充逐帧关联，每五秒至多保留八个不小于 **33.333ms**
-的最慢相邻 Update 间隔，并统计不小于 16.667/33.333/50ms 的次数及未保留样本数。
+每个经营代次另保留首普通动作、首稀客准备和首收菜的固定键
+`action.first.normalComplete`、`action.first.rarePrepare`、`action.first.collect`。
+稀客准备补充 `action.rare.requestLog/lookup/cook`，精确捕获候选分别记录
+`action.lookup.normalCandidates/rareCandidates`；收菜链记录
+`action.collect.reacquire/deliver/cleanup/evaluate` 与完整送达提交 `action.delivery.commit`。
+`action.lookup.normalLive/rareLive` 保留精确候选的实时验证成本；
+`action.reflection.singleton/resolve/invoke` 区分单例定位、既有元数据解析和实际反射调用。
+Invoke 的时间仍包含托管封送、可能的冷初始化和原生函数，不能直接称为 JIT 或纯原生耗时。
+这些范围可能嵌套，窗口最大值也未必属于同一次动作，不能相加或相减推算未测量成本，更不能仅凭首次较慢断言 JIT。
+
+怪诞请求以封闭的不可变事实入队：只允许字符串、整数、布尔值和已复制的标签/ID集合。
+文本格式化发生在消费者，禁止保存 Unity 对象、可变请求或延迟读取游戏字段的委托。
+同 trace/事件的完全相同执行事实可合并，保留表最多 64 项、128 KiB，独立于既有
+128 条/2 MiB 排队上限；每 25 次或后续事件触发的 30 秒边界输出摘要，导出和关闭排空残留次数与 first/last 时间。
+字段改变立即完整记录，错误/终态不使用重复键。经营代次、生命周期、原点单ID、目标、执行模式和配置仍完整保留；
+进度/倒计时继续由特殊经营上下文和调度窗口报告，不在每份请求中重复渲染整段动态 Status。
+文件恢复后首份事实重新完整输出，不能只留下缺少原文的重复摘要。
+
+`MSC-FRAME-STALL v3` 在相同日志中补充逐帧关联，每五秒至多保留八个不小于 **33.333ms**
+的最慢相邻 Update 间隔，并统计不小于 6/8/12/16/16.667/33.333/50ms 的次数及未保留样本数。
 每条样本把该间隔与**前一帧**完整 Mod Update、LateUpdate、最慢业务阶段、这两段 Mod 范围的
 主线程 CLR 分配量以及两次入口间 CLR GC 代次计数差关联。未调用 LateUpdate 时明确记录调用数为零；
 暂停、换场、经营代次变化和日志重启均丢弃旧关联。样本通过 `ageMs` 与日志头时刻对应，不把五秒窗口内
@@ -203,6 +225,20 @@ UI 目标发布的原子锁内执行目标与权限状态转换，并保存本�
 
 ## 维护规则
 
+### 新订单与卡顿关联
+
+聚合日志启用时，后台业务窗口额外记录单调计算序号、输入版本、经营代次、特殊阶段及首次观察到的订单身份。每窗最多保留16条到单样本和8条计算样本，身份去重表最多64项；超过上限、停用时放弃的残窗及身份淘汰均单独计数。这里的“到单”是后台首次看到该精确生命周期，不能替代游戏原生生成时间。`replacedInputReferences` 只表示输入引用变化，不能直接认定具体缓存失效原因。
+
+推荐计量按固定阶段区分缓存键编码、Beam搜索、候选物化、缓存编码/解码、配对和结果投影。缓存事件分别统计稀客结果、完整料理、普客结果、普客料理短名单、酒水和页面的命中、未命中、存储、淘汰、容量拒绝及失效。每个保留的计算样本附带自己的阶段和缓存计数，不能用五秒窗口内不同调用的最大值拼成一次计算。阶段可能嵌套，分配与耗时不能跨层求和；累计分配不是存活内存。
+
+主线程阶段保持192个固定键的上限并报告溢出。帧关联窗口保留8条较慢样本、4条16.667–33.333ms代表样本及4条更小的伴CLR回收样本；另外为[6,8)、[8,12)、[12,16)、[16,16.667)ms各保留2条代表，使无GC的小幅掉帧也可观察。所有类别均报告省略数量；暂停、经营切换清空未输出窗口时记录丢弃区间数。样本仍是Update入口间隔与本Mod同步范围的关联，不是GPU帧率测量，也不覆盖全部Harmony回调。
+
+`orderObservation` 仅记录主线程采集后首次观察到的订单，按经营代次、普客/稀客种类和精确生命周期去重，不以客名认单，也不是原生Push时间。每窗保留最近32条事件、128项有界去重身份，并报告事件省略与身份淘汰数量；附近2秒内另保留8条帧样本，字段包含观察序号、生命周期、trace及观察后的时间差。稳定逐帧路径只写固定数组和数值，不生成字符串或同步I/O。提交后事实采集新增 `action.refresh.committedFacts` 和 `action.refresh.inventory`，二者嵌套不能相加。
+
+进程CLR回收计数变化时触发.NET 6 `GCMemoryInfo`采样，记录最近完成collection的索引、代数、并发/压缩属性和最多两个暂停阶段。完成信息晚于计数更新时使用有上限的限频重查，不能在每个稳定帧无条件查询。索引跳跃、信息尚未完成、重查耗尽或运行时不支持均明确标记。这些暂停数据属于整个CoreCLR进程，不是本Mod独占，更不等于样本帧全部耗时；多次回收发生在两个观测之间时不能还原所有暂停。该数据也不覆盖游戏IL2CPP原生回收器。
+
+视觉与原生动作增加首次字体/外壳/卡片布局、厨具反射/网格/材质、遮罩绘制/读回/上传以及配方读取、料理结果建立、扣料和开锅回调的固定阶段计时。采样只累加有界托管数值，窗口文本沿现有异步聚合队列写入；不为每个候选、每帧或完整输入JSON新增日志。关闭诊断后不绑定推荐计时接收器，不能影响业务内容或执行许可。
+
 - 新诊断项先定义容量、去重、清理和生命周期，再接入日志或 ZIP。
 - 不在持有游戏视觉状态锁或 Unity 容器遍历期间做文件 I/O。
 - 不记录连接 Token、完整授权头或其他秘密。
@@ -217,6 +253,7 @@ UI 目标发布的原子锁内执行目标与权限状态转换，并保存本�
 dotnet run --project tests/aggregate-mod-log-lifecycle/AggregateModLogLifecycleSmoke.csproj -c Release
 dotnet run --project tests/local-api-method-matrix/LocalApiMethodMatrixSmoke.csproj -c Release
 dotnet run --project tests/runtime-performance-diagnostics/RuntimePerformanceDiagnosticsSmoke.csproj -c Release
+dotnet run --project tests/recommendation-diagnostics/RecommendationDiagnosticsSmoke.csproj -c Release
 ```
 
 控制台与前端：

@@ -8,6 +8,8 @@
   </PropertyGroup>
   <!-- 执行正式服务、视觉资源及布局实现；仅游戏对象/Unity 引擎边界替换为可观测替身。 -->
   <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeVisualWorkBudget.cs" Link="RuntimeVisualWorkBudget.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="RuntimePerformanceDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerHighlightService.cs" Link="RuntimeCookerHighlightService.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerColorBlocks.cs" Link="RuntimeCookerColorBlocks.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerAlphaMask.cs" Link="RuntimeCookerAlphaMask.cs" />

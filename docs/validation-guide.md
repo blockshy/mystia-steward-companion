@@ -12,6 +12,7 @@
 | Windows便携分发/存储 | [分层验证](#独立-windows-客户端验证)：清单与双 ZIP、打包事务、生产 Win32 存储、最终程序首次初始化分别验证 |
 | Android平台 | 平台Dart测试 + 双ABI Release编译；正式升级还需正确签名与设备测试 |
 | C#业务 | corepack pnpm audit:business；冻结oracle差分、模拟订单/租约/场景边界 |
+| 计算进程 | audit:business中的真实子进程协议与宿主epoch回归；完整目录另跑tests/companion-worker/full-catalog.mjs，比对相同输入的全部输出，保留传输和两侧分配口径 |
 | 完整包/更新 | Node/C#/Rust共同manifest负例、updater测试、隔离安装/故障回退、路径/链接拒绝 |
 | Mod | Release构建，真实.NET6宿主；按变化补现有runtime smoke |
 | Mod数据布局/旧版升级 | [迁移验证](#mod-布局与旧版升级验证)：真实 ConfigFile 绑定、清理证据、公开旧包与实际新包的隔离升级 |
@@ -62,6 +63,16 @@ corepack pnpm audit:business
 Widget截图可设置 `MYSTIA_UI_FONT` 为本机中文字体文件、`MYSTIA_UI_EVIDENCE` 为临时输出目录；字体仅用于本机审阅，不打包。截图之外仍需断言命令次数、权限、焦点、滚动与状态边界。
 
 `audit:business` 还包含真实 DTO 的同次采集复用测试及聚合日志写入/轮换测试。人工大目录可用 `node tests/csharp-business-orders/benchmark.mjs --write-fixture` 准备，再运行 `node tests/csharp-business-orders/arrival-cache.mjs` 与 `dotnet tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll --load-stream --client-poll`。前者区分相同需求复用、无关客人变化和库存重算，后者在连续250/500ms输入中以750ms读取实际宿主；记录采样到的当前版本，不能据此声称测得Unity帧率。
+
+推荐搜索变更还运行 `tests/recommendation-pair-search`、`tests/native-evaluation` 和 `tests/runtime-koishi-rules`。分别验证精确 Top-K 对完整排序、已核实的原生评分与托管规则生命周期、实际字典读取器的完整性及异常撤销。旧 TypeScript 参考保持冻结；发生明确评分修正时，用独立原生期望适配对应入口，其余完整候选和 JSON 字段仍逐项比较，不允许把所有差异统称“预期变化”。
+
+`tests/recommendation-full-catalog` 允许以本机导出的完整运行时目录对冻结旧 DLL 和当前 DLL 使用同一个隔离宿主。游戏目录、资产和存档不提交测试仓；记录目录来源、完整性、输入及程序集摘要，逐场景保存结果、差异类别及独立原生校验。冷热缓存、库存/预算/偏好变更分开测量，正式性能在没有并行构建时多轮串行运行。累计托管分配、求解墙钟时间与游戏帧耗时分别表述。
+
+怪诞三阶段语义缓存与精确原点单过滤由 `tests/csharp-business-orders/wacky-phase-three-cache.mjs` 纳入默认门禁，覆盖身份重绑、重复ID、线索/映射/预算/资源失效。完整目录补充使用 `tests/recommendation-full-catalog/wacky-phase3.mjs`，要求提供显式旧新DLL和本机日志字段文件，逐项比较完整输出并独立检查目标标签、原点单、破盾条件及资源；日志没有提供的库存、预算和酒水必须标为构造数据。
+
+`tests/csharp-business-orders/food-cache-retention.mjs` 以32份旧最终投影填满真实缓存，再验证完整料理压缩驻留、冷/热可变树隔离、等价扣料、超容量拒绝与清空计数；`candidate-cache.mjs` 对比无缓存完整候选，区分酒水数量和食材零压力区间的等价变化，以及低库存、缺失字段、非数值、喜好、排除和规则变化。缓存节约不以缩减候选数量为代价。
+
+日志隔离宿主链接真实聚合服务，验证普通段落、自动化和监听事件在底层 Flush 已阻塞时仍可返回，另覆盖关闭/重配、已准入生产者、调用线程冻结、容量损失、FIFO、故障恢复和冻结回调重入。该探针可链接冻结旧源码得到确定性失败证据；它证明写盘隔离，不代表实机帧率测试。HTTP诊断导出在读取文件前显式排空，不把等待加入游戏动作。
 
 现有三项真实Harmony/MonoMod探针的锁定入口为 `corepack pnpm test:dotnet6-harmony`，需要锁定Docker环境。环境不可用时明确记录未执行，不能用普通net6单元测试冒充这三项结果。
 

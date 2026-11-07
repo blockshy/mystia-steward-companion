@@ -69,7 +69,10 @@ internal static class CompletedDisplayTests
             Check(newerComplete() && !previousComplete(), "较旧完成结果覆盖了较新展示。");
             Check(J.Str(host.Status()["sourceSnapshotSignature"]) == "newer-completion", "结果回退到较旧版本。");
             var stoppedComplete = host.CaptureCompletedDisplayForTest(); await host.Stop();
-            Check(!stoppedComplete(), "宿主停止后恢复了旧完成结果。");
+            // 进程隔离后关闭会在计算入口就取消；无论已完成结果被拒绝，还是未开始计算被
+            // 取消，均不得重新启动worker或发布当前结果。此处不要求停机后继续纯计算。
+            try { Check(!stoppedComplete(), "宿主停止后恢复了旧完成结果。"); }
+            catch (OperationCanceledException) { Check(!J.Bool(host.Status()["isCurrent"]), "停机取消后仍声称结果当前。"); }
             Console.WriteLine($"PASS completed display: {checks} assertions; continuous invalidation, read-only progress and context rejection.");
         }
         finally
@@ -93,7 +96,7 @@ namespace MystiaStewardCompanion.LocalApi
                 frame.Snapshot["nightBusiness"], frame.Snapshot["normalBusiness"], frame.Preferences);
             return () =>
             {
-                var result = EvaluateBusinessOrders(frame, out _, out var milliseconds);
+                var result = EvaluateBusinessOrders(ref frame, out _, out var milliseconds);
                 return PublishCompletedBusinessDisplay(frame, result, milliseconds);
             };
         }

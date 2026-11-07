@@ -1,15 +1,16 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-从当前三 DLL、独立 Rust updater 和完整 Flutter Windows Release 树生成唯一规范成套包。
+从当前四 DLL、自包含计算进程、独立 Rust updater 和完整 Flutter Windows Release 树生成唯一规范成套包。
 .DESCRIPTION
 本脚本仅在仓库 mods/bepinex/dist 同级执行带备份的目录事务。任何输入缺失、链接或清单
 错误都在替换旧 dist 前拒绝；不执行载荷、不安装到游戏、不发布 GitHub Release。
 #>
 [CmdletBinding()]
 param(
-    [string]$Configuration = 'Release',
+    [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Configuration = 'Release',
     [string]$CompanionDirectory,
+    [string]$WorkerDirectory,
     [string]$UpdaterPath
 )
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,7 @@ $manifestTool = Join-Path $repository 'scripts/package-manifest.mjs'
 $portableTool = Join-Path $repository 'scripts/portable-client-package.mjs'
 . (Join-Path $PSScriptRoot 'windows-package-pair.ps1')
 if (-not $CompanionDirectory) { $CompanionDirectory = Join-Path $repository 'apps/companion-flutter/build/windows/x64/runner/Release' }
+if (-not $WorkerDirectory) { $WorkerDirectory = Join-Path $repository "apps/companion-worker/bin/$Configuration/publish/win-x64" }
 if (-not $UpdaterPath) {
     $cargoOutput = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repository 'native/updater/target' }
     $UpdaterPath = Join-Path $cargoOutput 'release/mystia-steward-companion-updater.exe'
@@ -72,6 +74,11 @@ function Assert-NoBundledGameMedia([string]$Root) {
 $pending = @(Get-ChildItem -LiteralPath $modRoot -Force | Where-Object Name -Match '^dist\.(staging|backup)-')
 if ($pending.Count) { throw "存在未收尾打包事务，需先审查：$($pending.FullName -join '；')" }
 Assert-RealTree $CompanionDirectory
+Assert-RealTree $WorkerDirectory
+# 在创建事务前验证整个计算进程运行闭包，拒绝依赖开发机dotnet的产物。
+# 共享库的最终字节以Mod构建为准，在本次staging内统一后再做严格同版检查，不改原publish输入。
+& node (Join-Path $repository 'scripts/worker-runtime.mjs') verify $WorkerDirectory | Out-Null
+if ($LASTEXITCODE -ne 0) { throw '自包含计算进程运行闭包验证失败。' }
 Assert-NoBundledGameMedia $CompanionDirectory
 & node $portableTool check-build-tree $CompanionDirectory | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Windows 构建树含运行数据或便携专用文件；拒绝打包。' }
@@ -87,8 +94,8 @@ foreach ($target in @($dist,$stage,$backup)) { Assert-Managed $target }
 $oldMoved = $false
 try {
     [void][IO.Directory]::CreateDirectory($package)
-    foreach ($name in @('MystiaStewardCompanion.BepInEx.dll','MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll')) {
-        # 只交付明确的三个业务组件，禁止误打包 BepInEx/Unity 编译参考 DLL。
+    foreach ($name in @('MystiaStewardCompanion.BepInEx.dll','MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) {
+        # 只交付明确的四个业务组件，禁止误打包 BepInEx/Unity 编译参考 DLL。
         $source = Join-Path $modRoot "bin/$Configuration/$name"
         $item = Get-Item -LiteralPath $source -Force
         if ($item.Length -le 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "业务 DLL 无效：$source" }
@@ -96,6 +103,14 @@ try {
     }
     Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $package 'mystia-steward-companion-updater.exe')
     Copy-Item -LiteralPath $CompanionDirectory -Destination (Join-Path $package 'companion') -Recurse
+    Copy-Item -LiteralPath $WorkerDirectory -Destination (Join-Path $package 'worker') -Recurse
+    # 相同源码经不同OutputPath构建时PE摘要也可不同。统一使用本包Mod实际加载的三库，
+    # WorkerHost本体与runtime仍来自完整publish；不降低运行时握手的逐字节身份约束。
+    foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) {
+        Copy-Item -LiteralPath (Join-Path $package $name) -Destination (Join-Path $package "worker/$name") -Force
+    }
+    & node (Join-Path $repository 'scripts/worker-runtime.mjs') verify (Join-Path $package 'worker') $package | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '复制后的计算进程运行闭包或同版程序集验证失败。' }
     # 再检查实际复制结果，避免预检之后输入目录变化使旧资源进入最终 ZIP。
     Assert-NoBundledGameMedia (Join-Path $package 'companion')
     & node $portableTool check-build-tree (Join-Path $package 'companion') | Out-Null

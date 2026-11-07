@@ -281,4 +281,5 @@ AutomationResetSafetyTests.Run(Check, Input);
 RareParticipationTests.Run(Check, RareInput);
 RareParticipationAdmissionWaitTests.Run(Check, RareInput);
 AutomationDarkCuisineTests.Run(Check, RareInput);
+BeverageYieldTests.Run(Check, Input, RareInput);
 Console.WriteLine($"PASS csharp-automation: {checks} assertions (pure managed; no game execution).");

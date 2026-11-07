@@ -8,7 +8,7 @@ namespace MystiaStewardCompanion.Business.Domain.SpecialBusiness;
 public static partial class NormalTargetSelector
 {
     /// <summary>幽幽子普通形态保留原料理和酒水，优先可推进评价，其次明确的普通评价清理。</summary>
-    private static JsonObject SelectYuyuko(JsonObject args, OrderCandidateCache cache)
+    private static JsonObject SelectYuyuko(SelectionInput args, OrderCandidateCache cache)
     {
         var s = Obj(args["specialBusiness"]); var o = Obj(args["order"]); var data = Obj(args["data"]); var challenge = Str(s["challengeType"]);
         if (!SpecialBusinessRules.PhaseThree(Str(s["phase"]))) return Empty();
@@ -31,7 +31,7 @@ public static partial class NormalTargetSelector
         double FoodScore(JsonObject f) => beverages.Length > 0 ? PairScore(f, beverages[0]) : (story ? Number(f, "recipe", "level") * 1000 : 0) + Number(f, "recipe", "price") - Num(f["resourcePressure"]) - Count(f, "extraIngredients");
         double BeverageScore(JsonObject b) => (story ? Number(b, "beverage", "level") * 1000 : 0) + Number(b, "beverage", "price") + Stock(b, 20);
         bool Qualified(JsonObject f, JsonObject b, bool progress)
-        { var e = YuyukoEvaluation.NormalPair(challenge, f, b, preferences); return Str(e["mode"]) != "unsupported" && (progress ? Num(e["evaluationScore"]) >= 3 : Num(e["evaluationScore"]) >= 2 && Num(e["evaluationScore"]) < 3); }
+        { var e = YuyukoEvaluation.NormalPair(challenge, f, b, preferences); return Str(e["mode"]) != "unsupported" && Count(e, "negativeModifierTags") == 0 && (progress ? Num(e["evaluationScore"]) is >= 3 and <= 4 : Num(e["evaluationScore"]) == 2); }
         // 先搜索能够推进挑战的组合，再考虑仅清理订单的普通评价组合；两种模式必须显式区分。
         // BestPair 即使所有分数均为负无穷也可能返回首项，因此取回后再次验证资格。
         foreach (var progress in new[] { true, false })
@@ -62,7 +62,8 @@ public static partial class NormalTargetSelector
     {
         var e = YuyukoEvaluation.NormalPair(challenge, f, b, preferences);
         var tie = Str(e["mode"]) == "story-level-sum" ? Num(e["levelSum"]) * 1e6 : Count(e, "positiveModifierTags") * 100000 - Count(e, "negativeModifierTags") * 1e6;
-        return Num(e["evaluationScore"]) * 1e7 + tie + Math.Min(Number(f, "recipe", "price") + Number(b, "beverage", "price"), 999) * 10 + Stock(b, 99) - Math.Ceiling(Num(f["resourcePressure"]) * 100) - Count(f, "extraIngredients");
+        var evaluation = Num(e["evaluationScore"]); if (evaluation == 5) evaluation = 0;
+        return evaluation * 1e7 + tie + Math.Min(Number(f, "recipe", "price") + Number(b, "beverage", "price"), 999) * 10 + Stock(b, 99) - Math.Ceiling(Num(f["resourcePressure"]) * 100) - Count(f, "extraIngredients");
     }
     private static string YuyukoNormalReason(JsonObject f, JsonObject b, JsonObject e, bool progress)
     {

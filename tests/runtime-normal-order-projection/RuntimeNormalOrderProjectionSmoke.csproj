@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 只链接真实纯托管投影与 DTO；不会加载游戏或修改生产捕获/首次观察表。 -->
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeNormalOrderProjection.cs" Link="RuntimeNormalOrderProjection.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeGuestImageIdentity.cs" Link="RuntimeGuestImageIdentity.cs" />
+    <Compile Include="../../mods/bepinex/src/Core/Models.cs" Link="Models.cs" />
+    <Compile Include="../../mods/bepinex/src/Core/DataRepository.cs" Link="DataRepository.cs" />
+  </ItemGroup>
+</Project>

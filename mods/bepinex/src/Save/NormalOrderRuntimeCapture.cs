@@ -28,6 +28,11 @@ public static class NormalOrderRuntimeCapture
 
     private static readonly object SyncRoot = new();
     private static readonly List<CapturedRuntimeNormalOrder> Orders = new();
+    // 索引只缩小托管候选集合，不构成执行许可；调用方仍须验证原生订单当前归属。
+    // 每次捕获变更立即清除引用，避免退场后索引继续持有旧 wrapper。
+    private static readonly Dictionary<long, IReadOnlyList<CapturedRuntimeNormalOrder>> LifecycleIndex = new();
+    private static long _indexVersion = -1;
+    private static long _indexGeneration = -1;
     private static readonly HashSet<string> PatchedMethods = new(StringComparer.Ordinal);
     private static readonly string[] RequiredPatchKeys =
     {
@@ -134,7 +139,7 @@ public static class NormalOrderRuntimeCapture
             var removed = Orders.RemoveAll(order => now - order.CapturedAt > maxAge);
             if (removed > 0)
             {
-                _changeVersion++;
+                MarkChangedLocked();
                 _lastCapture = $"expired: count={removed}";
                 _status = BuildStatusLocked();
             }
@@ -147,6 +152,66 @@ public static class NormalOrderRuntimeCapture
     }
 
     /// <summary>
+    /// 精确生命周期请求直接读取有界索引，避免每个动作复制、排序全部捕获记录。
+    /// 未提供生命周期的兼容请求保留原快照路径；指定但不存在的生命周期绝不退回桌号猜测。
+    /// 返回只读托管记录，不能在后台访问其中的游戏对象，也不能省略执行时的原生身份复核。
+    /// </summary>
+    internal static IReadOnlyList<CapturedRuntimeNormalOrder> SnapshotForLifecycle(long? sequence, TimeSpan maxAge)
+    {
+        if (!sequence.HasValue || sequence.Value <= 0) return Snapshot(maxAge);
+        if (!RuntimeNightBusinessLifecycle.IsActive) return Array.Empty<CapturedRuntimeNormalOrder>();
+        TryAttach(_log, false);
+        var now = DateTime.UtcNow;
+        lock (SyncRoot)
+        {
+            var generation = RuntimeNightBusinessLifecycle.Generation;
+            if (_indexVersion != _changeVersion || _indexGeneration != generation)
+            {
+                LifecycleIndex.Clear();
+                foreach (var order in Orders)
+                {
+                    LifecycleIndex.TryGetValue(order.OrderLifecycleSequence, out var old);
+                    var count = old?.Count ?? 0;
+                    var sorted = new CapturedRuntimeNormalOrder[count + 1];
+                    var insert = count;
+                    for (var i = 0; i < count; i++)
+                    {
+                        var item = old![i];
+                        if (insert == count && (order.FirstCapturedAt < item.FirstCapturedAt
+                            || order.FirstCapturedAt == item.FirstCapturedAt && order.CapturedAt < item.CapturedAt))
+                            insert = i;
+                        sorted[i < insert ? i : i + 1] = item;
+                    }
+                    sorted[insert] = order;
+                    LifecycleIndex[order.OrderLifecycleSequence] = Array.AsReadOnly(sorted);
+                }
+                _indexVersion = _changeVersion;
+                _indexGeneration = generation;
+            }
+            if (!LifecycleIndex.TryGetValue(sequence.Value, out var candidates))
+                return Array.Empty<CapturedRuntimeNormalOrder>();
+            // 时间流逝本身不会增加 ChangeVersion，因此索引命中仍逐项检查保留窗口。
+            // 常态每个生命周期仅一项；仅过期混合项才创建临时列表。
+            var allFresh = true;
+            for (var i = 0; i < candidates.Count; i++)
+                if (now - candidates[i].CapturedAt > maxAge) { allFresh = false; break; }
+            if (allFresh) return candidates;
+            // 不使用捕获 now/maxAge 的lambda，否则即使命中全新鲜分支也会分配闭包。
+            var fresh = new List<CapturedRuntimeNormalOrder>(candidates.Count);
+            for (var i = 0; i < candidates.Count; i++)
+                if (now - candidates[i].CapturedAt <= maxAge) fresh.Add(candidates[i]);
+            return fresh;
+        }
+    }
+
+    private static void MarkChangedLocked()
+    {
+        _changeVersion++;
+        LifecycleIndex.Clear();
+        _indexVersion = -1;
+    }
+
+    /// <summary>
     /// 清空当前缓存的普客订单绑定。
     /// </summary>
     /// <param name="reason">清理原因，用于调试状态显示。</param>
@@ -154,8 +219,10 @@ public static class NormalOrderRuntimeCapture
     {
         lock (SyncRoot)
         {
-            if (Orders.Count > 0) _changeVersion++;
+            if (Orders.Count > 0) MarkChangedLocked();
             Orders.Clear();
+            LifecycleIndex.Clear();
+            _indexVersion = -1;
             _lastCapture = $"cleared: {reason}";
             _status = BuildStatusLocked();
         }
@@ -505,6 +572,13 @@ public static class NormalOrderRuntimeCapture
         RunCaptureCallback("ManualOrderSet", () =>
         {
             lock (SyncRoot) _addCallbacks++;
+            // #783 的手动 setter 使用共用 OrderBase 签名，稀客订单也会触发本 postfix。
+            // 已确认的另一类型必须在建立生命周期及读取手动状态前排除，避免将
+            // ParseOrder 的“不适用”null 误报为 ManualOrder=false；无法解析的输入
+            // 仍交给原有流程记录失败，不能用泛化 null 早退隐藏真实字段缺损。
+            var resolution = RuntimeOrderTypeResolver.Resolve(__2);
+            if (resolution.Resolved && resolution.Kind != RuntimeOrderKind.Normal) return;
+
             var lifecycleSequence = BeginOrderLifecycle(__2, __0, "ManualOrderSet");
             var order = ParseOrder(__2, "ManualOrderSet", __0);
             if (order is not { ManualOrder: true })
@@ -1047,7 +1121,7 @@ public static class NormalOrderRuntimeCapture
             Orders.Add(next);
             _capturedOrders++;
             _lastCapture = $"{next.CaptureSource}: desk={next.DeskCode + 1}, food={next.FoodId}, beverage={next.BeverageId}, manual={next.ManualOrder}, manualCallback={(next.ManualEvaluationCallback == null ? "no" : "yes")}, manualBinding={DescribeManualEvaluationBinding(next.ManualEvaluationBindingObserved, next.ManualEvaluationBindingConflict, next.ManualEvaluationBindingCallback)}, obj={(next.OrderObject == null ? "no" : "yes")}/{(next.ControllerObject == null ? "no" : "yes")}";
-            _changeVersion++;
+            MarkChangedLocked();
             if (Orders.Count > MaxOrders)
             {
                 Orders.RemoveRange(0, Orders.Count - MaxOrders);
@@ -1066,7 +1140,7 @@ public static class NormalOrderRuntimeCapture
                 existing.OrderLifecycleSequence == binding.LifecycleSequence
                 && string.Equals(existing.RuntimeKey, runtimeKey, StringComparison.Ordinal));
             _lastCapture = $"removed: order={runtimeKey}, lifecycle={binding.LifecycleSequence}";
-            if (removed > 0) _changeVersion++;
+            if (removed > 0) MarkChangedLocked();
             _status = BuildStatusLocked();
         }
     }

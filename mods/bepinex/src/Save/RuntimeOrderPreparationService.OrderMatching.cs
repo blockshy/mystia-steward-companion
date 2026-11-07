@@ -581,7 +581,9 @@ internal static partial class RuntimeOrderPreparationService
             };
         }
 
-        var capturedOrders = SpecialOrderRuntimeCapture.Snapshot(TimeSpan.FromHours(6));
+        IReadOnlyList<CapturedRuntimeSpecialOrder> capturedOrders;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.lookup.rareCandidates"))
+            capturedOrders = SpecialOrderRuntimeCapture.SnapshotForLifecycle(request.OrderLifecycleSequence, TimeSpan.FromHours(6));
         var identityCandidates = capturedOrders
             .Select(captured =>
             {
@@ -603,6 +605,7 @@ internal static partial class RuntimeOrderPreparationService
 
         foreach (var candidate in candidates)
         {
+            using var liveTiming = RuntimePerformanceDiagnostics.MeasureStage("action.lookup.rareLive");
             var captured = candidate.Order;
             var requiresYuumaSettlementManualContext = purpose == RuntimeOrderLookupPurpose.YuumaSettlement;
             var requiresYuyukoManualBinding = purpose == RuntimeOrderLookupPurpose.NativeEvaluation
@@ -1022,7 +1025,9 @@ internal static partial class RuntimeOrderPreparationService
             };
         }
 
-        var capturedOrders = NormalOrderRuntimeCapture.Snapshot(TimeSpan.FromHours(6));
+        IReadOnlyList<CapturedRuntimeNormalOrder> capturedOrders;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.lookup.normalCandidates"))
+            capturedOrders = NormalOrderRuntimeCapture.SnapshotForLifecycle(request.OrderLifecycleSequence, TimeSpan.FromHours(6));
         var candidates = capturedOrders
             .Select(captured => new
             {
@@ -1037,6 +1042,7 @@ internal static partial class RuntimeOrderPreparationService
 
         foreach (var candidate in candidates)
         {
+            using var liveTiming = RuntimePerformanceDiagnostics.MeasureStage("action.lookup.normalLive");
             var captured = candidate.Order;
             if (captured.OrderObject == null || captured.ControllerObject == null) continue;
 

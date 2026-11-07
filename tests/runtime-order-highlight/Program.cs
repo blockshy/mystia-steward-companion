@@ -873,6 +873,34 @@ foreach (var corruption in new Action<GameObject>[]
 }
 RuntimeOrderHighlightService.Dispose("exact body bounds complete");
 
+// 原生订单只在当帧重验：预算等待期间撤回声明，下一帧不可用旧绑定创建高亮。
+RuntimeOrderHighlightService.Resume("visual work budget regression");
+NormalOrderRuntimeCapture.Captures.Clear();
+var budgetOrder = new GuestsManager.OrderBase(deskCode: 0);
+var budgetCapture = AddNormalCapture(budgetOrder, new GuestsManager.OrderBase(), capturedAtA.AddHours(3), 0, 403);
+var budgetElement = CreateElement(new OrderController(), budgetOrder, 0);
+RuntimeVisualWorkBudget.BeginFrame();
+Assert(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "夹具必须先用完本帧重建预算。");
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404, CreateNormalTarget(budgetCapture, "budget:pending")));
+RuntimeOrderHighlightService.Tick();
+Assert(LiveOverlays().Length == 0, "预算耗尽时不能创建订单高亮。");
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404));
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeOrderHighlightService.Tick();
+Assert(LiveOverlays().Length == 0, "已撤回的待建订单不可在下一帧复活。");
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404, CreateNormalTarget(budgetCapture, "budget:current")));
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeOrderHighlightService.Tick();
+Assert(LiveOverlays().Length == 1 && FindLiveOverlayFor(budgetElement) != null,
+    "下一帧获得预算后必须能推进重新核验的当前精确订单。");
+RuntimeVisualWorkBudget.BeginFrame();
+Assert(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "撤回夹具须保持预算耗尽。");
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404));
+RuntimeOrderHighlightService.Tick();
+Assert(LiveOverlays().Length == 0, "当前订单高亮撤回必须独立于重建预算立即执行。");
+RuntimeOrderHighlightService.Dispose("visual work budget regression complete");
+RuntimeVisualWorkBudget.Reset();
+
 var serviceSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeOrderHighlightService.cs");
 var traceSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeOrderTraceIdService.cs");
 var resolverSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeUiTargetOrderResolver.cs");

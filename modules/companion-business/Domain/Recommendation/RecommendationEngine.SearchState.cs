@@ -38,6 +38,7 @@ public static partial class RecommendationEngine
         internal readonly bool Famous;
         internal readonly string Popular;
         internal readonly string Hate;
+        internal readonly string[]? FullLikes, FullHates;
         // 该投影仅在一次同步搜索调用内顺序使用。候选状态只接收 CopyResult 的独立数组；
         // 后续状态或双目标可达性查询清空工作区，均不会修改已有候选。
         internal readonly FoodTagWorkspace TagWorkspace = new();
@@ -49,6 +50,7 @@ public static partial class RecommendationEngine
             SpecialNone = Str(special["enforcement"]) == "none"; SpecialAll = Str(special["match"]) == "all";
             Rules = EffectiveRules(Arr(context["tagPriorityRules"])).ToArray(); Famous = Bool(context["famousShopEnabled"]);
             Popular = Str(context["popularFoodTag"]); Hate = Str(context["popularHateFoodTag"]);
+            FullLikes = PopularityTags(context, "popularFoodTags"); FullHates = PopularityTags(context, "popularHateFoodTags");
         }
     }
 
@@ -74,8 +76,12 @@ public static partial class RecommendationEngine
     {
         internal readonly SearchIngredient[] Ingredients;
         internal readonly string Key;
-        internal readonly string[] Active;
-        internal readonly string[] Suppressed;
+        private string[]? _active, _suppressed;
+        private readonly SearchRecipe _recipe;
+        // 绝大多数展开状态只参与数值比较，最终会被64宽度的Beam淘汰。标签仅在保留状态
+        // 的可达性/最终JSON需要时重放同一纯规则；工作区数组绝不跨状态共享。
+        internal string[] Active { get { EnsureTags(); return _active!; } }
+        internal string[] Suppressed { get { EnsureTags(); return _suppressed!; } }
         // 搜索比较只读取命中数量，绝大多数中间状态最终会被beam淘汰，不必为它们
         // 预分配三份匹配数组。共享需求投影在本次搜索中只读；状态不修改其集合，
         // 最终序列化才根据相同Active/需求顺序生成完整字段，不缓存或复用JSON子节点。
@@ -89,25 +95,37 @@ public static partial class RecommendationEngine
         internal readonly double Pressure;
         internal IngredientSearchState(SearchRecipe recipe, SearchIngredient[] ingredients, SearchDemand demand, string? key = null)
         {
-            Ingredients = ingredients; Key = key ?? SearchStateKey(ingredients); _demand = demand;
-            var workspace = demand.TagWorkspace;
-            workspace.Reset();
-            foreach (var tag in recipe.PreparedTags[ingredients.Length]) workspace.AddRaw(tag);
-            foreach (var ingredient in ingredients)
-                foreach (var tag in ingredient.Tags) workspace.AddRaw(tag);
-            workspace.ApplyRules(demand.Rules);
-            var tags = workspace.CopyResult(demand.Famous, demand.Popular, demand.Hate);
-            Active = tags.Active; Suppressed = tags.Suppressed;
-            foreach (var tag in Active)
+            Ingredients = ingredients; Key = key ?? SearchStateKey(ingredients); _demand = demand; _recipe = recipe;
+            var workspace = PrepareTags();
+            foreach (var tag in workspace.ActiveValues)
             {
                 if (demand.Positive.Contains(tag)) PositiveCount++;
                 if (demand.Negative.Contains(tag)) NegativeCount++;
             }
-            foreach (var tag in demand.SpecialTags) if (System.Array.IndexOf(Active, tag) >= 0) MatchedSpecialCount++;
-            MeetsRequired = System.Array.IndexOf(Active, demand.Required) >= 0;
+            foreach (var tag in demand.SpecialTags) if (workspace.Contains(tag)) MatchedSpecialCount++;
+            MeetsRequired = workspace.Contains(demand.Required);
             MeetsSpecial = demand.SpecialNone || demand.SpecialTags.Length > 0 && (demand.SpecialAll ? MatchedSpecialCount == demand.SpecialTags.Length : MatchedSpecialCount > 0);
             // 保留材料原顺序的逐项求和；不得排序后累加而改变浮点舍入或最终标签顺序。
             foreach (var ingredient in ingredients) { Cost += ingredient.Price; Pressure += ingredient.Pressure; }
+        }
+
+        private FoodTagWorkspace PrepareTags()
+        {
+            var workspace = _demand.TagWorkspace;
+            workspace.Reset();
+            foreach (var tag in _recipe.PreparedTags[Ingredients.Length]) workspace.AddRaw(tag);
+            foreach (var ingredient in Ingredients)
+                foreach (var tag in ingredient.Tags) workspace.AddRaw(tag);
+            workspace.ApplyRules(_demand.Rules);
+            workspace.PrepareResult(_demand.Famous, _demand.Popular, _demand.Hate, _demand.FullLikes, _demand.FullHates);
+            return workspace;
+        }
+
+        private void EnsureTags()
+        {
+            if (_active != null) return;
+            var tags = PrepareTags().CopyPreparedResult();
+            _active = tags.Active; _suppressed = tags.Suppressed;
         }
 
         /// <summary>
@@ -115,17 +133,47 @@ public static partial class RecommendationEngine
         /// 按Active首次出现顺序输出；特殊目标按需求原顺序输出，不能枚举HashSet
         /// 或排序/去重来省分配，否则会改变完整JSON中的标签顺序和重复目标语义。
         /// </summary>
-        internal JsonObject ToJson() => Object(("ingredients", Array(Ingredients.Select(x => x.Source))),
-            ("activeTags", Array(Active)), ("suppressedTags", Array(Suppressed)), ("matchedPositiveTags", Array(Active.Where(_demand.Positive.Contains))),
-            ("matchedNegativeTags", Array(Active.Where(_demand.Negative.Contains))), ("matchedSpecialFoodTargetTags", Array(_demand.SpecialTags.Where(Active.Contains))),
-            ("meetsSpecialFoodTarget", MeetsSpecial), ("meetsRequiredFood", MeetsRequired), ("extraCost", Cost), ("resourcePressure", Pressure));
+        internal JsonObject ToJson(bool includeCatalog = true) => new()
+        {
+            // Array对目录节点只复制一次；这些数组是本次新建、无父节点的独占值，可直接移交，
+            // 不能再交给通用Object重复深复制，也不能把Source目录节点直接挂到输出上。
+            // 紧凑收集器只需要ID/标签生成同一份理由，其余完整材料正文按原Source独立冻结。
+            // 公开候选入口仍在此复制完整目录，不改变未知材料字段的输出契约。
+            ["ingredients"] = includeCatalog ? Array(Ingredients.Select(x => x.Source))
+                : new JsonArray(Ingredients.Select(x => (JsonNode?)Object(("id", x.Source["id"]), ("tags", x.Source["tags"]))).ToArray()),
+            ["activeTags"] = Array(Active), ["suppressedTags"] = Array(Suppressed),
+            ["matchedPositiveTags"] = Array(Active.Where(_demand.Positive.Contains)),
+            ["matchedNegativeTags"] = Array(Active.Where(_demand.Negative.Contains)),
+            ["matchedSpecialFoodTargetTags"] = Array(_demand.SpecialTags.Where(Active.Contains)),
+            ["meetsSpecialFoodTarget"] = MeetsSpecial, ["meetsRequiredFood"] = MeetsRequired,
+            ["extraCost"] = Cost, ["resourcePressure"] = Pressure,
+        };
     }
 
-    private static string SearchStateKey(IEnumerable<SearchIngredient> ingredients)
+    private static string SearchStateKey(SearchIngredient[] ingredients)
     {
-        var sorted = ingredients.ToArray();
-        System.Array.Sort(sorted, (left, right) => left.Id.CompareTo(right.Id));
-        return string.Join(",", sorted.Select(x => x.IdText));
+        // 原Key按数值ID排序再用逗号连接。最多五项的常用路径只在栈上排序索引和填写文本，
+        // 不为每个展开组合额外复制材料引用数组、创建LINQ迭代器和字符串中间数组。
+        // 较长的独立诊断输入保留堆上后备；不截断材料，也不改变数值比较/Key文本语义。
+        Span<int> sorted = ingredients.Length <= 64 ? stackalloc int[ingredients.Length] : new int[ingredients.Length];
+        var length = Math.Max(0, ingredients.Length - 1);
+        for (var i = 0; i < ingredients.Length; i++)
+        {
+            length += ingredients[i].IdText.Length;
+            var at = i;
+            while (at > 0 && ingredients[sorted[at - 1]].Id.CompareTo(ingredients[i].Id) > 0)
+            { sorted[at] = sorted[at - 1]; at--; }
+            sorted[at] = i;
+        }
+        Span<char> text = length <= 256 ? stackalloc char[length] : new char[length];
+        var offset = 0;
+        for (var i = 0; i < sorted.Length; i++)
+        {
+            if (i > 0) text[offset++] = ',';
+            var id = ingredients[sorted[i]].IdText;
+            id.AsSpan().CopyTo(text[offset..]); offset += id.Length;
+        }
+        return new string(text);
     }
 
     /// <summary>排序优先级与 TS 保持一致；最后按数字 ID 文本的 en-US 排序稳定区分相同评分。</summary>
@@ -143,44 +191,54 @@ public static partial class RecommendationEngine
     }
 
     /// <summary>
-    /// 仅接收调用方字典已按Key去重的状态：expanded和states已保留首个插入位置、
-    /// 最后一个排列值，严格对应Map.set；此处不再重复分配同内容字典。OrderBy仍
-    /// 保持并列项的原枚举顺序，不能改成不稳定排序或提前截断；双目标代表选择不变。
+    /// 仅接收调用方字典已按 Key 去重的状态；原枚举序号作为最后比较键，保留首插位置和最后排列值。
+    /// 用容量等于 beam 宽度的堆代替整层排序。所有状态仍参与比较，不能只处理前若干扩展；
+    /// 双目标代表同时从全层扫描选出，再以全局前 K 项补齐，因此搜索覆盖和代表语义不变。
     /// </summary>
     private static IngredientSearchState[] BestUniqueSearchStates(IEnumerable<IngredientSearchState> states, int limit, bool preserve, SearchDemand demand)
     {
-        var comparer = SearchStateComparer;
-        var sorted = states.OrderBy(x => x, comparer).ToArray();
-        if (!preserve) return sorted.Length <= limit ? sorted : sorted.Take(limit).ToArray();
-        IEnumerable<IngredientSearchState> representativeValues;
-        if (demand.SpecialTags.Length == 2)
+        if (limit <= 0) return System.Array.Empty<IngredientSearchState>();
+        var comparer = Comparer<(IngredientSearchState State, int Index)>.Create((left, right) =>
         {
-            // 两目标的 matched/reachable/blocked 各是三个互斥状态，三进制键完整表达原
-            // 字符串签名的九种可能。仅在恰好两目标时使用，不缩减候选或改变代表选取次序。
-            var representatives = new Dictionary<int, IngredientSearchState>();
-            foreach (var state in sorted)
+            var difference = SearchStateComparer.Compare(left.State, right.State);
+            return difference != 0 ? difference : left.Index.CompareTo(right.Index);
+        });
+        var heap = new PriorityQueue<(IngredientSearchState State, int Index), (IngredientSearchState State, int Index)>(
+            Comparer<(IngredientSearchState State, int Index)>.Create((left, right) => comparer.Compare(right, left)));
+        var numericRepresentatives = new Dictionary<int, (IngredientSearchState State, int Index)>();
+        var genericRepresentatives = new Dictionary<string, (IngredientSearchState State, int Index)>();
+        var index = 0;
+        foreach (var state in states)
+        {
+            var entry = (State: state, Index: index++);
+            if (heap.Count < limit) heap.Enqueue(entry, entry);
+            else if (comparer.Compare(entry, heap.Peek()) < 0) { heap.Dequeue(); heap.Enqueue(entry, entry); }
+            if (!preserve) continue;
+            if (demand.SpecialTags.Length == 2)
             {
+                // matched/reachable/blocked 的三进制编码完整表达两个目标的九种状态。
                 var signature = SearchTargetState(state, demand.SpecialTags[0], demand) * 3
                     + SearchTargetState(state, demand.SpecialTags[1], demand);
-                representatives.TryAdd(signature, state);
+                if (!numericRepresentatives.TryGetValue(signature, out var previous) || comparer.Compare(entry, previous) < 0)
+                    numericRepresentatives[signature] = entry;
             }
-            representativeValues = representatives.Values;
-        }
-        else
-        {
-            // 保留通用路径，避免未来调用方增加目标数量时发生签名碰撞。
-            var representatives = new Dictionary<string, IngredientSearchState>();
-            foreach (var state in sorted)
+            else
             {
                 var signature = string.Join("|", demand.SpecialTags.Select(tag => SearchTargetState(state, tag, demand) switch
                 { 0 => "matched", 1 => "reachable", _ => "blocked" }));
-                representatives.TryAdd(signature, state);
+                if (!genericRepresentatives.TryGetValue(signature, out var previous) || comparer.Compare(entry, previous) < 0)
+                    genericRepresentatives[signature] = entry;
             }
-            representativeValues = representatives.Values;
         }
-        var selected = representativeValues.OrderBy(x => x, comparer).Take(limit).ToList();
-        var keys = selected.Select(x => x.Key).ToHashSet();
-        foreach (var state in sorted) { if (selected.Count >= limit) break; if (keys.Add(state.Key)) selected.Add(state); }
+        var best = heap.UnorderedItems.Select(item => item.Element).OrderBy(item => item, comparer).ToArray();
+        if (!preserve) return best.Select(item => item.State).ToArray();
+        IEnumerable<(IngredientSearchState State, int Index)> representatives = demand.SpecialTags.Length == 2
+            ? numericRepresentatives.Values : genericRepresentatives.Values;
+        var selected = representatives.OrderBy(item => item, comparer).Take(limit).Select(item => item.State).ToList();
+        var keys = selected.Select(state => state.Key).ToHashSet();
+        // 已保留 R 个代表时，只需从全局前 K 项补 K-R 个。前 K 项最多与代表重叠 R 项，
+        // 因而不可能需要第 K 项之后的状态；该界保证与完整稳定排序后补齐的结果完全一致。
+        foreach (var item in best) { if (selected.Count >= limit) break; if (keys.Add(item.State.Key)) selected.Add(item.State); }
         return selected.ToArray();
     }
 

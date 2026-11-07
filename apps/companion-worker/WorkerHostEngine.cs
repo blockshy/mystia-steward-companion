@@ -1,0 +1,119 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using MystiaStewardCompanion.Business.Application;
+using MystiaStewardCompanion.Business.Domain.Diagnostics;
+using MystiaStewardCompanion.Business.Domain.Orders;
+using MystiaStewardCompanion.Business.Domain.Support;
+using MystiaStewardCompanion.Worker;
+
+namespace MystiaStewardCompanion.WorkerHost;
+
+/// <summary>
+/// 子进程独占的同步纯计算状态：只有一个原32项/32MiB候选缓存，页面与订单共用。
+/// 静态组件仅在确认版本变化时解析；完整结果、投影与字节都留在子进程，Mod仅恢复小投影。
+/// 本对象没有游戏命令、租约或客户端权威，回复的输入版本也不是执行许可。
+/// </summary>
+public sealed class WorkerHostEngine
+{
+    private readonly OrderCandidateCache _cache = new();
+    private readonly JsonObject?[] _components = new JsonObject?[4];
+    private readonly long[] _versions = new long[4];
+    private string? _lastOrderInput;
+    private byte[] _lastSummary = Array.Empty<byte>();
+    private long _resultRevision;
+
+    public WorkerWireFrame Evaluate(WorkerWireFrame frame)
+    {
+        var started = Stopwatch.StartNew(); var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var gc0 = GC.CollectionCount(0); var gc1 = GC.CollectionCount(1); var gc2 = GC.CollectionCount(2);
+        var header = frame.Header;
+        if (header.ComponentVersions == null || header.ComponentVersions.Length != 4 || frame.Sections.Length != header.Sections.Length)
+            throw new WorkerProtocolException("worker-component-versions-invalid");
+        var sectionMap = header.Sections.Select((name, index) => (name, index)).ToDictionary(row => row.name, row => row.index, StringComparer.Ordinal);
+        var extraName = header.Kind == "orders" ? "rejected" : header.Kind == "page" ? "intent" : throw new WorkerProtocolException("worker-query-kind-invalid");
+        if (!sectionMap.ContainsKey("snapshot") || !sectionMap.ContainsKey(extraName)
+            || sectionMap.Keys.Any(name => name != "snapshot" && name != extraName && !WorkerWireProtocol.ComponentNames.Contains(name, StringComparer.Ordinal)))
+            throw new WorkerProtocolException("worker-query-sections-invalid");
+        for (var index = 0; index < _components.Length; index++)
+        {
+            var changed = sectionMap.TryGetValue(WorkerWireProtocol.ComponentNames[index], out var segment);
+            if (changed)
+            {
+                if (header.ComponentVersions[index] != _versions[index] + 1) throw new WorkerProtocolException("worker-component-revision-invalid");
+                var node = ParseObject(frame.Sections[segment]);
+                _components[index] = index == 0 ? RuntimeDataNormalizer.Build(node) : node;
+                _versions[index] = header.ComponentVersions[index];
+                if (index == 0) _cache.Clear();
+            }
+            else if (_components[index] == null || header.ComponentVersions[index] != _versions[index])
+                throw new WorkerProtocolException("worker-component-not-initialized");
+        }
+        var snapshot = ParseObject(frame.Sections[sectionMap["snapshot"]]);
+        var diagnostics = new WorkerDiagnostics();
+        var reused = false; double calculationMs;
+        byte[] display, summary;
+        using (RecommendationDiagnostics.Attach(header.DiagnosticsEnabled ? diagnostics : null))
+        {
+            if (header.Kind == "orders")
+            {
+                var rejected = JsonNode.Parse(frame.Sections[sectionMap["rejected"]]) as JsonArray
+                    ?? throw new WorkerProtocolException("worker-rejected-array-invalid");
+                var payload = BusinessQueries.BuildOrderInput(snapshot, _components[0]!, _components[1]!, _components[2]!, _components[3]!, rejected);
+                var signature = payload.ToJsonString();
+                reused = _lastOrderInput == signature;
+                var calculation = Stopwatch.StartNew();
+                if (!reused)
+                {
+                    var result = OrderRecommendationService.Evaluate(payload, _cache);
+                    calculationMs = calculation.Elapsed.TotalMilliseconds;
+                    // 不改变公开字段次序及内容，只把原本由Mod重绑的normalExecutionTargets移到摘要。
+                    // 完整正文只归本次响应拥有；父宿主已经保留同revision的不可变字节，
+                    // 命中时只发送“正文未变”，无需在子进程再常驻一份完整展示副本。
+                    display = Encode(result, omitNormalTargets: true);
+                    _lastSummary = Encode(WorkerExecutionProjection.Build(result), omitNormalTargets: false);
+                    _lastOrderInput = signature;
+                    _resultRevision = checked(_resultRevision + 1);
+                }
+                else { calculationMs = 0; display = Array.Empty<byte>(); }
+                summary = _lastSummary;
+            }
+            else
+            {
+                var intent = ParseObject(frame.Sections[sectionMap["intent"]]);
+                var calculation = Stopwatch.StartNew();
+                var result = BusinessQueries.EvaluatePage(intent, snapshot, _components[0]!, _components[1]!, _components[2]!, _components[3]!, _cache);
+                calculationMs = calculation.Elapsed.TotalMilliseconds;
+                display = Encode(result, false); summary = Array.Empty<byte>();
+            }
+        }
+        var statistics = diagnostics.Encode(header.DiagnosticsEnabled, started.Elapsed.TotalMilliseconds,
+            GC.GetAllocatedBytesForCurrentThread() - allocated, _cache,
+            GC.CollectionCount(0) - gc0, GC.CollectionCount(1) - gc1, GC.CollectionCount(2) - gc2);
+        return new(new WorkerWireHeader { Kind = header.Kind + "-result", Session = header.Session, Epoch = header.Epoch,
+            RequestId = header.RequestId, InputVersion = header.InputVersion, ComponentVersions = (long[])_versions.Clone(),
+            ResultRevision = header.Kind == "orders" ? _resultRevision : header.RequestId, Reused = reused,
+            CalculationMs = calculationMs, Sections = new[] { "display", "summary", "diagnostics" } }, new[] { display, summary, statistics });
+    }
+
+    private static JsonObject ParseObject(byte[] bytes) => JsonNode.Parse(bytes) as JsonObject
+        ?? throw new WorkerProtocolException("worker-json-object-required");
+
+    /// <summary>仅子进程编码完整正文；字节作为独立响应段写管道，不再套进字符串JSON造成二次转义。</summary>
+    private static byte[] Encode(JsonObject result, bool omitNormalTargets)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            foreach (var field in result)
+            {
+                if (omitNormalTargets && field.Key == "normalExecutionTargets") continue;
+                writer.WritePropertyName(field.Key);
+                if (field.Value == null) writer.WriteNullValue(); else field.Value.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        return stream.ToArray();
+    }
+}

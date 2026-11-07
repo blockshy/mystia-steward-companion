@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using MystiaStewardCompanion.Business.Application;
 using MystiaStewardCompanion.Business.Application.Automation;
 using MystiaStewardCompanion.Business.Domain.GameUi;
+using MystiaStewardCompanion.Business.Domain.Diagnostics;
 using MystiaStewardCompanion.Business.Domain.Orders;
 using MystiaStewardCompanion.Business.Domain.Support;
 using MystiaStewardCompanion.Contracts;
@@ -22,8 +23,6 @@ internal sealed partial class LocalApiServer
 {
     private readonly object _businessLock = new();
     private readonly AutomationCoordinator _businessCoordinator = new();
-    // 只缓存完整值输入对应的候选；每帧的订单代次、权限和执行状态始终重新绑定。
-    private readonly OrderCandidateCache _businessCandidateCache = new();
     private OrderHighlightAssignmentService _orderHighlightAssignments = new();
     private readonly CancellationTokenSource _businessStop = new();
     // 无图片服务的隔离宿主保持既有行为；生产由 LocalApi 构造函数注入只读就绪判断。
@@ -43,10 +42,11 @@ internal sealed partial class LocalApiServer
     // 由唯一业务循环维护：同一经营代次的持续异常只进入一次不可用状态。
     // 成功发布新结果/目标后清除，保证下一次真实故障仍会撤销新发布的内容。
     private long? _businessUiUnavailableGeneration;
-    private string _businessLastPayload = "";
     private JsonObject? _businessLastOrderResult;
-    private JsonObject? _businessSerializedOrderResult;
-    private string _businessSerializedOrderPrefix = "{";
+    // 大展示正文属于子进程，游戏只保存不可变UTF8缓冲区；不会解析其中的完整候选列表。
+    private ReadOnlyMemory<byte> _businessOrderDisplay;
+    private string _businessOrderEpoch = "";
+    private long _businessOrderRevision;
     // 仅唯一业务循环持有。解析树发布后只读，引用相同仅由原始全文完全相等的复用路径产生；
     // 这不是基于时间戳或目录 ID 猜测输入未变，也不缓存权威、租约或命令执行许可。
     private BusinessFrame? _businessCapturedFrame;
@@ -63,14 +63,17 @@ internal sealed partial class LocalApiServer
     private sealed record BusinessFrame(long Version, string SnapshotSignature, string SnapshotJson, string CatalogJson,
         string FavoritesJson, string CustomRecipesJson, string ProfileJson, CompanionDeviceAuthorityStateDto Authority,
         JsonObject Snapshot, JsonObject Data, JsonObject Preferences, JsonObject Favorites, JsonObject CustomRecipes,
-        JsonObject SourceContext);
+        JsonObject SourceContext)
+    {
+        // 只在计算成功后复制到发布帧；原子失效通知会撤销活跃epoch，排队的旧命令随即失效。
+        internal string WorkerEpoch { get; init; } = "";
+    }
 
     /// <summary>
-    /// 发布边界只保存不可变字符串。推荐中不变的大字段按计算结果引用序列化一次，当前普客目标
-    /// 独立重绑并编码；HTTP 拼接这些已验证 JSON 片段，不在轮询时深复制整棵方案树。
-    /// Prefix 是未闭合对象（结尾为逗号或左花括号），其余片段均由 JSON 序列化器产生。
+    /// 发布边界保存子进程返回的不可变UTF8正文，以及本机重新核验的少量状态。
+    /// 每个发布项持有自己的正文引用，后续计算不能使HTTP把旧来源和新正文拼在一起。
     /// </summary>
-    private sealed record BusinessPublication(string Metadata, string RecommendationPrefix, string NormalTargets,
+    private sealed record BusinessPublication(string Metadata, ReadOnlyMemory<byte> RecommendationJson, string NormalTargets,
         Ui.GameFocusOverlayPlans? FocusOverlayPlans);
 
     private sealed record BusinessOrderInput(JsonObject Snapshot, JsonObject Data, JsonObject Preferences,
@@ -87,12 +90,40 @@ internal sealed partial class LocalApiServer
     /// 比较，避免仅捕获时间变化引起额外求解；后续普客目标绑定始终返回独立副本，
     /// Advance 仍每轮取得新权威并推进单调时间，绝不因为命中此缓存而延长旧命令有效期。
     /// </summary>
-    private JsonObject EvaluateBusinessOrders(BusinessFrame frame, out bool reused, out double calculationMs)
+    private JsonObject EvaluateBusinessOrders(ref BusinessFrame frame, out bool reused, out double calculationMs)
     {
         Interlocked.Exchange(ref _businessCalculationActive, 1);
-        try { return EvaluateBusinessOrdersCore(frame, out reused, out calculationMs); }
+        // 接收器只绑定当前同步计算线程；不会随await流入HTTP、主线程或下轮业务任务。
+        // 观察已有托管身份并分配单调计算序号，后续异步日志按同一Stopwatch时基关联。
+        try
+        {
+            if (_businessLoopDiagnostics.Enabled)
+            {
+                var prior = _businessLastOrderInput;
+                var changes = prior == null ? BusinessDiagnosticInputChanges.First : BusinessDiagnosticInputChanges.None;
+                if (prior != null)
+                {
+                    if (!ReferenceEquals(prior.Snapshot, frame.Snapshot)) changes |= BusinessDiagnosticInputChanges.Snapshot;
+                    if (!ReferenceEquals(prior.Data, frame.Data)) changes |= BusinessDiagnosticInputChanges.Catalog;
+                    if (!ReferenceEquals(prior.Preferences, frame.Preferences)) changes |= BusinessDiagnosticInputChanges.Preferences;
+                    if (!ReferenceEquals(prior.Favorites, frame.Favorites)) changes |= BusinessDiagnosticInputChanges.Favorites;
+                    if (!ReferenceEquals(prior.CustomRecipes, frame.CustomRecipes)) changes |= BusinessDiagnosticInputChanges.CustomRecipes;
+                }
+                _businessLoopDiagnostics.BeginCalculation(frame.Version, frame.Snapshot, changes);
+            }
+        }
+        catch { /* 诊断读取异常不得改变业务结果或留下active标志。 */ }
+        using var diagnosticBinding = RecommendationDiagnostics.Attach(_businessLoopDiagnostics.Enabled ? _businessLoopDiagnostics : null);
+        try
+        {
+            var result = EvaluateBusinessOrdersCore(frame, out reused, out calculationMs);
+            frame = frame with { WorkerEpoch = _businessOrderEpoch };
+            return result;
+        }
         finally
         {
+            try { _businessLoopDiagnostics.EndCalculation(); }
+            catch { /* 诊断不覆盖真正的业务异常。 */ }
             // 命中缓存、计算失败和正常完成均离开活动状态；不把等待新快照或页面查询算成订单求解。
             Interlocked.Exchange(ref _businessCalculationActive, 0);
         }
@@ -101,27 +132,39 @@ internal sealed partial class LocalApiServer
     private JsonObject EvaluateBusinessOrdersCore(BusinessFrame frame, out bool reused, out double calculationMs)
     {
         var rejected = _businessCoordinator.RejectedRecipeKeys();
-        reused = _businessLastOrderResult != null && _businessLastOrderInput?.Matches(frame, rejected) == true;
+        reused = _businessLastOrderResult != null && _businessLastOrderInput?.Matches(frame, rejected) == true
+            && _businessWorker?.ProcessId != null && _businessWorker.Epoch == _businessOrderEpoch;
         calculationMs = 0;
         if (reused) return _businessLastOrderResult!;
-        string payloadJson;
-        JsonObject payload;
-        using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Payload))
-        {
-            payload = BusinessQueries.BuildOrderPayload(frame.Snapshot, frame.Data, frame.Preferences,
-                frame.Favorites, frame.CustomRecipes, J.Array(rejected));
-            payloadJson = payload.ToJsonString();
-        }
-        reused = _businessLastOrderResult != null && payloadJson == _businessLastPayload;
-        var elapsed = Stopwatch.StartNew();
-        JsonObject result;
+        Worker.WorkerResult completed;
         using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Recommendations))
         {
-            result = reused ? _businessLastOrderResult! : OrderRecommendationService.Evaluate(payload, _businessCandidateCache);
-            if (!reused) MaterializeBusinessTree(result);
+            // 唯一后台循环同步等候私有管道，主线程完全不等待。目录/配置的全文比较和版本
+            // 确认由客户端负责；变化时才发送，归一化、语义缓存与完整结果编码都在子进程。
+            completed = BusinessWorker.EvaluateOrdersAsync(WorkerComponentsFor(frame), frame.SnapshotJson,
+                J.Array(rejected).ToJsonString(), frame.Version, _businessStop.Token).GetAwaiter().GetResult();
         }
-        calculationMs = elapsed.Elapsed.TotalMilliseconds;
-        _businessLastPayload = payloadJson;
+        reused = completed.Reused;
+        calculationMs = completed.CalculationMs;
+        ObserveWorkerDiagnostics(completed);
+        JsonObject result;
+        if (completed.DisplayJson.IsEmpty)
+        {
+            if (_businessLastOrderResult == null || _businessOrderDisplay.IsEmpty
+                || completed.Epoch != _businessOrderEpoch || completed.ResultRevision != _businessOrderRevision)
+                throw new InvalidDataException("计算进程省略了尚未持有的推荐正文。");
+            result = _businessLastOrderResult;
+        }
+        else
+        {
+            // 只物化有界执行摘要。首选方案保留完整字段，所有其余方案仍在公开展示正文里。
+            result = JsonNode.Parse(completed.SummaryJson.Span)?.AsObject()
+                ?? throw new InvalidDataException("计算进程缺少执行摘要。");
+            MaterializeBusinessTree(result);
+            _businessOrderDisplay = completed.DisplayJson;
+            _businessOrderEpoch = completed.Epoch;
+            _businessOrderRevision = completed.ResultRevision;
+        }
         _businessLastOrderResult = result;
         _businessLastOrderInput = new(frame.Snapshot, frame.Data, frame.Preferences, frame.Favorites, frame.CustomRecipes, rejected);
         return result;
@@ -150,6 +193,7 @@ internal sealed partial class LocalApiServer
     private void StopBusinessHost()
     {
         _businessStop.Cancel();
+        _businessWorker?.Dispose();
         InvalidateBusinessInput();
         _businessCoordinator.Stop();
         // 不 Join：Dispose 常由 Unity 主线程调用，而正在执行的委托可能等待该线程返回确定结果。
@@ -162,8 +206,8 @@ internal sealed partial class LocalApiServer
             var iteration = Stopwatch.StartNew();
             _businessLoopDiagnostics.Configure(AggregateModLogService.Enabled);
             var iterationMeasurement = _businessLoopDiagnostics.Measure(BusinessLoopStage.Iteration);
-            var cacheHits = _businessCandidateCache.Hits;
-            var cacheMisses = _businessCandidateCache.Misses;
+            var cacheHits = _workerCacheHits;
+            var cacheMisses = _workerCacheMisses;
             var reused = false; var stale = false; var failed = false;
             // 此前的所有通知都由接下来的最新快照覆盖；只取一次，不循环消费持续到来的通知。
             _businessWake.Wait(0);
@@ -172,7 +216,7 @@ internal sealed partial class LocalApiServer
             {
                 BusinessFrame frame;
                 using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Capture)) frame = CaptureBusinessFrame();
-                var result = EvaluateBusinessOrders(frame, out reused, out var calculationMs);
+                var result = EvaluateBusinessOrders(ref frame, out reused, out var calculationMs);
                 if (!IsBusinessFrameCurrent(frame))
                 {
                     // 与 main 的 active/queued Worker 语义一致：已完成的计算即使落后于新观察，
@@ -230,7 +274,9 @@ internal sealed partial class LocalApiServer
 
                 // 先发布只读页面结果。游戏动作会等待主线程并触发新快照，若将页面排在动作之后，
                 // 自动化持续推进时每次都可能因原帧失效而跳过页面，导致页面永久没有成功结果。
-                using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Page)) ExecuteOnePageQuery(frame);
+                using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Page))
+                using (RecommendationDiagnostics.Attach(_businessLoopDiagnostics.Enabled ? _businessLoopDiagnostics : null))
+                    ExecuteOnePageQuery(frame);
                 using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Commands))
                     foreach (var command in J.Objects(automation["commands"])) ExecuteBusinessCommand(frame, command);
             }
@@ -247,9 +293,10 @@ internal sealed partial class LocalApiServer
                 // 聚合日志时不读取线程分配计数、不格式化。同步阶段不跨 await，避免线程切换污染分配量。
                 iterationMeasurement.Dispose();
                 _businessLoopDiagnostics.Complete(reused, stale, failed,
-                    _businessCandidateCache.Hits - cacheHits, _businessCandidateCache.Misses - cacheMisses);
+                    Math.Max(0, _workerCacheHits - cacheHits), Math.Max(0, _workerCacheMisses - cacheMisses));
                 try
                 {
+                    FlushWorkerDiagnostics();
                     if (_businessLoopDiagnostics.TryDrain(Stopwatch.GetTimestamp(), Stopwatch.Frequency, out var report))
                     {
                         AggregateModLogService.AppendSection("performance", "Background business window", report);
@@ -272,6 +319,15 @@ internal sealed partial class LocalApiServer
                 catch (OperationCanceledException) { }
             }
         }
+        // 停止时排出不足五秒的最后有界窗口，不等待Unity、不同步写文件。关闭日志时由
+        // Configure清空并在下次开启说明丢弃轮数，不偷偷恢复用户已关闭的日志。
+        try
+        {
+            FlushWorkerDiagnostics(force: true);
+            if (_businessLoopDiagnostics.TryDrain(Stopwatch.GetTimestamp(), Stopwatch.Frequency, out var finalReport, force: true))
+                AggregateModLogService.AppendSection("performance", "Background business final window", finalReport);
+        }
+        catch { /* 宿主关闭不得被诊断拖住或改变。 */ }
     }
 
     /// <summary>
@@ -347,7 +403,8 @@ internal sealed partial class LocalApiServer
             if (!ReferenceEquals(favorites, captured?.Favorites)) MaterializeBusinessTree(favorites);
             if (!ReferenceEquals(custom, captured?.CustomRecipes)) MaterializeBusinessTree(custom);
             var frame = new BusinessFrame(version, signature, snapshotJson, catalogJson, favoritesJson, customJson, profileJson, authority,
-                snapshot, _businessCatalog, preferences, favorites, custom, BuildBusinessSourceContext(snapshot, authority));
+                snapshot, _businessCatalog, preferences, favorites, custom, BuildBusinessSourceContext(snapshot, authority))
+                { WorkerEpoch = _businessWorker?.Epoch ?? "" };
             _businessCapturedFrame = frame;
             return frame;
         }
@@ -402,6 +459,7 @@ internal sealed partial class LocalApiServer
 
     /// <summary>此方法也在 Unity 队列开始执行时调用，必须只读托管版本且不取得 authority-transition 锁。</summary>
     private bool IsBusinessFrameCurrent(BusinessFrame frame) => !_businessStop.IsCancellationRequested
+        && frame.WorkerEpoch.Length > 0 && frame.WorkerEpoch == _businessWorker?.Epoch
         && (_gameMediaReady?.Invoke() ?? true)
         && frame.Version == Interlocked.Read(ref _businessInputVersion)
         && frame.Authority.AuthorityRevision == _deviceAuthorityStore.ReadAuthorityRevision();
@@ -478,38 +536,20 @@ internal sealed partial class LocalApiServer
             new AutomationResultView(normalTargets, true, false, null)), now);
 
     /// <summary>
-    /// 大推荐树只有引用变化时才重新编码。这里按原字段顺序写入除普客目标外的所有字段；不筛除
-    /// 内层详情、阻断原因或未来新增字段，避免性能优化悄悄裁减前端协议。
+    /// 将本轮执行摘要投影到游戏UI，完整推荐正文直接引用子进程缓冲区；当前普客目标仍由
+    /// 游戏宿主按精确身份重新绑定。所有展示方案和阻断原因都保持公开协议原貌。
     /// </summary>
     private BusinessPublication CreateBusinessPublication(BusinessFrame frame, JsonObject result,
         JsonArray normalTargets, JsonObject gameUiTargets, double calculationMs)
     {
         var focusPlans = PrepareFocusOverlayPlans(frame, result, gameUiTargets);
-        if (!ReferenceEquals(_businessSerializedOrderResult, result))
-        {
-            using var stream = new MemoryStream();
-            using (var writer = new Utf8JsonWriter(stream))
-            {
-                writer.WriteStartObject();
-                foreach (var field in result)
-                {
-                    if (field.Key == "normalExecutionTargets") continue;
-                    writer.WritePropertyName(field.Key);
-                    if (field.Value == null) writer.WriteNullValue(); else field.Value.WriteTo(writer);
-                }
-                writer.WriteEndObject();
-            }
-            var json = Encoding.UTF8.GetString(stream.GetBuffer(), 0, checked((int)stream.Length));
-            _businessSerializedOrderPrefix = json.Length == 2 ? "{" : json[..^1] + ",";
-            _businessSerializedOrderResult = result;
-        }
         var metadata = J.Object(("protocolVersion", BusinessProtocol.Version),
             ("inputVersion", frame.Version.ToString(CultureInfo.InvariantCulture)),
             ("sourceSnapshotSignature", frame.SnapshotSignature), ("sourceContext", frame.SourceContext),
             ("authorityRevision", frame.Authority.AuthorityRevision),
             ("runtimeSets", Cookers.BuildRuntimeSets(frame.Snapshot["recommendationState"], frame.Data)),
             ("gameUiTargets", gameUiTargets), ("calculationMs", calculationMs));
-        return new(metadata.ToJsonString(), _businessSerializedOrderPrefix, normalTargets.ToJsonString(), focusPlans);
+        return new(metadata.ToJsonString(), _businessOrderDisplay, normalTargets.ToJsonString(), focusPlans);
     }
 
     /// <summary>
@@ -632,9 +672,9 @@ internal sealed partial class LocalApiServer
         return slots;
     }
 
-    private string GetBusinessStatusJson(string query)
+    private SegmentedJsonBody GetBusinessStatusBody(string query)
     {
-        if (ReadIntQuery(query, "protocolVersion", 0) != BusinessProtocol.Version) return BusinessProtocolUpgradeRequired();
+        if (ReadIntQuery(query, "protocolVersion", 0) != BusinessProtocol.Version) return SegmentedJsonBody.FromString(BusinessProtocolUpgradeRequired());
         BusinessPublication? published; BusinessFrame? frame; string? error;
         lock (_businessLock)
         {
@@ -653,14 +693,19 @@ internal sealed partial class LocalApiServer
         if (!sameContext || published == null)
         {
             status["protocolVersion"] = BusinessProtocol.Version;
-            return status.ToJsonString();
+            return SegmentedJsonBody.FromString(status.ToJsonString());
         }
-        // 只拼接序列化器产生的对象边界，不直接插入用户文本；唯一大型分配是必要的 HTTP 正文。
+        // NetworkStream逐段写出，完整候选既不转UTF16，也不为每次HTTP轮询分配等大的合并数组。
+        // 只有经私有协议验证的完整对象参与拼接；用户文本始终由JSON序列化器编码。
         var suffix = status.ToJsonString();
-        return string.Concat(published.Metadata[..^1],
-            ",\"recommendations\":", published.RecommendationPrefix, "\"normalExecutionTargets\":",
-            published.NormalTargets, "},", suffix[1..]);
+        var display = published.RecommendationJson;
+        return new(Encoding.UTF8.GetBytes(published.Metadata[..^1] + ",\"recommendations\":"),
+            display[..^1], Encoding.UTF8.GetBytes((display.Length == 2 ? "" : ",")
+                + "\"normalExecutionTargets\":" + published.NormalTargets + "}," + suffix[1..]));
     }
+
+    // 仅供链接生产partial的隔离测试观察JSON；真实HTTP使用上面的分段正文。
+    private string GetBusinessStatusJson(string query) => GetBusinessStatusBody(query).ToJsonString();
 
 
     private string RetryBusinessAutomation(string request, HttpRequestData requestData)

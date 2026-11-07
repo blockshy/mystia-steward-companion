@@ -13,12 +13,18 @@ internal static class BusinessPackageManifest
     internal static readonly string[] Files =
     {
         "MystiaStewardCompanion.BepInEx.dll", "MystiaStewardCompanion.Contracts.dll",
-        "MystiaStewardCompanion.Business.dll", "mystia-steward-companion-updater.exe",
+        "MystiaStewardCompanion.Business.dll", "MystiaStewardCompanion.Worker.dll", "mystia-steward-companion-updater.exe",
         "companion/mystia-steward-companion.exe", "companion/flutter_windows.dll",
         "companion/msvcp140.dll", "companion/vcruntime140.dll", "companion/vcruntime140_1.dll",
         "companion/data/app.so", "companion/data/icudtl.dat", "companion/data/flutter_assets/AssetManifest.bin",
         "companion/data/flutter_assets/FontManifest.json", "companion/data/flutter_assets/NOTICES.Z",
         "companion/THIRD-PARTY-NOTICES.txt",
+        // 完整运行时树逐文件入清单；以下关键启动文件即使在清单生成前遗漏，也必须拒绝。
+        "worker/MystiaStewardCompanion.WorkerHost.exe", "worker/MystiaStewardCompanion.WorkerHost.dll",
+        "worker/MystiaStewardCompanion.WorkerHost.deps.json", "worker/MystiaStewardCompanion.WorkerHost.runtimeconfig.json",
+        "worker/MystiaStewardCompanion.Worker.dll", "worker/MystiaStewardCompanion.Business.dll", "worker/MystiaStewardCompanion.Contracts.dll",
+        "worker/coreclr.dll", "worker/hostfxr.dll", "worker/hostpolicy.dll", "worker/System.Private.CoreLib.dll", "worker/System.Runtime.dll",
+        "worker/LICENSE.txt", "worker/THIRD-PARTY-NOTICES.txt",
     };
     private const string ManifestName = "package-manifest.json";
     private const int MaximumFiles = 8192;
@@ -58,7 +64,8 @@ internal static class BusinessPackageManifest
         {
             AssertKeys(entry, "path", "size", "sha256");
             var name = entry.GetProperty("path").GetString() ?? ""; ValidateRelativePath(name);
-            Require((Files.Contains(name, StringComparer.Ordinal) || name.StartsWith("companion/", StringComparison.Ordinal)) && seen.Add(name), "未知或重复托管路径：" + name);
+            Require((Files.Contains(name, StringComparer.Ordinal) || name.StartsWith("companion/", StringComparison.Ordinal)
+                || name.StartsWith("worker/", StringComparison.Ordinal)) && seen.Add(name), "未知或重复托管路径：" + name);
             exactNames.Add(name);
             RequireCanonicalInteger(entry.GetProperty("size"));
             var size = entry.GetProperty("size").GetInt64(); var expected = entry.GetProperty("sha256").GetString();

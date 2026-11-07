@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 正式发布由打包入口提供受控runtime；规则直接引用唯一C#纯业务模块，不复制评分实现。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MystiaStewardCompanion.WorkerHost</AssemblyName>
+    <RootNamespace>MystiaStewardCompanion.WorkerHost</RootNamespace>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../modules/companion-worker/MystiaStewardCompanion.Worker.csproj" />
+    <ProjectReference Include="../../modules/companion-business/MystiaStewardCompanion.Business.csproj" />
+  </ItemGroup>
+</Project>

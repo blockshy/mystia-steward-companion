@@ -67,7 +67,7 @@ namespace BepInEx.Logging
     {
         public static ICollection<ILogListener> Listeners { get; } = new List<ILogListener>();
 
-        public static void Emit(string message)
+        public static void Emit(object? message)
         {
             var eventArgs = new LogEventArgs(message, LogLevel.Info, new TestLogSource("smoke"));
             foreach (var listener in Listeners.ToArray())

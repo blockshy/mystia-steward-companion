@@ -61,6 +61,7 @@ internal static partial class RuntimeOrderPreparationService
         RuntimeDeliveryItemKind kind,
         string itemName)
     {
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.delivery.commit");
         if (!TryCaptureActiveNightBusinessGeneration(out var sessionGeneration))
         {
             return NotCommittedDelivery($"无法送达 {itemName}：夜间经营会话已结束。");

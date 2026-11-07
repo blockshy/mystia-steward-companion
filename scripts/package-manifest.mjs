@@ -11,14 +11,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const manifestName = 'package-manifest.json';
+// 独立计算进程必须自带运行时和可核验的程序集；单文件/依赖开发机SDK的发布不属于正式包。
+// 除这些启动关键项外，worker/ 的完整 publish 树也逐文件进入同一摘要清单。
+export const workerRequiredFiles = Object.freeze([
+  'MystiaStewardCompanion.WorkerHost.exe', 'MystiaStewardCompanion.WorkerHost.dll',
+  'MystiaStewardCompanion.WorkerHost.deps.json', 'MystiaStewardCompanion.WorkerHost.runtimeconfig.json',
+  'MystiaStewardCompanion.Worker.dll', 'MystiaStewardCompanion.Business.dll', 'MystiaStewardCompanion.Contracts.dll',
+  'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll', 'System.Private.CoreLib.dll', 'System.Runtime.dll',
+  'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt',
+]);
 export const requiredFiles = Object.freeze([
   'MystiaStewardCompanion.BepInEx.dll', 'MystiaStewardCompanion.Contracts.dll',
-  'MystiaStewardCompanion.Business.dll', 'mystia-steward-companion-updater.exe',
+  'MystiaStewardCompanion.Business.dll', 'MystiaStewardCompanion.Worker.dll', 'mystia-steward-companion-updater.exe',
   'companion/mystia-steward-companion.exe', 'companion/flutter_windows.dll',
   'companion/msvcp140.dll', 'companion/vcruntime140.dll', 'companion/vcruntime140_1.dll',
   'companion/data/app.so', 'companion/data/icudtl.dat', 'companion/data/flutter_assets/AssetManifest.bin',
   'companion/data/flutter_assets/FontManifest.json', 'companion/data/flutter_assets/NOTICES.Z',
   'companion/THIRD-PARTY-NOTICES.txt',
+  ...workerRequiredFiles.map(name => `worker/${name}`),
 ]);
 export const defaultPreservedPaths = Object.freeze(['logs', 'diagnostics', 'exports', 'user-data']);
 const limit = { count: 8192, file: 536870912, total: 2147483648, manifest: 4194304 };
@@ -72,7 +82,7 @@ function keys(value, expected, label) {
   requireValue(value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).sort().join('|') === [...expected].sort().join('|'), `${label}字段集合无效。`);
 }
-function isManaged(relative) { return requiredFiles.includes(relative) || relative.startsWith('companion/'); }
+function isManaged(relative) { return requiredFiles.includes(relative) || relative.startsWith('companion/') || relative.startsWith('worker/'); }
 function isPreserved(relative, prefixes) { return prefixes.some(prefix => relative === prefix || relative.startsWith(`${prefix}/`)); }
 
 /** JSON.parse 会静默覆盖重复字段；先按对象作用域检查 key，和 C#/serde 的拒绝语义一致。 */
@@ -135,7 +145,7 @@ export function validatePackageRecords(tree, manifestText, { allowPreserved = fa
     const actual = tree.get(file.path); requireValue(actual && actual.size === file.size && actual.sha256 === file.sha256, `载荷缺失/大小/摘要不匹配：${file.path}`);
   }
   for (const name of requiredFiles) requireValue(managed.has(name), `缺少必需组件：${name}`);
-  for (const prefix of preservePaths) { validateRelativePath(prefix); requireValue(!isManaged(prefix) && prefix !== 'companion' && prefix !== manifestName, '附加保留路径不能覆盖托管命名空间。'); }
+  for (const prefix of preservePaths) { validateRelativePath(prefix); requireValue(!isManaged(prefix) && !['companion','worker',manifestName].includes(prefix), '附加保留路径不能覆盖托管命名空间。'); }
   for (const name of tree.keys()) requireValue(name === manifestName || managed.has(name)
     || (allowPreserved && !isManaged(name) && isPreserved(name, preservePaths)), `发现清单外文件：${name}`);
   return manifest;
@@ -146,7 +156,7 @@ export function repositoryMetadata(repository) {
   repository = path.resolve(repository); // 去掉 URL 转本地路径后的尾分隔符，确保 Git 安全目录匹配精确工作区。
   const git = args => { const r = spawnSync('git', ['-c', `safe.directory=${repository.replaceAll('\\','/')}`, ...args], {cwd:repository,encoding:'utf8',windowsHide:true}); if(r.status!==0)throw new Error(r.stderr);return r.stdout.trim(); };
   const names = git(['ls-files','-coz','--exclude-standard']).split('\0').filter(name =>
-    (/^(apps\/companion-flutter|packages|modules|mods\/bepinex\/(?:src|tools)|native|scripts|assets)\//u.test(name)
+    (/^(apps\/(?:companion-flutter|companion-worker)|packages|modules|mods\/bepinex\/(?:src|tools)|native|scripts|assets)\//u.test(name)
       || ['toolchain.lock.json','package.json','pnpm-lock.yaml','global.json','rust-toolchain.toml','.cargo/config.toml','Directory.Build.props','Directory.Build.targets','NOTICE','LICENSE','mods/bepinex/MystiaStewardCompanion.BepInEx.csproj','mods/bepinex/References/references.lock.json'].includes(name))
     && existsSync(path.join(repository,name)));
   const source = [...new Set(names)].sort().map(name => {

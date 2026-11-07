@@ -2,15 +2,20 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createServer } from 'vite';
+import { nativeReferencePlugin, installOrderReference } from './native-order-reference.mjs';
+import { specialReferenceFunctions, installSpecialReference } from './native-special-reference.mjs';
 
 // 旧 TS 仅作为迁移期离线 oracle；生产不得引用测试宿主或以旧算法作隐式回退。
 // 所有比较均检查完整 JSON 值树及纯函数输入不变性，覆盖推荐、特殊经营和 UI 精确身份。
-const vite = await createServer({ configFile: 'tests/reference-client/vite.config.ts', server: { middlewareMode: true, hmr: false, watch: null }, appType: 'custom', logLevel: 'silent' });
+const vite = await createServer({ configFile: 'tests/reference-client/vite.config.ts', plugins: [nativeReferencePlugin(specialReferenceFunctions)], server: { middlewareMode: true, hmr: false, watch: null }, appType: 'custom', logLevel: 'silent' });
 try {
   const load = path => vite.ssrLoadModule(`/src/${path}.ts`);
   const [service, details, registry, ui, keys, preferences, indexes, engine, yuyuko, positive] = await Promise.all([
     load('companion/domain/service-recommendations'), load('companion/domain/normal-order-details'), load('companion/domain/special-business/registry'), load('companion/domain/game-ui-targets'), load('companion/domain/normal-order-key'), load('companion/preferences'), load('lib/recommendation-data'), load('recommendation-engine/index'), load('companion/domain/special-business/yuyuko-challenge'), load('companion/domain/special-business/yuyuko-positive-spell'),
   ]);
+  const [normalShared, rulesShared] = await Promise.all([load('companion/domain/special-business/normal-targets/shared'), load('companion/domain/special-business/rules/shared')]);
+  const hooks = installOrderReference({ engine, registry });
+  installSpecialReference(hooks, { engine, registry, normalShared, rulesShared, yuyuko, positive });
   const fixtures = [];
   const clean = value => JSON.parse(JSON.stringify(value));
   // 冻结 oracle 不修改：只在本测试边界移除已退出当前协议的排序选项。
@@ -99,6 +104,20 @@ try {
     add('rule', { specialBusiness: s, role }); add('requires', { specialBusiness: s, role }); add('wire', { specialBusiness: s, role, generation: 3 });
   }
   const baseline = add('orders', base, 'ordinary-order');
+  // 完整订单入口必须保留新增酒水厌恶；特殊画像即使没有营业地点，也应通过精确 ID
+  // 映射携带相同事实。这里验证最终 customer、demand、评分排序和展示行的完整 JSON。
+  const beverageHateCustomer = { ...customer, beverageNegativeTags: ['低酒精'] };
+  add('orders', { ...base, data: { ...data, rareCustomers: [beverageHateCustomer],
+    rareCustomerProfiles: [beverageHateCustomer] } }, 'ordinary-beverage-negative-profile');
+  const noPlaceProfile = { ...beverageHateCustomer, id: 19, places: [] };
+  add('orders', { ...base, data: { ...data, rareCustomerProfiles: [...data.rareCustomerProfiles, noPlaceProfile] },
+    specialBusiness: { ...special, challengeType: 'Challenge_Yuyuko', phase: 'Phase 3' },
+    orders: [{ ...order, guestId: 19, specialBusinessRole: 'yuyuko-boss-order' }],
+    normalOrders: [] }, 'special-no-place-beverage-negative-profile');
+  add('normal', { order: { ...normal, specialBusinessRole: 'wacky-ghost-order' },
+    specialBusiness: special, runtime, preferences: base.preferences,
+    data: { ...data, rareCustomers: [beverageHateCustomer] }, dataSignature: 'synthetic-beverage-negative',
+    rejectedRecipeKeys: [] }, 'synthetic-beverage-negative-profile');
   for (const [i, s] of scenarios.entries()) {
     const role = s?.challengeType?.includes('Yuyuko') ? 'yuyuko-boss-order' : s?.challengeType === 'Story_BloodPondHell' ? 'yuuma-boss-order' : s?.challengeType?.startsWith('Story_Mizuchi') ? s.challengeType === 'Story_Mizuchi' ? 'mizuchi-story-possessed-order' : 'mizuchi-trial-possessed-order' : 'wacky-koishi-boss';
     const payload = { ...base, dataSignature: `scenario-${i}`, specialBusiness: s, orders: [{ ...order, specialBusinessRole: role }], normalOrders: [{ ...normal, specialBusinessRole: role, runtimeGuestId: role === 'yuuma-boss-order' ? 1003 : normal.runtimeGuestId }] };
@@ -246,6 +265,10 @@ try {
   }
 
   const koishiSpecial = { ...special, phase: 'Phase 3', wackyKoishiShieldBroken: true,
+    // 计分表缺失会在进入规划前阻断，剩余次数自然不再影响缓存。规划失效测试必须
+    // 提供本轮可用的完整映射，另外的缺表场景仍明确验证 fail closed。
+    wackyKoishiRulesAvailable: true, wackyKoishiLevelToDamage: { 0: 0, 1: 5, 2: 9, 3: 14, 4: 20, 5: 27 },
+    wackyKoishiFoodPreferenceTags: [], wackyKoishiFoodHateTags: [], wackyKoishiBeveragePreferenceTags: [],
     maxValue: 100, targetValue: 12, currentValue: 8 };
   const koishiCacheBase = { ...semanticBase, dataSignature: 'semantic-koishi-planning-cache',
     data: cacheGroupData('semantic-koishi-planning'),

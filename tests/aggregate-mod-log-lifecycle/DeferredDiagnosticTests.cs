@@ -12,6 +12,12 @@ internal static class DeferredDiagnosticTests
     private static FieldInfo Field(string name) => Service.GetField(name, BindingFlags.NonPublic | BindingFlags.Static)
         ?? throw new InvalidOperationException($"缺少诊断字段 {name}");
     private static object WriterLock => Field("SyncRoot").GetValue(null)!;
+    private static object? Session => Field("_session").GetValue(null);
+    private static long SessionNumber(string name)
+    {
+        var session = Session;
+        return session == null ? 0 : Convert.ToInt64(session.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(session));
+    }
 
     public static void Run(string root)
     {
@@ -59,7 +65,7 @@ internal static class DeferredDiagnosticTests
             producer.Start();
             producerStarted = true;
             Require(submitted.Wait(TimeSpan.FromSeconds(3)), "延迟窗口提交仍等待生产写入锁/磁盘。");
-            Require(ordinary.IsAlive && !stream.Release.IsSet, "尚未证明提交结束时磁盘仍阻塞。");
+            Require(ordinary.Join(TimeSpan.FromSeconds(3)) && !stream.Release.IsSet, "普通入口也必须在后台磁盘仍阻塞时完成提交。");
         }
         finally
         {
@@ -84,7 +90,7 @@ internal static class DeferredDiagnosticTests
                     AggregateModLogService.AppendDeferredSection("performance", $"unique-{worker}-{index}", "第一行\r\n第二行\r末行");
             })).ToArray());
             submittedBy = DateTimeOffset.Now;
-            Require((int)Field("_deferredCount").GetValue(null)! == 64, "队列丢失已提交条目。");
+            Require(SessionNumber("Count") == 64, "队列丢失已提交条目。");
             Thread.Sleep(30);
         }
         AggregateModLogService.Shutdown();
@@ -119,7 +125,7 @@ internal static class DeferredDiagnosticTests
         Require(oldText.Contains("belongs-to-old-session", StringComparison.Ordinal), "重配没有排空旧文件。");
         Require(!newText.Contains("belongs-to-old-session", StringComparison.Ordinal), "旧会话诊断泄漏到新路径。");
         Require(newText.Contains("belongs-to-new-session", StringComparison.Ordinal), "新会话诊断丢失。");
-        Require((int)Field("_deferredCount").GetValue(null)! == 0 && (long)Field("_deferredBytes").GetValue(null)! == 0, "关闭后队列预算未释放。");
+        Require(Session == null, "关闭后旧会话仍被活动入口持有。");
     }
 
     private static void VerifyBoundedPressureIsReported(string root)
@@ -129,8 +135,8 @@ internal static class DeferredDiagnosticTests
         {
             for (var index = 0; index < AggregateModLogService.MaximumDeferredSections + 3; index++)
                 AggregateModLogService.AppendDeferredSection("performance", $"bounded-{index}", "value");
-            Require((int)Field("_deferredCount").GetValue(null)! == AggregateModLogService.MaximumDeferredSections, "慢盘时队列条数越界。");
-            Require((long)Field("_deferredDroppedSections").GetValue(null)! == 3, "容量压力没有记录精确丢弃数。");
+            Require(SessionNumber("Count") == AggregateModLogService.MaximumDeferredSections, "慢盘时队列条数越界。");
+            Require(SessionNumber("DroppedSections") == 3, "容量压力没有记录精确丢弃数。");
         }
         AggregateModLogService.Shutdown();
         Require(File.ReadAllText(path).Contains("droppedSections=3", StringComparison.Ordinal), "容量损失没有写入明确日志标记。");
@@ -142,7 +148,7 @@ internal static class DeferredDiagnosticTests
         lock (WriterLock)
         {
             AggregateModLogService.AppendDeferredSection("performance", "too-large", new string('x', (int)AggregateModLogService.MaximumDeferredBytes));
-            Require((int)Field("_deferredCount").GetValue(null)! == 0 && (long)Field("_deferredBytes").GetValue(null)! == 0, "超大段落没有撤回预算。");
+            Require(SessionNumber("Count") == 0 && SessionNumber("Bytes") == 0, "超大段落没有撤回预算。");
             AggregateModLogService.AppendDeferredSection("performance", "small-after-large", "retained");
         }
         AggregateModLogService.Shutdown();
@@ -150,7 +156,7 @@ internal static class DeferredDiagnosticTests
         Require(!text.Contains("too-large", StringComparison.Ordinal) && text.Contains("small-after-large", StringComparison.Ordinal), "超大段落影响正常诊断。");
         Require(text.Contains("droppedSections=1", StringComparison.Ordinal), "字节超限没有记录。");
         AggregateModLogService.AppendDeferredSection("performance", "disabled", "must-not-queue");
-        Require((int)Field("_deferredCount").GetValue(null)! == 0, "日志关闭后仍接受延迟段落。");
+        Require(Session == null, "日志关闭后仍接受延迟段落。");
     }
 
     private static void VerifyFailureDoesNotReplayUnknownSection(string root)

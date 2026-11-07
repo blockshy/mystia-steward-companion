@@ -1,14 +1,14 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-构建 Flutter Windows、独立 updater、三个 C# DLL 和可选正式签名 Android APK。
+构建 Flutter Windows、独立 updater、四个 C# DLL、自包含计算进程和可选正式签名 Android APK。
 .DESCRIPTION
 所有 SDK 均按根锁校验；Windows 包先在暂存区全量验证，再替换 dist。不会安装游戏、
 创建标签或发布 Release。Flutter SDK 必须明确指定，无法从 PATH 悄悄选择其他版本。
 #>
 [CmdletBinding()]
 param(
-    [string]$Configuration = 'Release',
+    [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Configuration = 'Release',
     [string]$FlutterSdkRoot = $env:MYSTIA_FLUTTER_SDK_ROOT,
     [string]$ReferenceDir = $env:MYSTIA_REFERENCE_DIR,
     [switch]$SkipInstall,
@@ -44,8 +44,36 @@ try {
     Invoke-Checked 'node' ($flutter + 'format-check')
     Invoke-Checked 'node' ($flutter + 'generated-check')
     Invoke-Checked 'node' @('tests/build-artifacts/windows-runtime-audit.mjs')
+    Invoke-Checked 'node' @('tests/build-artifacts/worker-runtime-audit.mjs')
     # 干净 runner 与本机走同一路线：从锁定分发包恢复宿主运行依赖，再构建真实 HTTP 宿主。
     & (Join-Path $repository 'scripts/restore-bepinex-test-runtime.ps1')
+    # 正式计算进程必须在HTTP验证前完成发布：它自带固定net6运行时，不依赖用户机器安装SDK。
+    # 不启用single-file/trimming，进程握手须核验同目录WorkerHost/Business的真实程序集摘要。
+    $workerParent = [IO.Path]::GetFullPath((Join-Path $repository "apps/companion-worker/bin/$Configuration/publish"))
+    $workerOutput = Join-Path $workerParent 'win-x64'
+    if (-not ([IO.Directory]::GetParent([IO.Path]::GetFullPath($workerOutput)).FullName.Equals($workerParent, [StringComparison]::OrdinalIgnoreCase))) {
+        throw '计算进程输出不在预期构建目录。'
+    }
+    # dotnet publish不会移除已不再产出的旧文件。仅清理已核验的专属bin输出，拒绝任何重解析跳转；
+    # 这不是游戏安装路径，发布失败不会触碰现有dist或真实游戏。
+    $cursor = [IO.Path]::GetFullPath($workerOutput)
+    while ($cursor) {
+        if ((Test-Path -LiteralPath $cursor) -and ((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "计算输出路径包含重解析点：$cursor" }
+        $parent = [IO.Directory]::GetParent($cursor); $cursor = if ($parent) { $parent.FullName } else { '' }
+    }
+    if (Test-Path -LiteralPath $workerOutput) {
+        foreach ($item in Get-ChildItem -LiteralPath $workerOutput -Recurse -Force) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "计算输出包含链接：$($item.FullName)" }
+        }
+        Remove-Item -LiteralPath $workerOutput -Recurse -Force
+    }
+    Invoke-Checked 'dotnet' @('publish', 'apps/companion-worker/MystiaStewardCompanion.WorkerHost.csproj',
+        '-c', $Configuration, '-r', 'win-x64', '--self-contained', 'true', '-o', $workerOutput,
+        '-p:RuntimeFrameworkVersion=6.0.36', '-p:TargetLatestRuntimePatch=false', '-p:UseAppHost=true',
+        '-p:PublishSingleFile=false', '-p:PublishTrimmed=false', '-p:NuGetAudit=false')
+    Invoke-Checked 'node' @('scripts/worker-runtime.mjs', 'complete-licenses', $workerOutput,
+        (Join-Path $repository 'apps/companion-worker/obj/project.assets.json'))
+    Invoke-Checked 'node' @('scripts/worker-runtime.mjs', 'verify', $workerOutput)
     # 真实 HTTP 测试链接当前 Mod 源码，必须在严格参考包预检后生成宿主，不允许拿旧DLL充数。
     Invoke-Checked 'dotnet' @('build', 'tests/flutter-contracts/host/FlutterContractsHost.csproj', '-c', 'Release', "-p:ReferenceDir=$ReferenceDir", '-p:NuGetAudit=false')
     Invoke-Checked 'node' ($flutter + 'verify')
@@ -58,7 +86,7 @@ try {
     # 三种语言读取同一个临时目录，验证真实二进制校验器的一致性；不会执行任何夹具载荷。
     Invoke-Checked 'node' @('tests/csharp-business-package/package-manifest-audit.mjs', '--rust', (Join-Path $cargoRoot 'release/mystia-steward-companion-updater.exe'), '--dotnet', 'tests/csharp-business-package/bin/Release/net6.0/CSharpBusinessPackageSmoke.dll')
     Invoke-Checked 'dotnet' @('build', 'mods/bepinex/MystiaStewardCompanion.BepInEx.csproj', '-c', $Configuration, "-p:ReferenceDir=$ReferenceDir", '-p:NuGetAudit=false')
-    if (-not $SkipPackage) { & (Join-Path $PSScriptRoot 'package-release.ps1') -Configuration $Configuration }
+    if (-not $SkipPackage) { & (Join-Path $PSScriptRoot 'package-release.ps1') -Configuration $Configuration -WorkerDirectory $workerOutput }
     if ($BuildAndroidApk) {
         # 签名材料仅由调用方或 CI 提供。签名指纹/ABI/applicationId/版本逐项验证后才进入 dist。
         $previousSdk = $env:MYSTIA_FLUTTER_SDK_ROOT

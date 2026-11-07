@@ -11,7 +11,29 @@ namespace MystiaStewardCompanion.Save;
 internal sealed record RuntimeCookerBackgroundSurface(Sprite Sprite, Vector3 Position, Matrix4x4 Geometry,
     int Layer, int SortingLayer, int SortingOrder, nint TemplatePointer, string SortingContext)
 {
-    internal static RuntimeCookerBackgroundSurface Read(RuntimeCookerGridPosition position, SpriteRenderer cooker)
+    // 轻检只读源身份与图块矩阵；不枚举模板renderer、不生成几何、不读回纹理。
+    internal readonly record struct SourceIdentity(nint Sprite, int SpriteInstance, nint Texture,
+        int TextureInstance, nint Template, int TemplateInstance, nint Map, int MapInstance, Matrix4x4 TileMatrix);
+    private static MethodInfo? _readTileMethod;
+
+    internal static SourceIdentity ReadIdentity(RuntimeCookerGridPosition position)
+    {
+        var (manager, sprite) = ReadSource(position);
+        var texture = sprite.texture;
+        if (texture == null) throw new InvalidOperationException("cooker placement texture unavailable");
+        var selection = RuntimeReflectionUtility.GetMemberValue(manager, "onSelection");
+        if (selection is not Component component || component == null)
+            throw new InvalidOperationException("cooker placement template unavailable");
+        var map = RuntimeReflectionUtility.GetMemberValue(manager, "interactable")
+            ?? throw new InvalidOperationException("cooker tilemap unavailable");
+        if (map.GetType().FullName != "UnityEngine.Tilemaps.Tilemap" || map is not UnityEngine.Object mapObject || mapObject == null)
+            throw new InvalidOperationException("cooker tilemap identity unavailable");
+        return new(sprite.Pointer, sprite.GetInstanceID(), texture.Pointer, texture.GetInstanceID(),
+            component.Pointer, component.GetInstanceID(), mapObject.Pointer, mapObject.GetInstanceID(),
+            Invoke<Matrix4x4>(map, "GetTransformMatrix", new Vector3Int(position.X, position.Y, position.Z)));
+    }
+
+    private static (object Manager, Sprite Sprite) ReadSource(RuntimeCookerGridPosition position)
     {
         var managerType = RuntimeReflectionUtility.FindType("NightScene.Tiles.TileManager")
             ?? throw new InvalidOperationException("cooker tile manager type unavailable");
@@ -20,7 +42,7 @@ internal sealed record RuntimeCookerBackgroundSurface(Sprite Sprite, Vector3 Pos
         var manager = RuntimeReflectionUtility.GetStaticMemberValue(managerType, "Instance")
             ?? throw new InvalidOperationException("cooker tile manager unavailable");
         var point = new Vector3Int(position.X, position.Y, position.Z);
-        var readTile = managerType.GetMethod("GetInteractableType", BindingFlags.Instance | BindingFlags.Public,
+        var readTile = _readTileMethod ??= managerType.GetMethod("GetInteractableType", BindingFlags.Instance | BindingFlags.Public,
             null, new[] { typeof(Vector3Int), tileType.MakeByRefType() }, null)
             ?? throw new InvalidOperationException("cooker tile lookup unavailable");
         object?[] arguments = { point, null };
@@ -33,6 +55,14 @@ internal sealed record RuntimeCookerBackgroundSurface(Sprite Sprite, Vector3 Pos
         var sprite = RuntimeReflectionUtility.GetMemberValue(tile, "sprite") as Sprite
             ?? throw new InvalidOperationException("cooker placement sprite unavailable");
         if (sprite == null || sprite.Pointer == IntPtr.Zero) throw new InvalidOperationException("cooker placement sprite destroyed");
+
+        return (manager, sprite);
+    }
+
+    internal static RuntimeCookerBackgroundSurface Read(RuntimeCookerGridPosition position, SpriteRenderer cooker)
+    {
+        var (manager, sprite) = ReadSource(position);
+        var point = new Vector3Int(position.X, position.Y, position.Z);
         var map = RuntimeReflectionUtility.GetMemberValue(manager, "interactable")
             ?? throw new InvalidOperationException("cooker interactable tilemap unavailable");
         if (map.GetType().FullName != "UnityEngine.Tilemaps.Tilemap")

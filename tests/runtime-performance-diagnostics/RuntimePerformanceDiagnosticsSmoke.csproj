@@ -9,6 +9,11 @@
   <ItemGroup>
     <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="RuntimePerformanceDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeFrameStallDiagnostics.cs" Link="RuntimeFrameStallDiagnostics.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeFrameStallDiagnostics.Arrivals.cs" Link="RuntimeFrameStallDiagnostics.Arrivals.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeCommittedActionRefresh.cs" Link="RuntimeCommittedActionRefresh.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/AutomationActionYieldPolicy.cs" Link="AutomationActionYieldPolicy.cs" />
+    <Compile Include="../../mods/bepinex/src/LocalApi/OrderPreparationModels.cs" Link="OrderPreparationModels.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeGcPauseDiagnostics.cs" Link="RuntimeGcPauseDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeInactiveVisualSweep.cs" Link="RuntimeInactiveVisualSweep.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimePeriodicSnapshotRefresh.cs" Link="RuntimePeriodicSnapshotRefresh.cs" />
     <EmbeddedResource Include="../../mods/bepinex/src/Ui/StewardOverlayController.cs" LogicalName="StewardOverlayController.cs" />

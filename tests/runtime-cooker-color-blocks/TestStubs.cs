@@ -11,7 +11,9 @@ namespace UnityEngine
         public string name = "";
         public HideFlags hideFlags;
         public readonly nint Pointer;
-        protected Object() { Pointer = ++Created; Objects.Add(this); }
+        public int InstanceIdentity;
+        protected Object() { Pointer = ++Created; InstanceIdentity = Created; Objects.Add(this); }
+        public int GetInstanceID() => InstanceIdentity;
         public static void Destroy(Object value)
         {
             if (value.Destroyed) return;
@@ -507,7 +509,8 @@ namespace NightScene.Tiles
     public sealed class SelectionCluster : UnityEngine.Component
     {
         public UnityEngine.SpriteRenderer[] Renderers = Array.Empty<UnityEngine.SpriteRenderer>();
-        public T[] GetObjects<T>() => Renderers.Cast<T>().ToArray();
+        public int SurfaceReads;
+        public T[] GetObjects<T>() { SurfaceReads++; return Renderers.Cast<T>().ToArray(); }
     }
     public sealed class TileManager
     {
@@ -517,7 +520,8 @@ namespace NightScene.Tiles
         public UnityEngine.Tilemaps.Tilemap interactable = new();
         public SelectionCluster onSelection = null!;
         public int GetInteractableType(UnityEngine.Vector3Int position, out InteractableTile tile)
-        { tile = TilesByPosition.TryGetValue(position, out var mapped) ? mapped : Tile; return tile.type; }
+        { SurfaceReads++; tile = TilesByPosition.TryGetValue(position, out var mapped) ? mapped : Tile; return tile.type; }
+        public int SurfaceReads;
     }
 }
 namespace MystiaStewardCompanion.Save

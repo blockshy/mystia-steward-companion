@@ -14,15 +14,31 @@ function run(command, args) {
 // 固定参考文件必须等于声明的 main 提交；测试不重生成 oracle，防止误把当前实现当作预期答案。
 run(process.execPath, ['tests/reference-client/freeze-reference.mjs']);
 
+// 生产计算必须位于真实子进程；独立专项验证长度边界、版本化组件、完整展示/执行摘要、
+// 退出epoch撤销、超时、取消和父进程结束。全目录长回归另有独立入口，不重复加入日常门禁。
+run('dotnet', ['build', 'apps/companion-worker/MystiaStewardCompanion.WorkerHost.csproj', '-c', 'Release', '-m:1', '-p:UseAppHost=false', '-p:NuGetAudit=false']);
+run('dotnet', ['build', 'tests/companion-worker/CompanionWorkerSmoke.csproj', '-c', 'Release', '-m:1', '-p:UseAppHost=false', '-p:NuGetAudit=false']);
+if (!process.env.DOTNET_ROOT) throw new Error('真实计算进程专项要求先加载锁定开发入口，缺少DOTNET_ROOT。');
+run('dotnet', ['tests/companion-worker/bin/Release/net6.0/CompanionWorkerSmoke.dll',
+  path.join(root, 'apps/companion-worker/bin/Release/net6.0/MystiaStewardCompanion.WorkerHost.dll'),
+  // 由已加载开发入口提供dotnet，测试子进程仍使用同一锁定安装，不能退回PATH中的其它运行时。
+  path.join(process.env.DOTNET_ROOT, process.platform === 'win32' ? 'dotnet.exe' : 'dotnet')]);
+
 const projects = [
   ['csharp-recommendations', 'CSharpRecommendations', false],
   ['csharp-business-orders', 'CSharpBusinessOrders', false],
+  // 精确 Top-K 对照完整扫描，覆盖原生评价分组剪枝、预算、稳定并列及任务/收藏首项。
+  ['recommendation-pair-search', 'RecommendationPairSearch', true],
   ['csharp-automation', 'CSharpAutomationSmoke', true],
   ['csharp-business-host', 'CSharpBusinessHost', true],
   ['csharp-game-ui-targets', 'CSharpGameUiTargetsSmoke', true],
   // 特殊成品、保温箱事务与稀客参与队列使用隔离托管边界，不依赖真实游戏。
   ['dark-cuisine-task-priority', 'DarkCuisineTaskPriority', true],
   ['runtime-dark-cuisine', 'RuntimeDarkCuisineSmoke', true],
+  // 原生计分表完整读取、故障拒绝及不可变复制；受控集合不执行游戏原生代码。
+  ['runtime-koishi-rules', 'RuntimeKoishiRulesSmoke', true],
+  // 已核对的原生评分及恋恋规则生命周期；真实Hook执行仍由游戏内验收覆盖。
+  ['native-evaluation', 'NativeEvaluationSmoke', true],
   ['runtime-rare-guest-participation', 'RuntimeRareGuestParticipationSmoke', true],
   ['csharp-business-package', 'CSharpBusinessPackageSmoke', true],
   ['local-api-storage', 'LocalApiStorageSmoke', true],
@@ -31,11 +47,15 @@ const projects = [
   ['runtime-automation-control', 'RuntimeAutomationControlSmoke', true],
   // 主线程采集复用与整段日志写入使用独立托管夹具，串行纳入同一离线门禁。
   ['runtime-snapshot-read-cache', 'RuntimeSnapshotReadCacheSmoke', true],
+  // 非空订单的归并与首次观察独立验证，覆盖完整字段、经营换代及可变集合所有权。
+  ['runtime-normal-order-projection', 'RuntimeNormalOrderProjectionSmoke', true],
   ['runtime-game-media', 'RuntimeGameMediaSmoke', true],
   ['aggregate-mod-log-lifecycle', 'AggregateModLogLifecycleSmoke', true],
   // 隔离父/子测试进程验证环境继承，不启动游戏、管家或 Steam，不改变机器级配置。
   ['companion-process-environment', 'CompanionProcessEnvironmentSmoke', true],
   ['runtime-performance-diagnostics', 'RuntimePerformanceDiagnosticsSmoke', true],
+  // 推荐诊断仅记录有界数值；覆盖关闭时零分配、线程所有权、异常隔离和逐请求采样。
+  ['recommendation-diagnostics', 'RecommendationDiagnosticsSmoke', true],
   // 游戏内只读专注层用托管UGUI夹具验证输入隔离、几何、销毁与稳定帧开销。
   ['runtime-game-focus-overlay', 'RuntimeGameFocusOverlaySmoke', true],
   // 游戏电脑显示配置独立验证历史迁移、原字节备份、并发修订及真实文件写失败。
@@ -81,11 +101,29 @@ run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost
 run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--page-subscriptions']);
 // 已进入主线程队列的自动化命令不得跨资源重读恢复；真实生产许可闭包接受相同门禁验证。
 run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--game-media-gate']);
+// 真实计算进程在原生命令排队期间退出时，旧epoch许可必须撤销；恢复同步不能重放已提交动作。
+run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--worker-epoch']);
 for (const directory of ['csharp-recommendations', 'csharp-business-orders', 'csharp-automation']) {
   run(process.execPath, [`tests/${directory}/differential.mjs`]);
 }
 // 两侧独立候选只能忽略另一侧需求；冷算/命中值树均不得与输入或下一次结果共享可变节点。
 run(process.execPath, ['tests/csharp-business-orders/candidate-cache.mjs']);
+// 用冻结安装基线生成的完整候选指纹约束延迟物化；不允许通过缩小搜索宽度降低分配。
+run(process.execPath, ['tests/csharp-business-orders/search-allocation-equivalence.mjs']);
+// 完整料理候选在原总容量内压缩保留；禁止通过截短候选或共享可变树制造命中。
+run(process.execPath, ['tests/csharp-business-orders/food-cache-retention.mjs']);
+// 紧凑值图保留未知字段、重复项和数字语义；损坏正文拒绝并受原缓存容量约束。
+run(process.execPath, ['tests/csharp-business-orders/frozen-food-values.mjs']);
+// 同步借用输入仍必须保持旧编码/完整结果，并隔离返回值与调用方输入的节点所有权。
+run(process.execPath, ['tests/csharp-business-orders/order-input-view.mjs']);
+// 普客最终选择在历史稀客投影占满时也必须驻留；身份重绑和真依赖变化分别验证。
+run(process.execPath, ['tests/csharp-business-orders/normal-selection-cache.mjs']);
+// 恋恋三阶段按原点单先缩小目录，语义缓存仍重绑当前身份；护盾、破盾与分身分别核验。
+run(process.execPath, ['tests/csharp-business-orders/wacky-phase-three-cache.mjs']);
+// 连续新快照下八笔怪诞普客须实际推进；旧身份、过期帧与到期租约不得因缓存恢复许可。
+run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--wacky-backlog']);
+// 送酒确认后先发布新快照，再由宿主重新规划开锅；持续输入中八身份必须各送一次酒并完成。
+run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--wacky-backlog', '--beverage-yield']);
 // 完整候选重排之后再截取；覆盖后位任务/收藏提升与公开可变 JSON 的独立所有权。
 run(process.execPath, ['tests/csharp-business-orders/plan-materialization.mjs']);
 // 人工大目录的八种需求覆盖整条命中消费链，防止只测求解缓存却遗漏编排/发布的大复制。

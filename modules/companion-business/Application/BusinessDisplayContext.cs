@@ -19,6 +19,9 @@ public static class BusinessDisplayContext
         "active", "challengeTypeAvailable", "challengeType", "phase", "foodTargetTags", "beverageTargetTags",
         "requiredExtraIngredientIds", "yuumaFoodTargetRevision", "wackyKoishiShieldBroken",
         "wackyKoishiFoodPreferenceTags", "wackyKoishiFoodHateTags", "wackyKoishiBeveragePreferenceTags",
+        // 等级映射决定破防投食分；规则不可用或修订变化后，旧方案不能继续附到当前订单。
+        // 诊断文本不参与作用域，避免相同失败事实只因解释文字改变而反复清空展示。
+        "wackyKoishiRulesAvailable", "wackyKoishiRuleRevision", "wackyKoishiLevelToDamage",
     };
 
     /// <summary>
@@ -30,11 +33,30 @@ public static class BusinessDisplayContext
     {
         var context = new JsonObject();
         foreach (var field in SnapshotFields) context[field] = J.Clone(snapshot[field]);
+        // 流行规则改变会直接改变原生评价，不能把旧方案继续当作同场景的只读结果展示。
+        // 老快照未声明完整采集能力时保留原有展示兼容；集合去重并按Ordinal排序，与Dart一致。
+        JsonObject? popularity = null;
+        if (snapshot["recommendationState"] is JsonObject state && state.ContainsKey("popularityTagsAvailable"))
+        {
+            popularity = new JsonObject { ["popularityTagsAvailable"] = J.Clone(state["popularityTagsAvailable"]) };
+            foreach (var field in new[] { "popularFoodTags", "popularHateFoodTags", "popularBeverageTags", "popularHateBeverageTags" })
+                popularity[field] = state[field] is JsonArray tags
+                    ? new JsonArray(tags.Select(tag => J.Str(tag)).Distinct(StringComparer.Ordinal)
+                        .OrderBy(tag => tag, StringComparer.Ordinal).Select(tag => (JsonNode?)JsonValue.Create(tag)).ToArray())
+                    : J.Clone(state[field]);
+        }
+        context["popularity"] = popularity;
         JsonObject? special = null;
         if (snapshot["specialBusiness"] is JsonObject source)
         {
             special = new JsonObject();
             foreach (var field in SpecialFields) special[field] = J.Clone(source[field]);
+            // 字典的枚举顺序不属于评分语义。固定等级键顺序，使托管匹配与客户端 canonicalJson
+            // 一致，避免同一张原生表以不同顺序复制后被误判为另一个展示来源。
+            if (source["wackyKoishiLevelToDamage"] is JsonObject damageByLevel)
+                special["wackyKoishiLevelToDamage"] = new JsonObject(damageByLevel
+                    .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                    .Select(pair => new KeyValuePair<string, JsonNode?>(pair.Key, J.Clone(pair.Value))));
             foreach (var field in new[] { "currentValue", "maxValue", "targetValue" })
                 special[field] = J.Bool(source["wackyKoishiShieldBroken"]) ? J.Clone(source[field]) : null;
             special["error"] = J.Bool(source["challengeTypeAvailable"]) ? null : J.Clone(source["error"]);

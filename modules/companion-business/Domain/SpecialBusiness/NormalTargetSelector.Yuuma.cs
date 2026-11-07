@@ -8,7 +8,7 @@ namespace MystiaStewardCompanion.Business.Domain.SpecialBusiness;
 public static partial class NormalTargetSelector
 {
     /// <summary>血池地狱坚持原订单，目标标签不足时仅允许明确标记的受控推进。</summary>
-    private static JsonObject SelectYuuma(JsonObject args, OrderCandidateCache cache)
+    private static JsonObject SelectYuuma(SelectionInput args, OrderCandidateCache cache)
     {
         var s = Obj(args["specialBusiness"]); var o = Obj(args["order"]); var data = Obj(args["data"]); var role = Str(o["specialBusinessRole"]).Trim(); var label = SpecialBusinessRules.TextOr(Str(s["displayName"]).Trim(), Str(s["challengeType"]));
         if (role == "yuuma-order-unverified") return Empty($"{label}订单角色身份尚未确认，自动化目标已暂停。");

@@ -30,10 +30,12 @@ try
     VerifyLifecycleHooksUseExact783Signatures();
     VerifyObserverHooksUseExact783Signatures();
     VerifyManualSettersBindExactManualStateAndCallbacks();
+    ManualSetterApplicabilityTests.Run();
     VerifyManualBindingSurvivesTransientStateUpdates();
     VerifyManualBindingRetiresWithCapturedOrder();
     VerifySkippedManualSetterDoesNotCapture();
     VerifyOrdinaryOrderIsNotAParseFailure();
+    LifecycleIndexTests.Run();
     Console.WriteLine("PASS: special-order capture uses exact raw signed Tag identity without text getters or text fallback.");
     return 0;
 }
@@ -1811,7 +1813,11 @@ static void VerifyHistoricalOrderStacksAreNotUsedForLiveness()
         "Normal-order projection restored the historical AllOrdersData stack.");
     AssertContains(normalSnapshot, "capturedNativeKeys",
         "Authoritative normal captures no longer exclude unbound HUD rows with the same native key.");
-    AssertContains(normalSnapshot, "|lifecycle:{order.OrderLifecycleSequence}",
+    var normalProjection = File.ReadAllText(FindRepositoryFile(
+        "mods", "bepinex", "src", "Save", "RuntimeNormalOrderProjection.cs"));
+    AssertContains(normalSnapshot, "FirstSeenProjection.Project(orders, RuntimeNightBusinessLifecycle.Generation",
+        "Normal-order snapshot no longer connects the generation-scoped pure projection.");
+    AssertContains(normalProjection, "|lifecycle:{order.OrderLifecycleSequence}",
         "Normal-order projection groups no longer isolate reused native pointers by lifecycle.");
     AssertContains(capture, "\"PushToOrder\"", "The exact order/controller binding hook is missing.");
     AssertContains(capture, "nameof(OnControllerOrderAdded)", "PushToOrder no longer commits through its postfix.");

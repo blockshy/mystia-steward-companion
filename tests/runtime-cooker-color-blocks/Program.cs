@@ -292,6 +292,18 @@ RuntimeCookerHighlightService.Tick();
 Check(oldOwned.All(value => value.Destroyed) && Owned().Length == 0, "后台关闭后没有主线程回收");
 Check(!originalTexture.Destroyed && !originalSprite.Destroyed && !originalTile.Destroyed, "误释放原生背景资产");
 RuntimeCookerHighlightService.Resume("resume"); Refresh(17);
+// 预算只延迟重建，不能继续绘制过期颜色，也不能让待办在订单撤回后复活。
+RuntimeVisualWorkBudget.BeginFrame();
+Check(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "测试未占用本帧视觉预算");
+var surfaceReadsBeforeBudget = cluster.SurfaceReads;
+RuntimeCookerHighlightService.UpdateTargets(Targets(170, 1)); RuntimeCookerHighlightService.Tick();
+Check(cluster.SurfaceReads == surfaceReadsBeforeBudget, "预算耗尽时仍枚举了昂贵厨具模板表面");
+Check(Roots().All(value => !value.activeSelf), "重建被分帧时仍绘制旧颜色");
+RuntimeCookerHighlightService.UpdateTargets(new RuntimeUiTargetSetSnapshot(171, 1, Array.Empty<RuntimeUiTargetSnapshot>()));
+RuntimeCookerHighlightService.Tick(); Check(Roots().Length == 0, "预算耗尽阻止了旧厨具视觉立即撤回");
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+Check(Roots().Length == 0, "被撤回目标从上一帧待办恢复");
+RuntimeVisualWorkBudget.Reset(); Refresh(172);
 RuntimeCookerHighlightService.BeginTopologyMutation("first"); RuntimeCookerHighlightService.BeginTopologyMutation("nested");
 Check(Owned().Length == 0, "拓扑变更未立即释放自有背景");
 RuntimeCookerHighlightService.CompleteTopologyMutation("nested"); RuntimeCookerHighlightService.Tick();
@@ -303,7 +315,8 @@ var reads = RuntimeCookerReflection.StateReads; Refresh(18);
 Check(reads == RuntimeCookerReflection.StateReads && Owned().Length == 0, "锁定厨具仍被读取或绘制");
 RuntimeCookerReflection.Locks.Clear(); controller.ThrowOnRead = false; Refresh(19);
 var damaged = Owned(); UObject.Destroy(Roots().Single()); Time.realtimeSinceStartup = 4; RuntimeCookerHighlightService.Tick();
-Check(damaged.All(value => value.Destroyed) && Colors() == 8, "原根提前销毁遗留网格材质或未重新绑定");
+Check(damaged.Where(value => value.name != "MystiaStewardCompanion.CookerAlphaMask").All(value => value.Destroyed)
+    && Colors() == 8, "原根提前销毁遗留网格材质或未重新绑定");
 
 // 证据不完整时停止显示，不回退到固定小点或错误图层。
 tiles.Tile.type = 4; Refresh(20); Check(Owned().Length == 0, "非CookDesk图块被误绘制"); tiles.Tile.type = 0;
@@ -348,7 +361,8 @@ replacementObject.transform.localPosition = new Vector3(-.5f, -.5f, 0);
 source = replacementObject.Add(new SpriteRenderer { sortingLayerID = -1270080849, sortingOrder = 0 });
 animator.m_CookerSpriteRenderer = source;
 Refresh(33);
-Check(replacedOwned.All(value => value.Destroyed) && !replacedSource.Destroyed, "替换渲染器时遗留旧背景或误销毁原生锅体");
+Check(replacedOwned.Where(value => value.name != "MystiaStewardCompanion.CookerAlphaMask").All(value => value.Destroyed)
+    && !replacedSource.Destroyed, "替换渲染器时遗留旧背景或误销毁原生锅体");
 Check(ReferenceEquals(Roots().Single().transform.Parent, source.transform)
     && Roots().Single().transform.position == gameRoot.transform.position, "同一组件根下替换source未按精确新身份重绑");
 
@@ -388,10 +402,159 @@ source.sortingOrder = 0; Refresh(41); Check(Roots().Length == 2, "单锅排序�
 var sharedTextures = Roots().Select(value => value.Components.OfType<MeshRenderer>().Single().sharedMaterial!.mainTexture).ToArray();
 Check(ReferenceEquals(sharedTextures[0], sharedTextures[1]) && Texture2D.ReadPixelsCalls == readsBeforeSecondCooker,
     "多个厨具使用同一图块时没有共享遮罩或重复读回");
+// 目标每帧换版本时，纯标识游标也要继续前进；不能总重建第一口锅。
+RuntimeCookerHighlightService.Suspend("fair surface units"); RuntimeCookerHighlightService.Resume("fair surface units");
+for (var tick = 0; tick < 16; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame();
+    var priorReads = cluster.SurfaceReads;
+    RuntimeCookerHighlightService.UpdateTargets(Targets(410 + tick, 8)); RuntimeCookerHighlightService.Tick();
+    Check(cluster.SurfaceReads - priorReads <= 4, "一次许可超过四个步骤，或步骤之间未重新核验表面");
+}
+Check(Roots().Length == 2 && Roots().All(value => value.activeSelf), "持续版本变化饿死后面的厨具");
+// 身份轻检不能省略：相同anchor下更换图块精灵/模板，预算耗尽时先隐藏旧几何。
+var replacedTileSprite = new Sprite(); tiles.Tile.sprite = replacedTileSprite;
+RuntimeVisualWorkBudget.Reset();
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
+var fullReadsBeforeReplace = cluster.SurfaceReads;
+RuntimeCookerHighlightService.UpdateTargets(Targets(420, 8)); RuntimeCookerHighlightService.Tick();
+Check(Roots().All(value => !value.activeSelf) && cluster.SurfaceReads == fullReadsBeforeReplace,
+    "换精灵时没有立即撤回，或轻检偷偷完成昂贵表面构建");
+tiles.Tile.sprite = originalSprite;
+for (var tick = 0; tick < 3; tick++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick(); }
+var alternateTemplateRoot = new GameObject("OtherNativeSelection");
+tiles.onSelection = alternateTemplateRoot.Add(new NightScene.Tiles.SelectionCluster { Renderers = cluster.Renderers });
+RuntimeVisualWorkBudget.Reset();
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
+RuntimeCookerHighlightService.UpdateTargets(Targets(421, 8)); RuntimeCookerHighlightService.Tick();
+Check(Roots().All(value => !value.activeSelf), "同anchor下模板换代没有立即隐藏旧视觉");
+tiles.onSelection = cluster;
+UObject.Destroy(alternateTemplateRoot); UObject.Destroy(replacedTileSprite);
+RuntimeVisualWorkBudget.Reset(); Refresh(422);
 Check(originalTexture.PixelWrites == nativePixelWrites && originalTexture.Uploads == nativeUploads
     && originalTexture.SampleNearest(.63f, .63f) == new Color32(74, 28, 0, 0), "生命周期或排序更新改写了原生纹理");
 var finalSceneOwned = Owned();
 RuntimeCookerHighlightService.Abandon("complete");
+
+// 正式单步骤入口必须把原图读取、遮罩、分带、上传分开。中间产物可以跨帧存活，
+// 但最终上传之前始终隐藏；同指针的形状变更及经营代次变化也必须使旧工作失效。
+var stepTargets = Targets(800, 8);
+var stepSurface = RuntimeCookerBackgroundSurface.Read(entry.GridPosition, source);
+var stepBlocks = RuntimeCookerColorBlocks.Create(source.transform);
+var stepRoot = Roots().Single();
+var stepMesh = stepRoot.Components.OfType<MeshFilter>().Single().sharedMesh;
+var readsBeforeSteps = Texture2D.ReadPixelsCalls;
+Check(!stepBlocks.ApplyStep(stepTargets.GetCookerClaims(1), stepTargets.Palette, stepSurface, 1)
+    && !stepRoot.activeSelf && stepMesh.Uploads == 0 && Texture2D.ReadPixelsCalls == readsBeforeSteps,
+    "形状读取步骤夹带遮罩读取、上传或提前显示");
+Check(!stepBlocks.ApplyStep(stepTargets.GetCookerClaims(1), stepTargets.Palette, stepSurface, 1)
+    && !stepRoot.activeSelf && stepMesh.Uploads == 0, "遮罩步骤提前上传或显示");
+Check(!stepBlocks.ApplyStep(stepTargets.GetCookerClaims(1), stepTargets.Palette, stepSurface, 1)
+    && !stepRoot.activeSelf && stepMesh.Uploads == 0, "纯值分带步骤提前上传或显示");
+Check(stepBlocks.ApplyStep(stepTargets.GetCookerClaims(1), stepTargets.Palette, stepSurface, 1)
+    && stepRoot.activeSelf && stepMesh.Uploads == 1 && Colors() == 8, "最终步骤没有完整显示八色背景");
+var changedStepTargets = Targets(801, 4);
+Check(!stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 1)
+    && !stepRoot.activeSelf, "新颜色工作没有立即撤回旧颜色");
+Check(!stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 1), "遮罩步骤应尚未完成");
+var savedStepVertices = originalSprite.vertices.ToArray();
+originalSprite.vertices[0] = new Vector2(savedStepVertices[0].x + .01f, savedStepVertices[0].y);
+Check(!stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 1)
+    && stepMesh.Uploads == 1 && !stepRoot.activeSelf, "相同Sprite实例下的形状变化错误复用旧工作");
+Check(!stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 1)
+    && !stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 1),
+    "形状变化后未从遮罩/分带边界重做");
+Check(!stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 2)
+    && stepMesh.Uploads == 1 && !stepRoot.activeSelf, "来源经营代次变化时仍上传旧工作");
+for (var step = 0; step < 3; step++) stepBlocks.ApplyStep(changedStepTargets.GetCookerClaims(1), changedStepTargets.Palette, stepSurface, 2);
+Check(stepRoot.activeSelf && stepMesh.Uploads == 2 && Colors() == 4, "来源变化后未有限完成当前四色工作");
+stepBlocks.Dispose(); originalSprite.vertices = savedStepVertices; RuntimeCookerAlphaMask.ReleaseUnused();
+Check(Owned().Length == 0, "单步骤取消/发布测试遗留自有资源");
+
+// 八口锅与四个持续等待的Owner竞争；每帧都是等价新目标对象，不能重置已经完成的步骤。
+// 使用帧数验证公平推进，不对墙钟速度设不稳定门槛；打印实际调度延迟供整体报告审查。
+var addedNativeRoots = new List<GameObject>();
+for (var cooker = 2; cooker < 8; cooker++)
+{
+    var nativeRoot = new GameObject("StagedNativeCooker" + cooker); addedNativeRoots.Add(nativeRoot);
+    nativeRoot.transform.position = NightScene.MapManager.Instance.referenceGrid.GetCellCenterWorld(new Vector3Int(cooker + 2, 4, 0));
+    var nativeLayout = new GameObject("StagedNativeLayout"); nativeLayout.transform.SetParent(nativeRoot.transform, false);
+    nativeLayout.Add(new SortingGroup { sortingLayerID = -1270080849, sortingOrder = 0 });
+    var nativeVisual = new GameObject("StagedNativeVisual"); nativeVisual.transform.SetParent(nativeLayout.transform, false);
+    var nativeRenderer = nativeVisual.Add(new SpriteRenderer { sortingLayerID = -1270080849, sortingOrder = 0 });
+    var nativeAnimator = nativeRoot.Add(new NightScene.UI.CookingUtility.CookAnimator { m_CookerSpriteRenderer = nativeRenderer });
+    RuntimeCookerReflection.Entries.Add(new RuntimeCookerControllerEntry { Controller = new TestController { visual = nativeAnimator },
+        GridPosition = new(cooker + 2, 4, 0), ControllerIdentity = "ptr:staged-" + cooker });
+}
+RuntimeCookerHighlightService.Resume("eight cooker staged progress");
+var firstCookerFrame = 0; var allCookerFrames = 0;
+for (var tick = 1; tick <= 240; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame();
+    foreach (var owner in new[] { RuntimeVisualWorkBudget.Owner.Focus, RuntimeVisualWorkBudget.Owner.Seat,
+        RuntimeVisualWorkBudget.Owner.Order, RuntimeVisualWorkBudget.Owner.Image }) RuntimeVisualWorkBudget.TryTake(owner);
+    RuntimeCookerHighlightService.UpdateTargets(Targets(900 + tick, 8)); RuntimeCookerHighlightService.Tick();
+    var visible = Roots().Count(root => root.activeSelf);
+    if (visible > 0 && firstCookerFrame == 0) firstCookerFrame = tick;
+    if (visible == 8) { allCookerFrames = tick; break; }
+}
+Check(allCookerFrames > 0, "持续同内容发布或Owner竞争使八锅构造长期饥饿");
+Console.WriteLine($"COOKER-PRESENTATION cookers=8; targets=8; otherOwners=4; firstFrames={firstCookerFrame}; allFrames={allCookerFrames}; boundary=managed-stubs-not-game-ms");
+var colorOnlyReads = Texture2D.ReadPixelsCalls;
+var firstColorFrame = 0; var allColorFrames = 0;
+for (var tick = 1; tick <= 160; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame();
+    foreach (var owner in new[] { RuntimeVisualWorkBudget.Owner.Focus, RuntimeVisualWorkBudget.Owner.Seat,
+        RuntimeVisualWorkBudget.Owner.Order, RuntimeVisualWorkBudget.Owner.Image }) RuntimeVisualWorkBudget.TryTake(owner);
+    RuntimeCookerHighlightService.UpdateTargets(Targets(1100 + tick, 4)); RuntimeCookerHighlightService.Tick();
+    var visible = Roots().Where(root => root.activeSelf).ToArray();
+    foreach (var visibleRoot in visible)
+        Check(Enumerable.Range(0, visibleRoot.Components.OfType<MeshFilter>().Single().sharedMesh.colors32.Length)
+            .Select(index => visibleRoot.Components.OfType<MeshFilter>().Single().sharedMesh.colors32[index])
+            .Where(color => color != separatorColor).Distinct().Count() == 4, "仅颜色变化后仍显示旧八色网格");
+    if (visible.Length > 0 && firstColorFrame == 0) firstColorFrame = tick;
+    if (visible.Length == 8) { allColorFrames = tick; break; }
+}
+Check(allColorFrames > 0 && Texture2D.ReadPixelsCalls == colorOnlyReads,
+    "仅颜色变化未完成，或重复执行了原图GPU读回");
+Console.WriteLine($"COOKER-COLOR-RECOVERY cookers=8; targets=4; otherOwners=4; firstFrames={firstColorFrame}; allFrames={allColorFrames}; boundary=managed-stubs-not-game-ms");
+RuntimeCookerHighlightService.UpdateTargets(Targets(1200, 0));
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
+RuntimeCookerHighlightService.Tick();
+Check(Roots().Length == 0, "八锅撤回在预算耗尽时留下活动或待建节点");
+RuntimeCookerHighlightService.Abandon("eight cooker staged progress complete");
+Check(Owned().Length == 0, "经营结束后八锅构造遗留自有资源或闲置遮罩");
+// 第一口锅每帧改变自己的形状，永远不满足最终上传的稳定条件。最多连续六次许可
+// 后必须让后面的七口稳定锅完成，不能用“优先完成一锅”换来新的队首饥饿。
+var changingTile = new NightScene.Tiles.InteractableTile();
+var changingSprite = changingTile.sprite;
+var changingTexture = changingSprite.texture;
+changingSprite.texture = originalTexture;
+tiles.TilesByPosition[new Vector3Int(2, 4, 0)] = changingTile;
+RuntimeCookerHighlightService.Resume("unstable first cooker fairness");
+var stableCookerFrames = 0;
+for (var tick = 1; tick <= 240; tick++)
+{
+    changingSprite.vertices[0] = new Vector2(savedStepVertices[0].x + tick * .00001f, savedStepVertices[0].y);
+    RuntimeVisualWorkBudget.BeginFrame();
+    foreach (var owner in new[] { RuntimeVisualWorkBudget.Owner.Focus, RuntimeVisualWorkBudget.Owner.Seat,
+        RuntimeVisualWorkBudget.Owner.Order, RuntimeVisualWorkBudget.Owner.Image }) RuntimeVisualWorkBudget.TryTake(owner);
+    RuntimeCookerHighlightService.UpdateTargets(Targets(1300 + tick, 8)); RuntimeCookerHighlightService.Tick();
+    var stableVisible = Roots().Count(root => root.activeSelf && !ReferenceEquals(root.transform.Parent, source.transform));
+    Check(!Roots().Any(root => root.activeSelf && ReferenceEquals(root.transform.Parent, source.transform)),
+        "持续形状变化的首锅发布了已过期几何");
+    if (stableVisible == 7) { stableCookerFrames = tick; break; }
+}
+Check(stableCookerFrames > 0, "持续变动的首锅饿死了其余七口稳定锅");
+Console.WriteLine($"COOKER-FAIRNESS changing=1; stable=7; otherOwners=4; allStableFrames={stableCookerFrames}; boundary=managed-stubs-not-game-ms");
+RuntimeCookerHighlightService.Abandon("unstable first cooker complete");
+tiles.TilesByPosition.Remove(new Vector3Int(2, 4, 0));
+UObject.Destroy(changingSprite); UObject.Destroy(changingTexture); UObject.Destroy(changingTile);
+Check(Owned().Length == 0 && !originalTexture.Destroyed, "变化源公平性测试遗留自有资源或释放了原生图集");
+RuntimeCookerReflection.Entries.RemoveAll(value => value.ControllerIdentity.StartsWith("ptr:staged-", StringComparison.Ordinal));
+foreach (var nativeRoot in addedNativeRoots) UObject.Destroy(nativeRoot);
+RuntimeVisualWorkBudget.Reset();
 Check(finalSceneOwned.All(value => value.Destroyed) && Owned().Length == 0 && !originalTexture.Destroyed,
     "场景结束未归还全部遮罩租约，或误销毁原图集");
 
@@ -630,7 +793,59 @@ RuntimeNightBusinessLifecycle.Snapshot = new(true, 4, Environment.CurrentManaged
 GL.BlankSourcePointers.Remove(boundedSources[0].Pointer);
 Check(RuntimeCookerAlphaMask.TryAcquireCached(boundedSources[0], new Vector2(0, 0), new Vector2(1, 1), out var recoveredLease, out _)
     && recoveredLease?.IsAlive == true, "换会话后负缓存容量状态没有重置");
+var retainedMask = recoveredLease!.Texture;
 recoveredLease!.Dispose();
+var cachedReadCount = Texture2D.ReadPixelsCalls;
+Check(!retainedMask.Destroyed, "临时零目标没有保留成功遮罩，后续新单将重复GPU读回");
+Check(RuntimeCookerAlphaMask.TryAcquireCached(boundedSources[0], new Vector2(0, 0), new Vector2(1, 1), out var reusedMask, out _)
+    && ReferenceEquals(reusedMask!.Texture, retainedMask) && Texture2D.ReadPixelsCalls == cachedReadCount,
+    "同会话同精确图集区域未复用闲置遮罩");
+reusedMask!.Dispose();
+// Unity实例身份必须进入键；模拟同地址身份更换时不得使用旧图像。
+boundedSources[0].InstanceIdentity += 100000;
+Check(RuntimeCookerAlphaMask.TryAcquireCached(boundedSources[0], new Vector2(0, 0), new Vector2(1, 1), out var changedIdentityMask, out _)
+    && !ReferenceEquals(changedIdentityMask!.Texture, retainedMask) && Texture2D.ReadPixelsCalls == cachedReadCount + 1,
+    "相同地址的新Unity实例错误复用了旧遮罩");
+changedIdentityMask!.Dispose(); RuntimeCookerAlphaMask.ReleaseUnused();
+Check(retainedMask.Destroyed, "显式生命周期边界未释放闲置自有遮罩");
+
+var retainedSources = new List<Texture2D>();
+var heldMasks = new List<RuntimeCookerAlphaMask.Lease>();
+// 旧版允许16份256²裁剪同时存活；新增字节门禁必须保留这一上限，不能让合法后续锅位降级。
+for (var index = 0; index < 17; index++)
+{
+    var large = new Texture2D(256, 256, TextureFormat.RGBA32, false, false);
+    var opaque = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Color32>(256 * 256);
+    for (var pixel = 0; pixel < opaque.Length; pixel++) opaque[pixel] = new Color32(255, 255, 255, 255);
+    large.SetPixels32(opaque); large.Apply(false, true); retainedSources.Add(large);
+    var acquired = RuntimeCookerAlphaMask.TryAcquireCached(large, new Vector2(0, 0), new Vector2(1, 1), out var held, out var reason);
+    Check(index < 16 ? acquired && held != null : !acquired && held == null && reason.Contains("capacity"),
+        "旧版16份最大裁剪的活跃容量必须保留，且第17份不得撤销已有租约");
+    if (held != null) heldMasks.Add(held);
+}
+Check(heldMasks.All(value => value.IsAlive), "新区域容量压力销毁了其它厨具正在使用的遮罩");
+foreach (var held in heldMasks) held.Dispose();
+RuntimeCookerAlphaMask.ReleaseUnused();
+foreach (var large in retainedSources) UObject.Destroy(large);
+// 条目上限独立于字节上限：17张微型图应只淘汰最久未用的空闲遮罩，不增加缓存容量。
+var tinySources = new List<Texture2D>();
+var tinyMasks = new List<Texture2D>();
+for (var index = 0; index < 17; index++)
+{
+    var tiny = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
+    var opaque = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Color32>(4);
+    for (var pixel = 0; pixel < opaque.Length; pixel++) opaque[pixel] = new Color32(255, 255, 255, 255);
+    tiny.SetPixels32(opaque); tiny.Apply(false, true); tinySources.Add(tiny);
+    Check(RuntimeCookerAlphaMask.TryAcquireCached(tiny, new Vector2(0, 0), new Vector2(1, 1), out var held, out _)
+        && held != null, "空闲LRU条目应可被安全淘汰后继续创建当前遮罩");
+    tinyMasks.Add(held!.Texture);
+    held.Dispose();
+}
+Check(tinyMasks[0].Destroyed && tinyMasks.Skip(1).All(mask => !mask.Destroyed),
+    "第17项未恰好淘汰最旧空闲遮罩，或错误销毁较新条目");
+RuntimeCookerAlphaMask.ReleaseUnused();
+Check(tinyMasks.All(mask => mask.Destroyed), "显式生命周期释放未清空16项闲置遮罩");
+foreach (var tiny in tinySources) UObject.Destroy(tiny);
 foreach (var badSource in boundedSources) { GL.BlankSourcePointers.Remove(badSource.Pointer); UObject.Destroy(badSource); }
 UObject.Destroy(transparentAtlas); UObject.Destroy(atlas);
 Check(RenderTexture.TemporaryAcquisitions == RenderTexture.TemporaryReleases && Owned().Length == 0,

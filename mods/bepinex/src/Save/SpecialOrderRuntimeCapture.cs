@@ -30,6 +30,11 @@ public static class SpecialOrderRuntimeCapture
 
     private static readonly object SyncRoot = new();
     private static readonly List<CapturedRuntimeSpecialOrder> Orders = new();
+    // 索引只缩小托管候选集合，不构成执行许可；调用方仍须验证原生订单当前归属。
+    // 每次捕获变更立即清除引用，避免退场后索引继续持有旧 wrapper。
+    private static readonly Dictionary<long, IReadOnlyList<CapturedRuntimeSpecialOrder>> LifecycleIndex = new();
+    private static long _indexVersion = -1;
+    private static long _indexGeneration = -1;
     private static readonly List<RuntimeParseFailureDiagnostic> RecentParseFailures = new();
     private static readonly HashSet<string> PatchedMethods = new(StringComparer.Ordinal);
     private static readonly string[] RequiredPatchKeys =
@@ -151,7 +156,7 @@ public static class SpecialOrderRuntimeCapture
             var removed = Orders.RemoveAll(order => now - order.CapturedAt > maxAge);
             if (removed > 0)
             {
-                _changeVersion++;
+                MarkChangedLocked();
                 _lastCapture = $"expired: count={removed}";
                 _status = BuildStatusLocked();
             }
@@ -161,6 +166,66 @@ public static class SpecialOrderRuntimeCapture
                 .ThenBy(order => order.CapturedAt)
                 .ToList();
         }
+    }
+
+    /// <summary>
+    /// 精确生命周期请求直接读取有界索引，避免每个动作复制、排序全部捕获记录。
+    /// 未提供生命周期的兼容请求保留原快照路径；指定但不存在的生命周期绝不退回桌号猜测。
+    /// 返回只读托管记录，不能在后台访问其中的游戏对象，也不能省略执行时的原生身份复核。
+    /// </summary>
+    internal static IReadOnlyList<CapturedRuntimeSpecialOrder> SnapshotForLifecycle(long? sequence, TimeSpan maxAge)
+    {
+        if (!sequence.HasValue || sequence.Value <= 0) return Snapshot(maxAge);
+        if (!RuntimeNightBusinessLifecycle.IsActive) return Array.Empty<CapturedRuntimeSpecialOrder>();
+        TryAttach(_log, false);
+        var now = DateTime.UtcNow;
+        lock (SyncRoot)
+        {
+            var generation = RuntimeNightBusinessLifecycle.Generation;
+            if (_indexVersion != _changeVersion || _indexGeneration != generation)
+            {
+                LifecycleIndex.Clear();
+                foreach (var order in Orders)
+                {
+                    LifecycleIndex.TryGetValue(order.OrderLifecycleSequence, out var old);
+                    var count = old?.Count ?? 0;
+                    var sorted = new CapturedRuntimeSpecialOrder[count + 1];
+                    var insert = count;
+                    for (var i = 0; i < count; i++)
+                    {
+                        var item = old![i];
+                        if (insert == count && (order.FirstCapturedAt < item.FirstCapturedAt
+                            || order.FirstCapturedAt == item.FirstCapturedAt && order.CapturedAt < item.CapturedAt))
+                            insert = i;
+                        sorted[i < insert ? i : i + 1] = item;
+                    }
+                    sorted[insert] = order;
+                    LifecycleIndex[order.OrderLifecycleSequence] = Array.AsReadOnly(sorted);
+                }
+                _indexVersion = _changeVersion;
+                _indexGeneration = generation;
+            }
+            if (!LifecycleIndex.TryGetValue(sequence.Value, out var candidates))
+                return Array.Empty<CapturedRuntimeSpecialOrder>();
+            // 时间流逝本身不会增加 ChangeVersion，因此索引命中仍逐项检查保留窗口。
+            // 常态每个生命周期仅一项；仅过期混合项才创建临时列表。
+            var allFresh = true;
+            for (var i = 0; i < candidates.Count; i++)
+                if (now - candidates[i].CapturedAt > maxAge) { allFresh = false; break; }
+            if (allFresh) return candidates;
+            // 不使用捕获 now/maxAge 的lambda，否则即使命中全新鲜分支也会分配闭包。
+            var fresh = new List<CapturedRuntimeSpecialOrder>(candidates.Count);
+            for (var i = 0; i < candidates.Count; i++)
+                if (now - candidates[i].CapturedAt <= maxAge) fresh.Add(candidates[i]);
+            return fresh;
+        }
+    }
+
+    private static void MarkChangedLocked()
+    {
+        _changeVersion++;
+        LifecycleIndex.Clear();
+        _indexVersion = -1;
     }
 
     /// <summary>
@@ -179,7 +244,7 @@ public static class SpecialOrderRuntimeCapture
             _lastCapture = $"dismissed: desk={deskCode}, runtimeGuestId={runtimeGuestId?.ToString() ?? "missing"}, foodTagId={foodTagId?.ToString() ?? "missing"}, bevTagId={beverageTagId?.ToString() ?? "missing"}";
             if (removed > 0)
             {
-                _changeVersion++;
+                MarkChangedLocked();
             }
 
             _status = BuildStatusLocked();
@@ -195,8 +260,10 @@ public static class SpecialOrderRuntimeCapture
     {
         lock (SyncRoot)
         {
-            if (Orders.Count > 0) _changeVersion++;
+            if (Orders.Count > 0) MarkChangedLocked();
             Orders.Clear();
+            LifecycleIndex.Clear();
+            _indexVersion = -1;
             _lastCapture = $"cleared: {reason}";
             _status = BuildStatusLocked();
         }
@@ -704,6 +771,17 @@ public static class SpecialOrderRuntimeCapture
         RunCaptureCallback("ManualOrderSet", () =>
         {
             lock (SyncRoot) _manualCallbacks++;
+            // #783 的 SetManualControllerOrderInternal 接受 OrderBase，两类捕获器都会收到
+            // 同一次 postfix。明确解析为普客的订单只是不适用于本捕获器；不能把随后
+            // ParseOrder 返回的 null 误报成原生 setter 未设置 ManualOrder。
+            // 只跳过已确认的另一类型；未知/损坏类型仍走原路径，保留具体解析失败诊断。
+            var resolution = RuntimeOrderTypeResolver.Resolve(__2);
+            if (resolution.Resolved && resolution.Kind != RuntimeOrderKind.Special)
+            {
+                NoteNotApplicable("ManualOrderSet", resolution.KindName);
+                return;
+            }
+
             var lifecycleSequence = BeginOrderLifecycle(__2, __0, "ManualOrderSet");
             var order = ParseOrder(__2, "ManualOrderSet", __0);
             if (order is not { ManualOrder: true })
@@ -1244,7 +1322,7 @@ public static class SpecialOrderRuntimeCapture
             Orders.Add(next);
             _capturedOrders++;
             _lastCapture = $"{next.CaptureSource}: desk={next.DeskCode}, guestId={next.GuestId?.ToString() ?? ""}, foodId={next.FoodTagId}, bevId={next.BeverageTagId}, free={next.IsFreeOrder}, manual={next.ManualOrder}, manualCallback={(next.ManualEvaluationCallback == null ? "no" : "yes")}, manualBinding={DescribeManualEvaluationBinding(next.ManualEvaluationBindingObserved, next.ManualEvaluationBindingConflict, next.ManualEvaluationBindingCallback)}";
-            _changeVersion++;
+            MarkChangedLocked();
             if (Orders.Count > MaxOrders)
             {
                 Orders.RemoveRange(0, Orders.Count - MaxOrders);
@@ -1263,7 +1341,7 @@ public static class SpecialOrderRuntimeCapture
                 existing.OrderLifecycleSequence == binding.LifecycleSequence
                 && string.Equals(existing.RuntimeKey, runtimeKey, StringComparison.Ordinal));
             _lastCapture = $"removed:{captureSource}: order={runtimeKey}, lifecycle={binding.LifecycleSequence}";
-            if (removed > 0) _changeVersion++;
+            if (removed > 0) MarkChangedLocked();
             _status = BuildStatusLocked();
         }
     }
@@ -1312,7 +1390,7 @@ public static class SpecialOrderRuntimeCapture
             Orders.Add(next);
             _capturedOrders++;
             _lastCapture = $"updated:{next.CaptureSource}: runtimeKey={next.RuntimeKey}";
-            _changeVersion++;
+            MarkChangedLocked();
             _status = BuildStatusLocked();
         }
     }
@@ -1334,7 +1412,7 @@ public static class SpecialOrderRuntimeCapture
             if (conflicting == null) return false;
 
             removed = Orders.RemoveAll(existing => IsSameOrderSlot(existing, incoming));
-            if (removed > 0) _changeVersion++;
+            if (removed > 0) MarkChangedLocked();
             _lastCapture = $"quarantined:raw-tag-conflict: runtimeKey={incoming.RuntimeKey}, lifecycle={incoming.OrderLifecycleSequence}";
             _status = BuildStatusLocked();
         }

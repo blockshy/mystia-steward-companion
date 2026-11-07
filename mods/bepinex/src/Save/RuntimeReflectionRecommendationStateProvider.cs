@@ -1,6 +1,5 @@
 using System.Reflection;
 using System.Runtime.ExceptionServices;
-using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using MystiaStewardCompanion.Core;
 
 namespace MystiaStewardCompanion.Save;
@@ -59,7 +58,7 @@ public sealed class RuntimeReflectionRecommendationStateProvider
         }
 
         if (FindExactStaticMethod(playerDataType, "GetLevel", typeof(int)) == null
-            || FindExactIntArrayStaticMethod(playerDataType, "GetPopFoodTags") == null)
+            || !RuntimePopularityTagReader.HasExactGetters(playerDataType))
         {
             reason = "RunTimePlayerData exact live-data getters are not available.";
             return false;
@@ -108,15 +107,13 @@ public sealed class RuntimeReflectionRecommendationStateProvider
 
         var playerDataType = RequireType(RuntimePlayerDataTypeName);
         var getLevelMethod = RequireExactStaticMethod(playerDataType, "GetLevel", typeof(int));
-        var getFoodTagsMethod = RequireExactIntArrayStaticMethod(playerDataType, "GetPopFoodTags");
         var famousShopEnabled = _includeDaySceneState
             && Measure("player.famousShop", () => ReadTrackedSwitch(FamousShopSwitchKey));
-        var popularFoodTag = Measure(
-            "player.popularFood",
-            () => ResolveFoodTag(ReadPopularFoodTags(getFoodTagsMethod, "Like")));
-        var popularHateFoodTag = Measure(
-            "player.popularHateFood",
-            () => ResolveFoodTag(ReadPopularFoodTags(getFoodTagsMethod, "Hate")));
+        // 四类规则作为整体交付。读取失败仍返回本帧库存和 Available=false，不能抛入
+        // controller 保留旧状态的通用异常分支，从而继续使用上一次流行规则生成自动方案。
+        var popularity = Measure("player.popularity", () => RuntimePopularityTagReader.Read(
+            playerDataType, _repository.FoodTagIdMap, _repository.BeverageTagIdMap));
+        var popularFoodTag = popularity.FoodLikes.FirstOrDefault();
         var playerLevel = Measure("player.level", () => InvokeRequiredInt32(getLevelMethod));
 
         if (recipeIds.Count == 0 || (ingredients.Count == 0 && beverages.Count == 0 && playerLevel <= 0))
@@ -130,7 +127,12 @@ public sealed class RuntimeReflectionRecommendationStateProvider
             Ingredients = ingredients,
             Beverages = beverages,
             PopularFoodTag = famousShopEnabled && popularFoodTag == "招牌" ? null : popularFoodTag,
-            PopularHateFoodTag = popularHateFoodTag,
+            PopularHateFoodTag = popularity.FoodHates.FirstOrDefault(),
+            PopularityTagsAvailable = popularity.Available,
+            PopularFoodTags = popularity.FoodLikes,
+            PopularHateFoodTags = popularity.FoodHates,
+            PopularBeverageTags = popularity.BeverageLikes,
+            PopularHateBeverageTags = popularity.BeverageHates,
             FamousShopEnabled = famousShopEnabled,
         };
 
@@ -202,20 +204,6 @@ public sealed class RuntimeReflectionRecommendationStateProvider
         }
     }
 
-    private static IReadOnlyList<int> ReadPopularFoodTags(MethodInfo method, string popTypeName)
-    {
-        var parameterType = method.GetParameters()[0].ParameterType;
-        var popType = Enum.Parse(parameterType, popTypeName, ignoreCase: false);
-        var value = InvokeMethod(method, popType);
-        if (!RuntimeConcreteCollectionReader.TryReadIntArray(value, out var tags, out var failure))
-        {
-            throw new InvalidOperationException(
-                $"{method.DeclaringType?.FullName}.{method.Name} returned an unreadable int array: {failure}.");
-        }
-
-        return tags;
-    }
-
     private static bool ReadTrackedSwitch(string key)
     {
         var type = RequireType(RuntimeDaySceneTypeName);
@@ -226,23 +214,6 @@ public sealed class RuntimeReflectionRecommendationStateProvider
             typeof(string),
             typeof(bool));
         return InvokeRequiredBoolean(method, key, false);
-    }
-
-    private string? ResolveFoodTag(IEnumerable<int> tagIds)
-    {
-        foreach (var tagId in tagIds)
-        {
-            if (!_repository.FoodTagIdMap.TryGetValue(tagId.ToString(), out var tag))
-            {
-                throw new InvalidOperationException(
-                    $"Popular food tag ID {tagId} is missing from the runtime tag map.");
-            }
-
-            var normalized = FoodTags.NormalizeName(tag);
-            if (normalized != null && FoodTags.All.Contains(normalized)) return normalized;
-        }
-
-        return null;
     }
 
     private static Type RequireType(string fullName)
@@ -277,37 +248,6 @@ public sealed class RuntimeReflectionRecommendationStateProvider
             .Take(2)
             .ToList();
         return matches.Count == 1 ? matches[0] : null;
-    }
-
-    private static MethodInfo RequireExactIntArrayStaticMethod(Type type, string name)
-    {
-        return FindExactIntArrayStaticMethod(type, name)
-            ?? throw new MissingMethodException(type.FullName, $"{name}(PopType): int[]");
-    }
-
-    private static MethodInfo? FindExactIntArrayStaticMethod(Type type, string name)
-    {
-        var matches = type
-            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-            .Where(method =>
-            {
-                if (!string.Equals(method.Name, name, StringComparison.Ordinal)
-                    || !IsExactIntArrayType(method.ReturnType))
-                {
-                    return false;
-                }
-
-                var parameters = method.GetParameters();
-                return parameters.Length == 1 && parameters[0].ParameterType.IsEnum;
-            })
-            .Take(2)
-            .ToList();
-        return matches.Count == 1 ? matches[0] : null;
-    }
-
-    private static bool IsExactIntArrayType(Type type)
-    {
-        return type == typeof(int[]) || type == typeof(Il2CppStructArray<int>);
     }
 
     private static int InvokeRequiredInt32(MethodInfo method, params object?[] args)

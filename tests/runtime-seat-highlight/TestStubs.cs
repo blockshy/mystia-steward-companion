@@ -1,5 +1,13 @@
 namespace UnityEngine
 {
+    [Flags]
+    internal enum HideFlags
+    {
+        None = 0,
+        DontUnloadUnusedAsset = 32,
+        HideAndDontSave = 61,
+    }
+
     internal class Object
     {
         private static long _nextPointer = 1;
@@ -22,6 +30,9 @@ namespace UnityEngine
 
         public IntPtr Pointer { get; }
 
+        // 实例ID与pointer分开表达原生存活身份；重建对象时不继承旧实例ID。
+        public int GetInstanceID() => checked((int)Pointer.ToInt64());
+
         public IntPtr m_CachedPtr
         {
             get
@@ -34,6 +45,18 @@ namespace UnityEngine
         public bool ThrowOnCachedPointerRead { get; set; }
 
         public string name { get; set; } = "";
+
+        public HideFlags hideFlags { get; set; }
+
+        // 只模拟调用方指定的未绑定自有资产；原生场景对象与完整资源追踪不属于此夹具。
+        // 没有 DontUnloadUnusedAsset 的资源失去原生引用后允许被卸载，CLR引用本身不构成保护。
+        public static void SimulateUnusedAssetUnload(params Object[] unattachedAssets)
+        {
+            foreach (var asset in unattachedAssets)
+            {
+                if ((asset.hideFlags & HideFlags.DontUnloadUnusedAsset) == 0) Destroy(asset);
+            }
+        }
 
         public void InvalidateNativePointer() => _cachedPtr = IntPtr.Zero;
 

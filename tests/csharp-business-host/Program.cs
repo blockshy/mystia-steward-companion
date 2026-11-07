@@ -12,11 +12,19 @@ using MystiaStewardCompanion.Contracts;
 using J = MystiaStewardCompanion.Business.Domain.Recommendation.RecommendationJson;
 
 if (args.Contains("--serve", StringComparer.Ordinal)) { await JsonLineBridge.Run(); return; }
+if (args.Contains("--worker-epoch", StringComparer.Ordinal)) { await WorkerEpochTests.Run(Profile()); return; }
 if (args.Contains("--page-subscriptions", StringComparer.Ordinal)) { await PageSubscriptionTests.Run(Profile()); return; }
 if (args.Contains("--load-stream", StringComparer.Ordinal)) { await LoadStreamTests.Run(Profile(), args.Contains("--client-poll", StringComparer.Ordinal) ? 750 : 10, args.Contains("--volatile-runtime", StringComparer.Ordinal)); return; }
 if (args.Contains("--input-wake", StringComparer.Ordinal)) { await InputWakeTests.Run(Profile()); return; }
 if (args.Contains("--input-reuse", StringComparer.Ordinal)) { await BusinessInputReuseTests.Run(Profile()); return; }
 if (args.Contains("--warm-pipeline", StringComparer.Ordinal)) { await WarmPipelineTests.Run(Profile()); return; }
+if (args.Contains("--wacky-backlog", StringComparer.Ordinal))
+{
+    var catalogOption = Array.IndexOf(args, "--catalog-path");
+    if (catalogOption >= 0 && catalogOption + 1 >= args.Length) throw new ArgumentException("--catalog-path 必须指定完整归一化目录文件。");
+    await WackyBacklogStreamTests.Run(Profile(), catalogOption < 0 ? null : args[catalogOption + 1],
+        args.Contains("--beverage-yield", StringComparer.Ordinal)); return;
+}
 if (args.Contains("--completed-display", StringComparer.Ordinal)) { await CompletedDisplayTests.Run(Profile()); return; }
 if (args.Contains("--game-media-gate", StringComparer.Ordinal)) { await GameMediaReadinessTests.Run(Profile()); return; }
 if (args.Contains("--lease-expiry", StringComparer.Ordinal)) { await LeaseExpiryTests.Run(Profile()); return; }

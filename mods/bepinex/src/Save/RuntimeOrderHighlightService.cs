@@ -131,7 +131,11 @@ internal static class RuntimeOrderHighlightService
         var desired = Volatile.Read(ref _desiredTargetSet);
         lock (VisualRoot)
         {
-            if (_suspended) return;
+            if (_suspended)
+            {
+                RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Order);
+                return;
+            }
             if (Environment.CurrentManagedThreadId != lifecycle.ThreadId)
             {
                 _state = "waiting for Unity main thread";
@@ -151,6 +155,7 @@ internal static class RuntimeOrderHighlightService
                 && IsBusinessReady(lifecycle.Generation);
             if (!desiredEnabled)
             {
+                RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Order);
                 DestroyAllActiveVisualsLocked();
                 _state = orderTargets.Count == 0
                     ? "disabled"
@@ -262,6 +267,10 @@ internal static class RuntimeOrderHighlightService
 
             foreach (var candidate in resolved.Where(candidate => !conflictingKinds.Contains(candidate.Target.IdentityKey)))
             {
+                // 身份冲突撤回和当前注册绑定均已完成；分帧只延迟自有节点创建，不保留
+                // 本次解析的游戏包装。下一Tick必须重新解析最新目标和精确原生订单。
+                if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Order)) continue;
+                using var createScope = RuntimePerformanceDiagnostics.MeasureStage("ui.order.create");
                 if (!TryCreateActiveVisualLocked(
                         desired,
                         candidate.Target,

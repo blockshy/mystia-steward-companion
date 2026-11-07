@@ -18,15 +18,23 @@ public static partial class RecommendationEngine
     public static JsonArray BuildRareOrderPlansFromCandidates(JsonObject options)
     {
         var demand = Demand(options); var context = Obj(options["context"]);
+        if (!IsPopularityContextAvailable(context))
+        {
+            // 外部预先提供候选也不能绕过本轮动态规则可读性。返回单个明确硬阻断方案，
+            // 不把读取失败伪装成真实的空流行集合或普通缺料。
+            var failure = Condition("plan.popularity-unavailable", "plan", "fail", "hard", "流行标签", PopularityUnavailableMessage);
+            return new JsonArray(Object(("demand", demand), ("food", null), ("beverage", null), ("bucket", "blocked"),
+                ("estimatedPrice", 0), ("budget", null), ("conditionResults", new JsonArray(failure)),
+                ("reasons", new JsonArray()), ("warnings", new JsonArray(PopularityUnavailableMessage))));
+        }
         var foods = Objects(options["foodCandidates"]).ToArray(); var drinks = Objects(options["beverageCandidates"]).ToArray();
         if (foods.Length == 0 || drinks.Length == 0) return new JsonArray(BlockedPlan(demand, foods.FirstOrDefault(), drinks.FirstOrDefault(), context, Obj(options["data"])));
-        // RarePlan已把调用方的候选复制成独立值树，此处独占所有新节点。排序只读这些树，
-        // 直接把最终节点交给结果数组，不再在构造数组和排序边界各复制一次整个笛卡尔积。
-        var plans = foods.SelectMany(food => drinks.Select(drink => RarePlan(demand, food, drink, context))).ToArray();
-        var sorted = SortRareOrderPlanValues(plans, options["sortProfile"] as JsonObject, options["sortContext"] as JsonObject);
         var limit = NullableNumber(options["limit"]);
-        if (limit is not null) sorted = sorted.Take((int)Math.Clamp(Math.Truncate(limit.Value), 0, int.MaxValue));
-        return new JsonArray(sorted.Cast<JsonNode?>().ToArray());
+        // 完整范围先从两侧指标建立，再以有界堆选出需要返回的项。公共入口仍保留 blocked，
+        // 不能套用经营执行路径的资格剪枝；没有 limit 时完整输出仍与输入矩阵同样大。
+        var maximum = limit is not null ? (int)Math.Clamp(Math.Truncate(limit.Value), 0, int.MaxValue) : int.MaxValue;
+        var selected = SelectRareOrderPlanValues(options, foods, drinks, maximum, prune: false);
+        return new JsonArray(selected.Plans.Select(p => (JsonNode?)p.Materialize()).ToArray());
     }
     private static JsonObject Demand(JsonObject options)
     {
@@ -34,7 +42,7 @@ public static partial class RecommendationEngine
         if (options["specialFoodTarget"] is not null) demand["specialFoodTarget"] = Clone(options["specialFoodTarget"]);
         return demand;
     }
-    private static JsonObject RarePlan(JsonObject demand, JsonObject food, JsonObject beverage, JsonObject context)
+    private static JsonObject RarePlan(JsonObject demand, JsonObject food, JsonObject beverage, JsonObject context, bool ownedFood = false)
     {
         var price = Math.Max(0, Num(Obj(food["recipe"])["price"])) + Math.Max(0, Num(Obj(beverage["beverage"])["price"]));
         var budget = BuildBudgetResult(price, context["budget"] as JsonObject, Str(context["budgetPolicy"], "block"));
@@ -49,8 +57,15 @@ public static partial class RecommendationEngine
         if (Bool(beverage["meetsRequiredBeverage"])) reasons.Add($"酒水满足 {Str(demand["requiredBeverageTag"])}");
         if (Arr(food["matchedPositiveTags"]).Count > 0) reasons.Add($"料理偏好 {string.Join("、", Strings(food["matchedPositiveTags"]))}");
         if (Arr(beverage["matchedTags"]).Count > 0) reasons.Add($"酒水偏好 {string.Join("、", Strings(beverage["matchedTags"]))}");
-        return Object(("demand", demand), ("food", food), ("beverage", beverage), ("bucket", bucket), ("estimatedPrice", price), ("budget", budget),
-            ("conditionResults", conditions), ("reasons", Array(reasons)), ("warnings", Array(Objects(conditions).Where(x => Str(x["status"]) is "warn" or "fail").Select(x => Str(x["detail"])))));
+        // 条件/预算/解释均由本次调用新建，直接交给输出；只有借用的输入需要复制。
+        // ownedFood来自私有物化器的新根节点，不能将此标志用于外部可变候选。
+        return new JsonObject
+        {
+            ["demand"] = Clone(demand), ["food"] = ownedFood ? food : Clone(food), ["beverage"] = Clone(beverage),
+            ["bucket"] = bucket, ["estimatedPrice"] = price, ["budget"] = budget,
+            ["conditionResults"] = conditions, ["reasons"] = Array(reasons),
+            ["warnings"] = Array(Objects(conditions).Where(x => Str(x["status"]) is "warn" or "fail").Select(x => Str(x["detail"]))),
+        };
     }
     /// <summary>构建预算结果，保留未知和显式不付款；缺失 willPayMoney 时不额外输出字段。</summary>
     public static JsonObject? BuildBudgetResult(double estimatedPrice, JsonObject? budget, string policy)

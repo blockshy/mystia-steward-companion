@@ -20,6 +20,9 @@ internal static partial class GameFocusOverlayContractTests
              ""foodTargetTags"":[""素""],""beverageTargetTags"":[""水果""],""requiredExtraIngredientIds"":[1],
              ""yuumaFoodTargetRevision"":3,""wackyKoishiShieldBroken"":false,
              ""currentValue"":2,""maxValue"":100,""targetValue"":80,""currentAnger"":1,""targetTimeProgress"":0.2}"));
+        snapshot = Mutate(snapshot, node => node["recommendationState"] = JsonNode.Parse(@"
+            {""popularityTagsAvailable"":true,""popularFoodTags"":[""甜"",""素""],""popularHateFoodTags"":[""肉""],
+             ""popularBeverageTags"":[""水果""],""popularHateBeverageTags"":[""高酒精""]}"));
         var authority = new CompanionAuthorityDisplayScope("scope-registry", 7, 4, "profile-hash");
         GameFocusOverlaySourceScope Scope(LocalApiSnapshot live) => GameFocusOverlaySourceScope.FromSnapshot(live, authority, "catalog-body");
         var scope = Scope(snapshot);
@@ -37,6 +40,11 @@ internal static partial class GameFocusOverlayContractTests
             node => node["runtimeLoaded"] = !snapshot.RuntimeLoaded,
             node => node["runtimeDaySceneGeneration"] = 9,
             node => node["runtimeDaySceneReady"] = true,
+            node => node["recommendationState"]!["popularityTagsAvailable"] = false,
+            node => node["recommendationState"]!["popularFoodTags"] = new JsonArray("甜"),
+            node => node["recommendationState"]!["popularHateFoodTags"] = new JsonArray("咸"),
+            node => node["recommendationState"]!["popularBeverageTags"] = new JsonArray("低酒精"),
+            node => node["recommendationState"]!["popularHateBeverageTags"] = new JsonArray("苦"),
             node => node["specialBusiness"]!["active"] = false,
             node => node["specialBusiness"]!["challengeTypeAvailable"] = false,
             node => node["specialBusiness"]!["challengeType"] = "changed-challenge",
@@ -49,6 +57,9 @@ internal static partial class GameFocusOverlayContractTests
             node => node["specialBusiness"]!["wackyKoishiFoodPreferenceTags"] = new JsonArray("甜"),
             node => node["specialBusiness"]!["wackyKoishiFoodHateTags"] = new JsonArray("肉"),
             node => node["specialBusiness"]!["wackyKoishiBeveragePreferenceTags"] = new JsonArray("水果"),
+            node => node["specialBusiness"]!["wackyKoishiRulesAvailable"] = true,
+            node => node["specialBusiness"]!["wackyKoishiRuleRevision"] = 2,
+            node => node["specialBusiness"]!["wackyKoishiLevelToDamage"] = new JsonObject { ["1"] = 3 },
         }) {
             var live = Mutate(snapshot, change);
             var frame = Display(live, Scope(live));
@@ -77,9 +88,11 @@ internal static partial class GameFocusOverlayContractTests
         foreach (var change in new Action<JsonObject>[] {
             node => node["capturedAtUtc"] = DateTime.UtcNow,
             node => node["snapshotSignature"] = "observation-only",
+            node => node["recommendationState"]!["popularFoodTags"] = new JsonArray("素", "甜", "甜"),
             node => node["specialBusiness"]!["currentAnger"] = 50,
             node => node["specialBusiness"]!["targetTimeProgress"] = 0.9,
             node => node["specialBusiness"]!["error"] = "diagnostic-only",
+            node => node["specialBusiness"]!["wackyKoishiRulesError"] = "same-unavailable-rule-diagnostic",
         }) {
             var live = Mutate(snapshot, change);
             Check(Scope(live) == scope && Display(live, Scope(live)).Rows.All(row => !row.Text().Contains("加载中…")),

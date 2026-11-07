@@ -40,6 +40,12 @@ internal sealed record GameFocusOverlaySourceScope(string Context, string Catalo
             ["runtimeDaySceneReady"] = snapshot.RuntimeDaySceneReady,
             ["runtimeDataSignature"] = snapshot.RuntimeDataSignature,
             ["specialBusiness"] = JsonSerializer.SerializeToNode(snapshot.SpecialBusiness, JsonOptions),
+            // 仅复制影响评价的规则，不为来源校验序列化整个库存和厨具列表。
+            ["recommendationState"] = snapshot.RecommendationState is not { } state ? null
+                : JsonSerializer.SerializeToNode(new {
+                    state.PopularityTagsAvailable, state.PopularFoodTags, state.PopularHateFoodTags,
+                    state.PopularBeverageTags, state.PopularHateBeverageTags,
+                }, JsonOptions),
         };
         return new(BusinessDisplayContext.Build(source, authority.RegistryId, authority.AuthorityRevision,
             authority.ActiveProfileRevision, authority.ActiveProfileHash).ToJsonString(), catalogJson);

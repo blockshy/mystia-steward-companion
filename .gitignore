@@ -15,6 +15,9 @@ dist-ssr
 /apps/companion-flutter/build/
 /apps/companion-flutter/.flutter-plugins*
 /apps/companion-flutter/*.iml
+# 计算进程的编译缓存与自包含运行时均为可再生产物，不进入Git或源码身份摘要。
+/apps/companion-worker/bin/
+/apps/companion-worker/obj/
 /packages/*/.dart_tool/
 /packages/*/build/
 /packages/*/.flutter-plugins*

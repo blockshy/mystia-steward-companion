@@ -304,7 +304,8 @@ async function discoverCargoBuckets(root) {
 /** 以实际项目文件定位 bin/obj，跳过引用、缓存与归档入口，避免把同名普通目录当作构建输出。 */
 async function discoverDotnetOutputs(root) {
   const projectDirectories = new Set();
-  for (const relativeSearchRoot of ['mods', 'modules', 'tests']) {
+  // 只增加明确的C#应用根，不遍历Flutter原生构建树或其它用户目录。
+  for (const relativeSearchRoot of ['mods', 'modules', 'tests', 'apps/companion-worker']) {
     const searchRoot = path.join(root, relativeSearchRoot);
     const stats = await lstat(searchRoot).catch((error) => {
       if (error.code === 'ENOENT') return null;

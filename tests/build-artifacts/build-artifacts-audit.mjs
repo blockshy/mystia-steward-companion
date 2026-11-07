@@ -51,13 +51,18 @@ async function auditReportDryRunCleanAndProtection() {
       'apps/companion-flutter/android/app/.cxx/cache.bin',
       'mods/bepinex/bin/Release/plugin.dll',
       'mods/bepinex/obj/project.assets.json',
+      'apps/companion-worker/bin/Release/WorkerHost.dll',
+      'apps/companion-worker/obj/project.assets.json',
     ];
     await writeFixtureFile(fixtureRoot, 'mods/bepinex/MystiaStewardCompanion.BepInEx.csproj', 128);
+    await writeFixtureFile(fixtureRoot, 'apps/companion-worker/MystiaStewardCompanion.WorkerHost.csproj', 128);
     for (const relativePath of managedPaths) {
       await writeFixtureFile(fixtureRoot, relativePath, 1024);
     }
 
     const protectedFiles = new Map([
+      ['apps/companion-worker/MystiaStewardCompanion.WorkerHost.csproj', '<Project />'],
+      ['apps/companion-worker/Program.cs', '// worker source'],
       ['mods/bepinex/dist/release.zip', 'release'],
       ['mods/bepinex/References/GameAssembly.dll', 'reference'],
       ['temp/user-log.txt', 'user data'],
@@ -72,7 +77,7 @@ async function auditReportDryRunCleanAndProtection() {
 
     const report = runCli(fixtureRoot, 'report');
     assertSuccess(report, 'report');
-    assert.match(report.stdout, /Managed build artifacts: 8 bucket\(s\)/);
+    assert.match(report.stdout, /Managed build artifacts: 10 bucket\(s\)/);
     assert.match(report.stdout, /native\/updater\/target\/debug/);
     assert.doesNotMatch(report.stdout, /mods\/bepinex\/dist/);
     for (const relativePath of managedPaths) {
@@ -95,7 +100,7 @@ async function auditReportDryRunCleanAndProtection() {
 
     const clean = runCli(fixtureRoot, 'clean');
     assertSuccess(clean, 'clean');
-    assert.match(clean.stdout, /Artifact clean removed 8 bucket\(s\)/);
+    assert.match(clean.stdout, /Artifact clean removed 10 bucket\(s\)/);
     for (const relativePath of managedPaths) {
       assert.equal(await exists(path.join(fixtureRoot, relativePath)), false, `Clean retained ${relativePath}.`);
     }

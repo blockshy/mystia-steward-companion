@@ -91,7 +91,20 @@ public static partial class RecommendationEngine
         /// 顺序列表末尾追加：若该标签此前被压制，仍需保留 suppressed 并在 active 末尾
         /// 重新出现，不能把它放回原始位置或以最终 active 集合推导 suppressed。
         /// </summary>
-        internal (string[] Active, string[] Suppressed) CopyResult(bool famous = false, string popular = "", string hate = "")
+        internal (string[] Active, string[] Suppressed) CopyResult(bool famous = false, string popular = "", string hate = "", string[]? fullLikes = null, string[]? fullHates = null)
+        {
+            PrepareResult(famous, popular, hate, fullLikes, fullHates);
+            return CopyPreparedResult();
+        }
+
+        /// <summary>
+        /// 搜索比较只需要命中计数，先在独占工作区完成标签顺序和流行标记，不为必将被淘汰的
+        /// 每个展开状态复制两份数组。调用方必须在下次Reset前读取，不得保存此List或其枚举器。
+        /// 真正需要公开标签的保留状态再调用CopyPreparedResult取得独立数组。
+        /// </summary>
+        internal List<string> ActiveValues => _activeValues;
+        internal (string[] Active, string[] Suppressed) CopyPreparedResult() => (_activeValues.ToArray(), _suppressedValues.ToArray());
+        internal void PrepareResult(bool famous = false, string popular = "", string hate = "", string[]? fullLikes = null, string[]? fullHates = null)
         {
             foreach (var tag in _unique)
             {
@@ -99,10 +112,22 @@ public static partial class RecommendationEngine
                 if (_suppressed.Contains(tag)) _suppressedValues.Add(tag);
             }
             void Append(string tag) { if (_active.Add(tag)) _activeValues.Add(tag); }
+            // 新能力读取的是原生完整集合，不能再叠加旧 scalar/famous 推测。直接复用本状态
+            // 已建好的集合，避免数十万个 Beam 状态各自再分配 List/HashSet。两个命中必须在
+            // 追加任何标记之前计算，保持原生两个谓词读取同一 sourceTags、互不级联的语义。
+            // 工作区仍只在本状态内使用；下一个状态首先 Reset，结果数组始终独立持有。
+            if (fullLikes != null && fullHates != null)
+            {
+                var liked = false; var hated = false;
+                foreach (var tag in fullLikes) if (_active.Contains(tag)) { liked = true; break; }
+                foreach (var tag in fullHates) if (_active.Contains(tag)) { hated = true; break; }
+                if (liked) Append("流行喜爱");
+                if (hated) Append("流行厌恶");
+                return;
+            }
             if (famous && _active.Contains("招牌")) Append("流行喜爱");
             if (popular.Length > 0 && _active.Contains(popular)) Append("流行喜爱");
             if (hate.Length > 0 && _active.Contains(hate)) Append("流行厌恶");
-            return (_activeValues.ToArray(), _suppressedValues.ToArray());
         }
 
         /// <summary>双目标代表选择仅查询追加标签的可达性，不创建无人使用的结果数组。</summary>
@@ -127,30 +152,35 @@ public static partial class RecommendationEngine
     /// <summary>解析基础、动态、加料和流行标签；流行标签在压制之后追加，保持原算法的操作顺序。</summary>
     public static JsonObject ResolveFoodTags(JsonObject options)
     {
+        if (!IsPopularityContextAvailable(options))
+            return Object(("activeTags", new JsonArray()), ("suppressedTags", new JsonArray()), ("popularityTagsAvailable", false));
         var recipe = Obj(options["recipe"]);
         var extras = Objects(options["extraIngredients"]).ToArray();
         var resolved = ResolveFoodTagValues(Strings(recipe["positiveTags"]), Num(recipe["price"]), Arr(recipe["ingredients"]).Count,
             extras.SelectMany(x => Strings(x["tags"])), extras.Length, EffectiveRules(Arr(options["tagPriorityRules"])),
-            Bool(options["famousShopEnabled"]), Str(options["popularFoodTag"]), Str(options["popularHateFoodTag"]));
+            Bool(options["famousShopEnabled"]), Str(options["popularFoodTag"]), Str(options["popularHateFoodTag"]),
+            PopularityTags(options, "popularFoodTags"), PopularityTags(options, "popularHateFoodTags"));
         return Object(("activeTags", Array(resolved.Active)), ("suppressedTags", Array(resolved.Suppressed)));
     }
 
     /// <summary>基础、动态、加料、压制、流行标签的顺序是协议语义，公共调用与 Beam Search 必须共用。</summary>
     private static (string[] Active, string[] Suppressed) ResolveFoodTagValues(string[] recipeTags, double price, int baseCount,
-        IEnumerable<string> extraTags, int extraCount, IEnumerable<string[]> rules, bool famous, string popular, string hate)
+        IEnumerable<string> extraTags, int extraCount, IEnumerable<string[]> rules, bool famous, string popular, string hate,
+        string[]? fullLikes = null, string[]? fullHates = null)
     {
-        return ResolvePreparedFoodTagValues(recipeTags.Concat(DynamicFoodTagValues(recipeTags, price, baseCount, extraCount)), extraTags, rules, famous, popular, hate);
+        return ResolvePreparedFoodTagValues(recipeTags.Concat(DynamicFoodTagValues(recipeTags, price, baseCount, extraCount)), extraTags, rules, famous, popular, hate, fullLikes, fullHates);
     }
 
     /// <summary>搜索可预先缓存相同槽位数量的基础/动态标签；之后仍使用与公共接口一致的压制和流行规则。</summary>
     private static (string[] Active, string[] Suppressed) ResolvePreparedFoodTagValues(IEnumerable<string> baseTags,
-        IEnumerable<string> extraTags, IEnumerable<string[]> rules, bool famous, string popular, string hate)
+        IEnumerable<string> extraTags, IEnumerable<string[]> rules, bool famous, string popular, string hate,
+        string[]? fullLikes = null, string[]? fullHates = null)
     {
         var workspace = new FoodTagWorkspace();
         foreach (var tag in baseTags) workspace.AddRaw(tag);
         foreach (var tag in extraTags) workspace.AddRaw(tag);
         workspace.ApplyRules(rules as string[][] ?? rules.ToArray());
-        return workspace.CopyResult(famous, popular, hate);
+        return workspace.CopyResult(famous, popular, hate, fullLikes, fullHates);
     }
 
     /// <summary>查找可以压制当前厌恶标签的更高优先级标签，供有限宽度搜索构造材料池。</summary>

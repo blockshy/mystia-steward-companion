@@ -5,13 +5,19 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashSet}, fs, io, path::{Path, PathBuf}};
 
 pub const NAME: &str = "package-manifest.json";
-pub const REQUIRED: [&str; 15] = ["MystiaStewardCompanion.BepInEx.dll", "MystiaStewardCompanion.Contracts.dll",
-    "MystiaStewardCompanion.Business.dll", "mystia-steward-companion-updater.exe",
+pub const REQUIRED: [&str; 30] = ["MystiaStewardCompanion.BepInEx.dll", "MystiaStewardCompanion.Contracts.dll",
+    "MystiaStewardCompanion.Business.dll", "MystiaStewardCompanion.Worker.dll", "mystia-steward-companion-updater.exe",
     "companion/mystia-steward-companion.exe", "companion/flutter_windows.dll",
     "companion/msvcp140.dll", "companion/vcruntime140.dll", "companion/vcruntime140_1.dll",
     "companion/data/app.so", "companion/data/icudtl.dat", "companion/data/flutter_assets/AssetManifest.bin",
     "companion/data/flutter_assets/FontManifest.json", "companion/data/flutter_assets/NOTICES.Z",
-    "companion/THIRD-PARTY-NOTICES.txt"];
+    "companion/THIRD-PARTY-NOTICES.txt",
+    // 不能只保留可执行入口：正式计算进程随包交付自己的CoreCLR、宿主及许可。
+    "worker/MystiaStewardCompanion.WorkerHost.exe", "worker/MystiaStewardCompanion.WorkerHost.dll",
+    "worker/MystiaStewardCompanion.WorkerHost.deps.json", "worker/MystiaStewardCompanion.WorkerHost.runtimeconfig.json",
+    "worker/MystiaStewardCompanion.Worker.dll", "worker/MystiaStewardCompanion.Business.dll", "worker/MystiaStewardCompanion.Contracts.dll",
+    "worker/coreclr.dll", "worker/hostfxr.dll", "worker/hostpolicy.dll", "worker/System.Private.CoreLib.dll", "worker/System.Runtime.dll",
+    "worker/LICENSE.txt", "worker/THIRD-PARTY-NOTICES.txt"];
 pub const PRESERVED: [&str; 4] = ["logs", "diagnostics", "exports", "user-data"];
 
 #[derive(Deserialize, Serialize)]
@@ -84,7 +90,8 @@ pub fn validate(root: &Path, allow_preserved: bool) -> Result<Manifest, String> 
     let mut seen = HashSet::new(); let mut names = HashSet::new(); let mut total = 0u64;
     for entry in &manifest.files {
         relative(&entry.path)?;
-        check((REQUIRED.contains(&entry.path.as_str()) || entry.path.starts_with("companion/")) && seen.insert(entry.path.to_lowercase()), "unknown/duplicate managed path")?;
+        check((REQUIRED.contains(&entry.path.as_str()) || entry.path.starts_with("companion/") || entry.path.starts_with("worker/"))
+            && seen.insert(entry.path.to_lowercase()), "unknown/duplicate managed path")?;
         names.insert(entry.path.as_str()); total += entry.size;
         check(entry.size <= 536870912 && total <= 2147483648 && hex(&entry.sha256,64), "invalid payload metadata")?;
         let lower = entry.path.to_lowercase();
@@ -115,7 +122,7 @@ pub fn preserve(old: &Path, staged: &Path) -> Result<(), String> {
 pub fn fixture(root: &Path) {
     fs::create_dir_all(root.join("companion/data")).unwrap();
     let mut entries = Vec::new();
-    for name in REQUIRED.into_iter().chain(["companion/data/empty.asset"]) {
+    for name in REQUIRED.into_iter().chain(["companion/data/empty.asset", "worker/System.Text.Json.dll"]) {
         let bytes = if name.ends_with("empty.asset") { Vec::new() } else { format!("受控组件：{name}").into_bytes() };
         // 必需资产含 flutter_assets 子目录；夹具按每项真实相对路径建父目录，不能依赖旧的扁平 data 布局。
         fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();

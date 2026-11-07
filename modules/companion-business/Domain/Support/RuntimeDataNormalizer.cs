@@ -62,13 +62,18 @@ public static class RuntimeDataNormalizer
             var name = Str(item["name"]).Trim();
             if (name.Length == 0 || name is "missing" or "null" || name.Contains('?') || name.StartsWith('#')) return null;
             var positive = Texts(item["positiveTags"]);
-            if (kind != "normalCustomers") positive = Array(Strings(positive).Where(tag => tag is not ("流行喜爱" or "流行厌恶")));
             var beverage = Texts(item["beverageTags"]);
             var places = Array(Strings(Texts(item["places"])).Where(Places.Contains));
-            if (kind == "normalCustomers" ? positive.Count == 0 && beverage.Count == 0 : positive.Count == 0 || beverage.Count == 0) return null;
+            var hasOrderableFoodPreference = Strings(positive).Any(tag => tag is not ("流行喜爱" or "流行厌恶"));
+            if (kind == "normalCustomers" ? positive.Count == 0 && beverage.Count == 0 : !hasOrderableFoodPreference || beverage.Count == 0) return null;
             if (kind != "profiles" && places.Count == 0) return null;
             result["positiveTags"] = positive; result["beverageTags"] = beverage;
-            if (kind != "normalCustomers") result["negativeTags"] = Texts(item["negativeTags"]);
+            if (kind != "normalCustomers")
+            {
+                // 流行反应已由运行时目录按原生属性投影，评分时必须保留；它们仍不作为稀客可点单 Tag。
+                result["negativeTags"] = Texts(item["negativeTags"]);
+                result["beverageNegativeTags"] = Texts(item["beverageNegativeTags"]);
+            }
             if (kind == "profiles") return result;
             result["places"] = places;
             Set(result, item, "description", JsonValue.Create("")); Set(result, item, "dlc", JsonValue.Create(0));

@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 两个版本只切换冻结源码根及显式程序集引用，不使用ProjectReference重编旧业务。
+       中间文件和输出目录由本轮独立脚本指定，禁止写入正式Mod/worker输出树。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><UseAppHost>false</UseAppHost>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants Condition="'$(IsolatedWorker)' == 'true'">$(DefineConstants);ISOLATED_WORKER</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs;HostPipelineProbe.cs" />
+    <Compile Include="$(SourceRoot)/tests/csharp-business-host/HostTestAdapter.cs" />
+    <Compile Include="$(SourceRoot)/tests/csharp-business-host/UiTargetValueStubs.cs" />
+    <Compile Include="$(SourceRoot)/tests/csharp-business-host/FocusOverlayDisabledBoundary.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/LocalApiServer.Business.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/LocalApiServer.PageQueries.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/BusinessLoopDiagnostics.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/LocalApiServer.UiTargetParsing.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Save/RuntimeUiTargetSet.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Save/NightBusinessLifecycleTracker.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Save/RuntimeUiTargetSessionGuard.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Save/RuntimeTargetHighlightStyle.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Save/RuntimeOrderTraceIdService.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/OrderPreparationModels.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/HttpRequestReader.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Core/AtomicFile.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/Core/ModDataPaths.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/JsonFileStore.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/FavoriteStore.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/CustomRecipeStore.cs" />
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/CompanionDeviceAuthorityStore.cs" />
+    <Reference Include="MystiaStewardCompanion.Business"><HintPath>$(BusinessAssemblyDirectory)/MystiaStewardCompanion.Business.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="MystiaStewardCompanion.Contracts"><HintPath>$(BusinessAssemblyDirectory)/MystiaStewardCompanion.Contracts.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="BepInEx.Core"><HintPath>$(ReferenceRoot)/mods/bepinex/References/BepInEx.Core.dll</HintPath><Private>true</Private></Reference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(IsolatedWorker)' == 'true'">
+    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/LocalApiServer.Worker.cs" />
+    <Reference Include="MystiaStewardCompanion.Worker"><HintPath>$(BusinessAssemblyDirectory)/MystiaStewardCompanion.Worker.dll</HintPath><Private>true</Private></Reference>
+  </ItemGroup>
+</Project>

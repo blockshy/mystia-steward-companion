@@ -123,12 +123,40 @@ class BusinessSourceContext {
       'wackyKoishiFoodPreferenceTags',
       'wackyKoishiFoodHateTags',
       'wackyKoishiBeveragePreferenceTags',
+      // 与服务端展示作用域同步：原生等级映射及其有效性变化必须撤回旧推荐。
+      // 错误说明只用于诊断；不将会变化的说明文字当作新的评分规则。
+      'wackyKoishiRulesAvailable',
+      'wackyKoishiRuleRevision',
+      'wackyKoishiLevelToDamage',
     ];
     final rawSpecial = snapshot.json['specialBusiness'];
     final special = rawSpecial == null ? null : jsonMap(rawSpecial);
+    final rawState = snapshot.json['recommendationState'];
+    final state = rawState == null ? null : jsonMap(rawState);
+    // 与服务端采用同一完整规则边界：顺序及重复项不改变集合语义，任一集合或可用性
+    // 改变则撤回旧推荐。旧协议未声明此能力时保持null，不能自行推断已完整读取。
+    final popularity = state?.containsKey('popularityTagsAvailable') != true
+        ? null
+        : <String, Object?>{
+            'popularityTagsAvailable': state!['popularityTagsAvailable'],
+            for (final field in [
+              'popularFoodTags',
+              'popularHateFoodTags',
+              'popularBeverageTags',
+              'popularHateBeverageTags',
+            ])
+              field: state[field] is List
+                  ? ((state[field] as List)
+                        .map((tag) => tag is String ? tag : '')
+                        .toSet()
+                        .toList()
+                      ..sort())
+                  : state[field],
+          };
     return BusinessSourceContext.fromJson({
       'snapshot': {
         for (final field in fields) field: snapshot.json[field],
+        'popularity': popularity,
         'specialBusiness': special == null
             ? null
             : {

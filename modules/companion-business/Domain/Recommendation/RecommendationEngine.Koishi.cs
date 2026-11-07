@@ -5,29 +5,26 @@ namespace MystiaStewardCompanion.Business.Domain.Recommendation;
 
 public static partial class RecommendationEngine
 {
-    /// <summary>按料理/酒水点单、偏好及厌恶计算破盾后的评价估值。</summary>
-    public static double EstimateKoishiBrokenShieldEvaluationScore(JsonObject input) => Math.Max(0,
-        (Bool(input["meetsRequiredFood"]) ? 1 : 0) + (Bool(input["meetsRequiredBeverage"]) ? 1 : 0)
-        + Num(input["preferenceMatches"]) - Num(input["negativeMatches"]) * 2);
-    /// <summary>计算料理和酒水等级合计，厌恶标签每项抵消三级。</summary>
-    public static double EstimateKoishiBrokenShieldDamageLevel(JsonObject input) => Math.Max(0,
-        NonNegativeInt(input["foodLevel"]) + NonNegativeInt(input["beverageLevel"]) - Num(input["negativeMatches"]) * 3);
-    /// <summary>保留原规则的评价、等级、价格三层估值；等级有效时不使用价格替代。</summary>
+    /// <summary>
+    /// 恋本体破防后的原生评价仅按两侧等级和分档；入口名保留纯函数协议兼容性。
+    /// 喜好、厌恶和价格均不参与该阶段评价；实际对象及阶段仍由运行时身份门禁确认。
+    /// </summary>
+    public static double EstimateKoishiBrokenShieldEvaluationScore(JsonObject input)
+    {
+        var level = EstimateKoishiBrokenShieldDamageLevel(input);
+        return level >= 8 ? 4 : level >= 5 ? 3 : 2;
+    }
+    /// <summary>返回等级合计供解释使用；此值不是投食分，投食分必须查当前经营的真实等级映射。</summary>
+    public static double EstimateKoishiBrokenShieldDamageLevel(JsonObject input) =>
+        NonNegativeInt(input["foodLevel"]) + NonNegativeInt(input["beverageLevel"]);
+    /// <summary>
+    /// 按闭包 levelToDamageDic 的两次查表结果求和。缺失、损坏或未覆盖的等级返回零，
+    /// 上层必须另外检查映射可读性并阻断执行，不能把零分或价格兜底当成已知规则。
+    /// </summary>
     public static double EstimateKoishiBrokenShieldFeedScore(JsonObject input)
     {
-        var evaluation = EstimateKoishiBrokenShieldEvaluationScore(input);
-        var evaluationScore = evaluation >= 6 ? 7 : evaluation >= 5 ? 5 : evaluation >= 4 ? 4 : Math.Clamp(evaluation, 0, 3);
-        if (evaluationScore <= 0) return 0;
-        var levelScore = Math.Clamp(Math.Truncate(EstimateKoishiBrokenShieldDamageLevel(input)), 0, 7);
-        var foodPrice = NonNegativeInt(input["foodPrice"]);
-        var drinkPrice = NonNegativeInt(input["beveragePrice"]);
-        var foodScore = foodPrice >= 80 ? 4 : foodPrice >= 30 ? 3 : foodPrice >= 10 ? 2 : foodPrice > 0 ? 1 : 0;
-        var drinkScore = drinkPrice >= 120 ? 3 : drinkPrice >= 40 ? 2 : drinkPrice > 0 ? 1 : 0;
-        var price = NonNegativeInt(input["estimatedPrice"]);
-        var priceScore = foodScore > 0 || drinkScore > 0 ? Math.Clamp(foodScore + drinkScore, 0, 7)
-            : price >= 180 ? 7 : price >= 120 ? 5 : price >= 70 ? 3 : price > 0 ? 2 : 0;
-        var damage = levelScore > 0 ? levelScore : priceScore;
-        return damage <= 0 ? evaluationScore : Math.Min(evaluationScore, damage);
+        return MystiaStewardCompanion.Business.Domain.SpecialBusiness.KoishiEvaluation.TryReadFeedScore(
+            input["levelToDamage"], input["foodLevel"], input["beverageLevel"], out var score) ? score : 0;
     }
     /// <summary>
     /// 将输入的后续订单次数加上当前订单，得到可尝试次数及本次平均最低分要求。

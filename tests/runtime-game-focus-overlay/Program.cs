@@ -1,4 +1,5 @@
 using MystiaStewardCompanion.Ui;
+using MystiaStewardCompanion.Save;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -22,6 +23,28 @@ byte[] Png(int width = 32, int height = 32)
     return png;
 }
 IEnumerable<GameObject> Active(string name) => Probe.Objects.Where(item => item.name == name && item.Active);
+void CheckVisibleText(string stage, int expectedFontSize, float expectedAlpha)
+{
+    foreach (var node in Probe.Objects.Where(node => node.Active && node.Maybe<Text>() != null))
+    {
+        var text = node.Get<Text>();
+        var expectedSize = node.name switch {
+            "OrderHeading" => expectedFontSize,
+            "EmptyState" => Math.Max(10, (int)Math.Round(expectedFontSize * .8125f)),
+            _ => Math.Max(9, (int)Math.Round(expectedFontSize * .75f)),
+        };
+        Check(text.HasRenderableFont, stage + ": " + node.name + "没有可呈现的有效字体");
+        Check(text.fontSize == expectedSize, stage + ": " + node.name + "字号没有应用当前设置");
+        Near(text.color.a, expectedAlpha, stage + ": " + node.name + "文字透明度未应用");
+        Check(float.IsFinite(text.color.r) && float.IsFinite(text.color.g) && float.IsFinite(text.color.b)
+            && text.color.r + text.color.g + text.color.b > 0, stage + ": 文字未获得有效可见颜色");
+        Check(!text.raycastTarget, stage + ": 文字阻挡输入");
+        Check(node.Get<RectTransform>().sizeDelta.x > 0 && node.Get<RectTransform>().sizeDelta.y > 0,
+            stage + ": 文字矩形为空");
+        if (text.text.Length > 0)
+            Check(text.preferredWidth > 0 && text.preferredHeight > 0, stage + ": 有文字却不能生成有效测量结果");
+    }
+}
 
 // 外部归一化配置在小屏到8K之间保持界内与可逆，不再存在任何游戏内拖动命中算法。
 var random = new Random(8126);
@@ -82,6 +105,7 @@ runtime.Apply(settings, frame); runtime.Tick();
 Pump(runtime.Tick, () => Probe.Decoded == 6, "同键图像未正确合并加载");
 Check(ReferenceEquals(retainedPanel, Active("Panel").Single()) && !Active("EmptyState").Any(), "零订单转有订单重建面板或遗留空态");
 Check(reads == 6 && readingOnMain == 0, "图像重复读取或主线程执行文件读取");
+CheckVisibleText("图片完成后的初始卡片", settings.FontSize, settings.ContentOpacity / 100f);
 Check(!Active("Header").Any(), "仍创建面板顶端标题提示");
 Check(!Probe.Objects.Any(item => item.Maybe<GraphicRaycaster>() != null), "永久穿透仍创建射线组件");
 Check(Active("OrderCard").Count() == 2 && Active("InfoGroup").Count() == 12, "卡片/前缀分组不完整");
@@ -158,6 +182,7 @@ Near(Active("Panel").Single().Get<Image>().color.a, .2, "内容透明度错误�
 Near(Active("OrderCard").First().Get<Image>().color.r, 1, "订单颜色映射未生效");
 var recipeText = Active("TagLabel").First(item => item.Get<Text>().text == "海鲜味噌汤").Get<Text>().color;
 Near(recipeText.r, 1, "暗色料理标签未使用Flutter语义色");
+CheckVisibleText("主题和透明度变更", settings.FontSize, settings.ContentOpacity / 100f);
 
 // 长姓名、复制稀客以及未知头像不改变首行高度；最窄显示区同样使用真实字宽省略。
 settings = settings with { FontSize = 16, Layout = new(.2, .15, .22, .6), ScrollPercent = 0 };
@@ -167,6 +192,7 @@ var firstGroupY = Active("InfoGroup").First().Get<RectTransform>().anchoredPosit
 var longHeading = Active("OrderHeading").Single().Get<Text>();
 Check(longHeading.text.EndsWith("…") && !longHeading.text.Contains('\n'), "窄卡片长标题没有单行省略");
 Check(longHeading.preferredWidth <= Active("OrderHeading").Single().Get<RectTransform>().sizeDelta.x + .01f, "省略后的标题仍超过可用宽度");
+CheckVisibleText("窄布局重排", settings.FontSize, settings.ContentOpacity / 100f);
 Check(Active("GuestAvatar").Count() == 1 && Active("ImagePlaceholder").Any(), "未知头像没有固定占位");
 runtime.Apply(settings, frame with { Rows = new[] { longName with { Heading = "1桌 · 灵梦", AvatarKeys = new[] { "rare-guest:1" },
     Badges = new[] { new GameFocusOverlayTag("稀客", GameFocusOverlayTone.Neutral), new GameFocusOverlayTag("已有酒水", GameFocusOverlayTone.Success) } } } }); runtime.Tick();
@@ -199,10 +225,12 @@ runtime.Apply(settings, emptyFrame with { Generation = 0 }); runtime.Tick();
 Check(!Active("Panel").Any(), "无有效经营代次仍创建空态面板");
 
 // 字体失败限频恢复；重建后没有面板标题，也必须完整恢复订单正文。
+foreach (var font in Probe.Fonts.Where(font => !font.Destroyed)) UnityEngine.Object.Destroy(font);
 Probe.RejectFont = true; runtime.Apply(settings, frame); runtime.Tick(); runtime.Tick();
 Check(failures.Count == 1, "字体失败没有限频隔离");
 Probe.RejectFont = false; Time.unscaledTime += 6; runtime.Tick();
 Check(Active("OrderHeading").First().Get<Text>().text.Contains("灵梦"), "字体恢复后卡片标题为空");
+CheckVisibleText("字体失败后完整恢复", settings.FontSize, settings.ContentOpacity / 100f);
 runtime.Dispose(); var destroyed = Probe.Destroyed; runtime.Dispose(); runtime.Tick();
 Check(destroyed == Probe.Destroyed, "销毁非幂等");
 
@@ -246,4 +274,232 @@ var evictedTexture = bounded.Get("food:0")!;
 bounded.Apply("bounded", new[] { "beverage:200" });
 Pump(() => bounded.Tick(), () => bounded.Get("beverage:200") != null, "未使用图片没有让出缓存槽位");
 Check(evictedTexture.Destroyed && bounded.Get("food:0") == null, "缓存淘汰未销毁自有纹理");
-Console.WriteLine($"PASS: game focus mirror {count} assertions; 10000 stable order frames allocate {stableBytes} bytes; 10000 stable empty frames allocate {emptyStableBytes} bytes; managed Unity stubs only, no native/game/GPU execution.");
+// 每帧总共一个重建名额，持续先调用Focus也不能饿死LateUpdate三个入口及图片解码。
+RuntimeVisualWorkBudget.Reset();
+var owners = Enum.GetValues<RuntimeVisualWorkBudget.Owner>();
+var granted = new int[owners.Length];
+for (var tick = 0; tick < 30; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame();
+    var thisFrame = 0;
+    foreach (var owner in owners)
+        if (RuntimeVisualWorkBudget.TryTake(owner)) { granted[(int)owner]++; thisFrame++; }
+    Check(thisFrame == 1, "共享预算一帧放行多项重建或持续请求下停滞");
+}
+Check(granted.All(value => value == 6), "先调用的Focus抢占预算，后续视觉入口出现饥饿");
+RuntimeVisualWorkBudget.Reset();
+RuntimeVisualWorkBudget.BeginFrame();
+Check(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "首个预算没有放行");
+Check(!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Cooker), "同帧厨具绕过共享预算");
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Cooker);
+Check(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "已撤回入口仍占用下一帧预算");
+RuntimeVisualWorkBudget.Reset();
+
+using var budgetOverlay = new RuntimeGameFocusOverlay((_, _) => null, failures.Add);
+var budgetRows = new[] { Row("budget-1"), Row("budget-2"), Row("budget-3") };
+for (var tick = 0; tick < 4; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.PrepareResources(settings); Probe.UnloadUnusedFonts();
+    Check(!Active("Panel").Any() && !Active("OrderCard").Any(), "准备资源不应提前创建可见订单面板");
+}
+var preparedFont = Probe.Fonts.Single(font => !font.Destroyed);
+Check((preparedFont.hideFlags & HideFlags.DontUnloadUnusedAsset) != 0, "提前准备的字体缺少卸载保护");
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = budgetRows });
+for (var tick = 0; tick < 220; tick++)
+{
+    var previousCards = Active("OrderCard").Count();
+    RuntimeVisualWorkBudget.BeginFrame();
+    budgetOverlay.Tick();
+    // 模拟工作场景资源清理恰好发生在字体创建和首个Text引用之间，逐帧确认实际可呈现性。
+    Probe.UnloadUnusedFonts();
+    Check(Active("OrderCard").Count() - previousCards <= 1, "分帧卡片一次创建了多笔新订单");
+    CheckVisibleText("分帧首次创建", settings.FontSize, settings.ContentOpacity / 100f);
+}
+Check(Active("OrderCard").Count() == 3, "分帧初始化没有最终展示全部订单");
+var unchangedHeading = Active("OrderHeading").First().Get<Text>();
+var unchangedReads = unchangedHeading.WidthReads;
+var changedBudgetRows = budgetRows.ToArray();
+changedBudgetRows[2] = changedBudgetRows[2] with { Heading = "3桌 · 更新后的第三笔" };
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = changedBudgetRows });
+for (var tick = 0; tick < 220; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Check(unchangedHeading.WidthReads == unchangedReads, "一笔订单变化导致无变化卡片重新测量文字");
+Check(Active("OrderHeading").Any(item => item.Get<Text>().text == "3桌 · 更新后的第三笔"), "变化卡片没有完成新文字布局");
+CheckVisibleText("分帧卡片复用", settings.FontSize, settings.ContentOpacity / 100f);
+
+// 已有池中追加分组/标签，再改变字号、主题、透明度与宽度；每帧只检查实际可见的完整前缀。
+var expandedBudgetRows = changedBudgetRows.Select(row => row with {
+    Groups = row.Groups.Concat(new[] { new GameFocusOverlayGroup("补充", new[] {
+        new GameFocusOverlayTag("新增说明文字", GameFocusOverlayTone.Success),
+        new GameFocusOverlayTag("新增食材图标旁的完整文字", GameFocusOverlayTone.Ingredient, "ingredient:7"),
+    }) }).ToArray(),
+}).ToArray();
+var changedBudgetSettings = settings with { FontSize = 20, ContentOpacity = 73, Theme = "light", Layout = new(.05, .05, .65, .85) };
+budgetOverlay.Apply(changedBudgetSettings, frame with { Generation = 11, Rows = expandedBudgetRows });
+for (var tick = 0; tick < 220; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); Probe.UnloadUnusedFonts();
+    CheckVisibleText("分帧新增标签与设置重排", changedBudgetSettings.FontSize, .73f);
+}
+Check(Active("TagLabel").Count(node => node.Get<Text>().text == "新增说明文字") == 3, "新增标签未在全部复用卡片中呈现");
+budgetOverlay.Apply(changedBudgetSettings, frame with { Generation = 11, Rows = Array.Empty<GameFocusOverlayRow>() });
+RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); Probe.UnloadUnusedFonts();
+Check(Active("EmptyState").Any(), "分帧卡片撤回后没有空态");
+CheckVisibleText("分帧零订单空态", changedBudgetSettings.FontSize, .73f);
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = changedBudgetRows });
+for (var tick = 0; tick < 220; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); Probe.UnloadUnusedFonts();
+    CheckVisibleText("空态后复用卡片", settings.FontSize, settings.ContentOpacity / 100f);
+}
+// 已用完本帧预算时替换身份，也必须在Apply立即隐藏旧事实；后续只构建最新frame。
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Cooker);
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = new[] { Row("pending-old") with { Heading = "不得显示的旧身份" } } });
+Check(!Active("OrderCard").Any(), "预算耗尽时仍显示已失效身份");
+budgetOverlay.Tick();
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = new[] { Row("pending-new") with { Heading = "最新身份" } } });
+for (var tick = 0; tick < 220; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Check(Active("OrderHeading").Single().Get<Text>().text == "最新身份", "跨帧恢复了被替换的旧目标");
+budgetOverlay.Apply(settings with { Enabled = false }, GameFocusOverlayFrame.Hidden);
+Check(!Active("Panel").Any(), "禁用未立即销毁分帧中的自有节点");
+Check(Probe.Fonts.All(font => font.Destroyed), "禁用后保护过的自有字体未被显式释放");
+
+// 连续新快照和真实状态更新交替到达：重用已完成子单元，稳定的后序订单不能一直被前卡阻挡。
+using (var streamOverlay = new RuntimeGameFocusOverlay((_, _) => null, failures.Add))
+{
+    var completedAt = -1;
+    for (var tick = 0; tick < 600; tick++)
+    {
+        // 每四帧改变一次首卡标题，比750ms实际观察更密；每帧都重新分配等值行/集合。
+        var rows = new[] { Row("stream-changing") with { Heading = "动态状态" + tick / 4 },
+            Row("stream-stable") with { Heading = "稳定后序订单" } };
+        RuntimeVisualWorkBudget.BeginFrame();
+        streamOverlay.Apply(settings, frame with { Generation = 20, Rows = rows });
+        streamOverlay.Tick(); Probe.UnloadUnusedFonts();
+        RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Cooker); // 模拟其它视觉持续竞争。
+        CheckVisibleText("连续观察流", settings.FontSize, settings.ContentOpacity / 100f);
+        if (Active("OrderHeading").Any(node => node.Get<Text>().text == "稳定后序订单"))
+        { completedAt = tick; break; }
+    }
+    Check(completedAt >= 0 && completedAt < 600, "连续快照/真实内容变化饿死稳定的后序订单");
+    streamOverlay.Apply(settings with { Enabled = false }, GameFocusOverlayFrame.Hidden);
+}
+
+// 使用正式投影的常见特殊料理形状：点单、料理、制作、配方、加料、厨具、酒水；
+// 配方取合法五食材上界，加料为“不加料”，每卡7组13标签+2徽标+1头像。
+// 测量的是隔离替身内的显示完成帧数，不把热CLR/假Unity时间当作真实游戏性能。
+foreach (var prepared in new[] { false, true })
+foreach (var competingOwners in new[] { 0, 4 })
+using (var eightOverlay = new RuntimeGameFocusOverlay((_, _) => null, failures.Add))
+{
+    RuntimeVisualWorkBudget.Reset();
+    if (prepared) for (var step = 0; step < 4; step++)
+    { RuntimeVisualWorkBudget.BeginFrame(); eightOverlay.PrepareResources(settings); }
+    GameFocusOverlayRow DenseRow(int index, bool changed)
+    {
+        var row = Row("dense-" + index);
+        var groups = row.Groups.Select(group => group.Prefix == "配方"
+            ? new GameFocusOverlayGroup("配方", Enumerable.Range(1, 5).Select(id =>
+                new GameFocusOverlayTag("基础材料" + id, GameFocusOverlayTone.Ingredient, "ingredient:" + id)).ToArray()) : group).ToList();
+        groups.Insert(2, new("制作", new[] { new GameFocusOverlayTag("任务成品", GameFocusOverlayTone.Warning),
+            new GameFocusOverlayTag("精确生产基底", GameFocusOverlayTone.Recipe) }));
+        return row with { Heading = (index + 1) + "桌 · 实际长度顾客名", Groups = groups,
+            Badges = new[] { new GameFocusOverlayTag("稀客", GameFocusOverlayTone.Neutral),
+                new GameFocusOverlayTag(changed ? "已有酒水" : "待送达", GameFocusOverlayTone.Request) } };
+    }
+    int FramesUntilComplete(bool changed, out int firstVisible)
+    {
+        firstVisible = -1;
+        for (var step = 0; step < 2200; step++)
+        {
+            // 同内容每帧换行/集合实例，排除引用相等带来的假命中；四个其它owner始终竞争。
+            RuntimeVisualWorkBudget.BeginFrame();
+            eightOverlay.Apply(settings, frame with { Generation = 21, Rows = Enumerable.Range(0, 8).Select(i => DenseRow(i, changed)).ToArray() });
+            eightOverlay.Tick(); Probe.UnloadUnusedFonts();
+            foreach (var owner in new[] { RuntimeVisualWorkBudget.Owner.Cooker, RuntimeVisualWorkBudget.Owner.Seat,
+                RuntimeVisualWorkBudget.Owner.Order, RuntimeVisualWorkBudget.Owner.Image }.Take(competingOwners)) RuntimeVisualWorkBudget.TryTake(owner);
+            if (firstVisible < 0 && Active("OrderCard").Any()) firstVisible = step + 1;
+            if (Active("OrderCard").Count() == 8) { CheckVisibleText("八卡完整呈现", settings.FontSize, settings.ContentOpacity / 100f); return step + 1; }
+        }
+        throw new InvalidOperationException("八卡在有界步骤数内未全部完成");
+    }
+    var allFrames = FramesUntilComplete(false, out var firstFrames);
+    var recoveryFrames = FramesUntilComplete(true, out var firstRecovery);
+    Console.WriteLine("UI-PRESENTATION " + System.Text.Json.JsonSerializer.Serialize(new {
+        prepared, cards = 8, groupsPerCard = 7, tagsPerCard = 13, badgesPerCard = 2,
+        otherContinuouslyWaitingOwners = competingOwners, firstFrames, allFrames, firstRecovery, recoveryFrames,
+        boundary = "warm CLR / managed Unity stubs; frames are scheduling evidence, not game milliseconds" }));
+}
+
+// 图标读取晚于文字创建，解码/占位切换不能影响字体、颜色、文字测量或永久输入穿透。
+using var lateImageGate = new ManualResetEventSlim(false);
+var lateImageReads = 0;
+using var lateOverlay = new RuntimeGameFocusOverlay((_, _) => {
+    Interlocked.Increment(ref lateImageReads); lateImageGate.Wait(); return Png();
+}, failures.Add);
+lateOverlay.Apply(settings, frame with { Generation = 12, Rows = new[] { Row("late-image") } });
+for (var tick = 0; tick < 220; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); Probe.UnloadUnusedFonts();
+    CheckVisibleText("等待图片的文字", settings.FontSize, settings.ContentOpacity / 100f);
+}
+Check(Active("OrderCard").Count() == 1 && Active("ImagePlaceholder").Any() && !Active("EntityImage").Any(),
+    "图片未到达时应保留完整文字与占位，不得阻塞卡片创建");
+lateImageGate.Set();
+Pump(() => {
+    RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); Probe.UnloadUnusedFonts();
+    CheckVisibleText("晚到图片切换", settings.FontSize, settings.ContentOpacity / 100f);
+}, () => Active("EntityImage").Count() == 6, "晚到图片未完成替换");
+Check(lateImageReads == 6, "晚到图片重复读取");
+// 真正正文变化仍须重排，但颜色和已绑定图片没有变化时不能随每个小步骤重复写原生属性。
+// 用正式Apply/Tick链路触发布局，避免只测试缓存实现自身的辅助方法。
+var beforeStableColors = Probe.ColorWrites;
+var beforeStableImages = Probe.ImageBindings;
+lateOverlay.Apply(settings, frame with { Generation = 12, Rows = new[] { Row("late-image") with { Heading = "仅正文变化" } } });
+for (var tick = 0; tick < 220; tick++) { RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); }
+Check(Active("OrderHeading").Single().Get<Text>().text == "仅正文变化", "差量写入阻断了实际正文更新");
+Check(Probe.ColorWrites == beforeStableColors && Probe.ImageBindings == beforeStableImages,
+    "仅正文变化反复回写了未改变的样式或同一精确图片");
+CheckVisibleText("差量更新后的完整文字", settings.FontSize, settings.ContentOpacity / 100f);
+var previousFont = Active("OrderHeading").Single().Get<Text>().font!;
+lateOverlay.Apply(settings, GameFocusOverlayFrame.Hidden);
+Check(!previousFont.Destroyed && !Active("Panel").Any(), "跨经营应撤回面板并保留有界自有字体");
+Probe.UnloadUnusedFonts(); Check(!previousFont.Destroyed, "未绑定文字的跨经营字体被清理");
+lateOverlay.Apply(settings, frame with { Generation = 13, Rows = new[] { Row("rebuilt-font") } });
+for (var tick = 0; tick < 220; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); Probe.UnloadUnusedFonts();
+    CheckVisibleText("销毁后分帧重建", settings.FontSize, settings.ContentOpacity / 100f);
+}
+Check(Active("OrderCard").Count() == 1 && ReferenceEquals(previousFont, Active("OrderHeading").Single().Get<Text>().font),
+    "跨经营未复用受保护的自有字体");
+UnityEngine.Object.Destroy(previousFont);
+for (var tick = 0; tick < 220; tick++) { RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); Probe.UnloadUnusedFonts(); }
+Check(Active("OrderCard").Count() == 1 && !ReferenceEquals(previousFont, Active("OrderHeading").Single().Get<Text>().font),
+    "外部销毁字体后没有完整重建文字");
+CheckVisibleText("资源失效重建", settings.FontSize, settings.ContentOpacity / 100f);
+lateOverlay.Dispose();
+Check(Probe.Fonts.All(font => font.Destroyed), "最终销毁遗漏保护过的自有字体");
+Check(Probe.InputReads == 0 && !Probe.Objects.Any(node => node.Maybe<GraphicRaycaster>() != null),
+    "分帧/图片/字体恢复路径引入输入读取或射线组件");
+RuntimeVisualWorkBudget.Reset();
+Console.WriteLine($"PASS: game focus mirror {count} assertions; 10000 stable order frames allocate {stableBytes} bytes; 10000 stable empty frames allocate {emptyStableBytes} bytes; fair frame budget/identity withdrawal/per-card reuse; managed Unity stubs only, no native/game/GPU execution.");
+
+// 真实主菜单允许准备已启用功能的自有资源；未知/加载场景以及未完成加载的Day不得放行。
+// 门槛仅接收既有托管事实，不通过名称查找游戏节点、不执行原生订单或动作来预热。
+var preparationGate = new GameFocusResourcePreparationGate();
+foreach (var scene in new[] { "", "Splash", "Load", "Loading", "Unknown", "Day", "Work" })
+    Check(!preparationGate.Observe(scene, true, false, false), "未知或尚未就绪场景错误触发资源准备");
+Check(!preparationGate.Observe("Main", true, false, false), "不能在首次观察场景的同一Update立即准备");
+Check(preparationGate.Observe("Main", true, false, false), "稳定主菜单未覆盖直接特殊经营前的准备机会");
+Check(!preparationGate.Observe("Main", false, false, false), "禁用功能仍在准备资源");
+Check(!preparationGate.Observe("Main", true, false, false), "重新启用必须重新等待正常Update边界");
+Check(preparationGate.Observe("Main", true, false, false), "重新启用后准备门槛无法恢复");
+Check(!preparationGate.Observe("Day", true, true, false)
+    && preparationGate.Observe("Day", true, true, false), "已加载Day准备没有跨Update边界");
+Check(!preparationGate.Observe("Work", true, false, true)
+    && preparationGate.Observe("Work", true, false, true), "真实准备面板的既有就绪入口被丢失");
+Check(lateOverlay.PresentationDiagnostics.Contains("scope=overlay-lifetime; completed=", StringComparison.Ordinal)
+    && lateOverlay.PresentationDiagnostics.Contains("ready=visible-content-with-image-placeholders", StringComparison.Ordinal),
+    "卡片等待帧诊断未明确累计范围和图片占位边界");
+Console.WriteLine($"PASS: early resource preparation and property-delta coverage; totalAssertions={count}; {lateOverlay.PresentationDiagnostics}");

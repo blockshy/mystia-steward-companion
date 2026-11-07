@@ -59,6 +59,71 @@ internal static class SyntheticInventoryFixture
             if (OrderSignature(rare, true) != OrderSignature(rare, true))
                 throw new InvalidOperationException("相同订单完整性输入生成了不稳定快照签名。");
         }
+
+        // 映射变化可能没有任何HUD进度变化，必须独立影响正式签名；反向插入的同值字典应等价。
+        string RuleSignature(bool available, long revision, Dictionary<int, int> mapping) => (string)method.Invoke(null, new object[]
+        {
+            new MystiaStewardCompanion.LocalApi.LocalApiSnapshot
+            {
+                SpecialBusiness = new MystiaStewardCompanion.Core.SpecialBusinessContext
+                {
+                    WackyKoishiShieldBroken = true, WackyKoishiRulesAvailable = available,
+                    WackyKoishiRuleRevision = revision, WackyKoishiLevelToDamage = mapping,
+                },
+            },
+        })!;
+        var rules = new Dictionary<int, int> { [1] = 3, [2] = 7 };
+        var ruleSignature = RuleSignature(true, 4, rules);
+        if (ruleSignature == RuleSignature(false, 4, rules)
+            || ruleSignature == RuleSignature(true, 5, rules)
+            || ruleSignature == RuleSignature(true, 4, new Dictionary<int, int> { [1] = 3, [2] = 8 }))
+            throw new InvalidOperationException("恋原生计分规则变化没有使正式快照签名失效。");
+        if (ruleSignature != RuleSignature(true, 4, new Dictionary<int, int> { [2] = 7, [1] = 3 }))
+            throw new InvalidOperationException("相同计分规则的枚举顺序改变了正式快照签名。");
+
+        // 同时覆盖采集态去重和发布快照去重，防止其中一层吞掉第二项食品或酒水规则变化。
+        var stateMethod = typeof(MystiaStewardCompanion.Ui.StewardOverlayController).GetMethod(
+            "BuildRecommendationStateSignature", System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.Static) ?? throw new InvalidOperationException("Missing runtime signature.");
+        MystiaStewardCompanion.Core.RecommendationState PopularityState()
+        {
+            var state = new MystiaStewardCompanion.Core.RecommendationState { PopularityTagsAvailable = true };
+            state.PopularFoodTags = new[] { "甜", "素" };
+            state.PopularHateFoodTags = new[] { "肉" };
+            state.PopularBeverageTags = new[] { "水果" };
+            state.PopularHateBeverageTags = new[] { "高酒精" };
+            return state;
+        }
+        string[] PopularitySignatures(MystiaStewardCompanion.Core.RecommendationState state) => new[] {
+            (string)stateMethod.Invoke(null, new object[] { state })!,
+            (string)method.Invoke(null, new object[] { new MystiaStewardCompanion.LocalApi.LocalApiSnapshot {
+                RecommendationState = MystiaStewardCompanion.LocalApi.RecommendationStateSnapshot.From(state, true),
+            } })!,
+        };
+        var originalPopularity = PopularitySignatures(PopularityState());
+        foreach (var mutate in new Action<MystiaStewardCompanion.Core.RecommendationState>[] {
+            state => state.PopularityTagsAvailable = false,
+            state => state.PopularFoodTags = new[] { "甜" },
+            state => state.PopularHateFoodTags = new[] { "肉", "咸" },
+            state => state.PopularBeverageTags = new[] { "水果", "低酒精" },
+            state => state.PopularHateBeverageTags = new[] { "高酒精", "苦" },
+        }) {
+            var state = PopularityState(); mutate(state);
+            if (PopularitySignatures(state).Where((value, index) => value == originalPopularity[index]).Any())
+                throw new InvalidOperationException("完整流行规则变化被运行态或快照签名吞掉。");
+        }
+        var reordered = PopularityState();
+        reordered.PopularFoodTags = new[] { "素", "甜", "甜" };
+        if (!PopularitySignatures(reordered).SequenceEqual(originalPopularity))
+            throw new InvalidOperationException("相同流行标签集合的排列/重复造成无谓签名变化。");
+        var boundaryA = new MystiaStewardCompanion.Core.RecommendationState {
+            PopularityTagsAvailable = true, PopularFoodTags = new[] { "甜" },
+        };
+        var boundaryB = new MystiaStewardCompanion.Core.RecommendationState {
+            PopularityTagsAvailable = true, PopularHateFoodTags = new[] { "甜" },
+        };
+        if (PopularitySignatures(boundaryA).Where((value, index) => value == PopularitySignatures(boundaryB)[index]).Any())
+            throw new InvalidOperationException("同名标签跨喜恶集合移动未改变评分签名。");
     }
 
     internal static bool Contains(int id) => id is 9902 or 9903 or 9904;

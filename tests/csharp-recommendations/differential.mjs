@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'vite';
 import { addSearchWorkspaceFixtures } from './search-workspace-fixtures.mjs';
+import { sortNativePlans } from '../recommendation-pair-search/native-ranking-reference.mjs';
 
 // 旧 TypeScript 仅在本离线测试作为 oracle 执行。生产客户端和 Mod 均不得以它作为失败回退。
 // 集合在线路上统一使用数组，进入 oracle 时恢复 Set，保证两种实现读取相同的语义输入。
@@ -34,12 +35,41 @@ try {
     return { ...legacy, objectives: legacy.objectives.map(item => item.key === 'cookerAvailable'
       ? { ...item, enabled: false, weight: 0 } : item) };
   };
+  // 冻结目录曾把流行反应从画像删除；新模型保留评分标签，但仍要求至少一项可点单喜好。
+  // 用测试专用占位穿过旧清洗器，随后恢复原标签；其余清洗、资格、顺序和默认值仍由旧实现验证。
+  const normalizeNativeCatalog = raw => {
+    if (!raw?.isComplete) return support.buildRecommendationDataSet(raw);
+    const tags = values => [...new Set((values ?? []).map(String).map(value => value.trim()).filter(Boolean))];
+    const popularity = ['流行喜爱', '流行厌恶'];
+    const markers = ['__native_popularity_like__', '__native_popularity_hate__'];
+    const input = structuredClone(raw);
+    // 夹具允许普客/稀客数组引用同一个原对象；适配只影响稀客，不沿共享引用改写普客标签。
+    input.rareCustomers = (raw.rareCustomers ?? []).map(row => structuredClone(row));
+    for (const row of input.rareCustomers ?? []) {
+      const all = tags(row.positiveTags);
+      if (all.some(tag => !popularity.includes(tag))) row.positiveTags = all.map(tag => markers[popularity.indexOf(tag)] ?? tag);
+    }
+    const result = support.buildRecommendationDataSet(input);
+    for (const row of [...result.rareCustomers, ...result.rareCustomerProfiles]) {
+      row.positiveTags = row.positiveTags.map(tag => popularity[markers.indexOf(tag)] ?? tag);
+      const matches = raw.rareCustomers.filter(source => source.id === row.id && source.name === row.name);
+      const values = matches.map(source => tags(source.beverageNegativeTags));
+      assert.ok(values.length > 0 && values.every(value => JSON.stringify(value) === JSON.stringify(values[0])),
+        '目录夹具同身份酒水厌恶必须唯一，不能从实际输出猜测来源');
+      row.beverageNegativeTags = values[0];
+    }
+    return result;
+  };
+  const currentPlans = (plans, a) => sortNativePlans(plans, {
+    legacySort: modules.sortRareOrderPlans, profile: legacyRankingProfile(a.sortProfile),
+    sortContext: a.sortContext, missionTest: modules.isMissionRecipeExecutionPlan,
+  });
   const invoke = (operation, raw) => {
     const a = hydrate(structuredClone(raw));
     if (operation.startsWith('support.')) {
       const name = operation.slice(8);
       const fn = support[name];
-      if (name === 'buildRecommendationDataSet') return fn(raw.runtimeData);
+      if (name === 'buildRecommendationDataSet') return normalizeNativeCatalog(raw.runtimeData);
       // 固定 oracle 仍输出 v1。仅为历史 customer 模式加上 v2 的明确元数据；
       // 业务候选、排序、标签和数值完整比较，food模式另由真实C#契约专项验证。
       if (name === 'getEffectiveCustomRecipeEntries') return fn(raw.customRecipes, raw.customerId, raw.foodTag).map(entry => ({ ...entry, mode: 'customer' }));
@@ -75,9 +105,24 @@ try {
     if (operation === 'buildRareFoodCandidates') return fn(a.data, a.demand, a.context, a.options);
     if (operation === 'buildRareBeverageCandidates' || operation === 'diagnoseRareBeverageCandidateSearch') return fn(a.data, a.demand, a.context);
     if (operation === 'diagnoseRareFoodCandidateSearch') return fn(a.data, a.demand, a.context, a.generatedCandidates);
-    if (operation === 'sortRareOrderPlans') return fn(a.plans, legacyRankingProfile(a.sortProfile), a.sortContext);
-    if (operation === 'buildRareOrderPlansFromCandidates' || operation === 'buildRareOrderPlans')
-      return fn({ ...a, sortProfile: legacyRankingProfile(a.sortProfile) });
+    if (operation === 'sortRareOrderPlans') return currentPlans(a.plans, a);
+    if (operation === 'buildRareOrderPlansFromCandidates' || operation === 'buildRareOrderPlans') {
+      // 必须先让冻结实现生成全部矩阵，再按独立原生规则重排和截断。旧Top-K不足以推导新Top-K。
+      const full = fn({ ...a, limit: undefined, sortProfile: legacyRankingProfile(a.sortProfile) });
+      const sorted = currentPlans(full, a);
+      return a.limit == null || !Number.isFinite(a.limit) ? sorted : sorted.slice(0, Math.max(0, Math.trunc(a.limit)));
+    }
+    // 旧恋恋纯函数的启发式已被原生回调证据取代。新期望独立按等级和分档/真实表查值，
+    // 不修改冻结源码，也不把旧价格估算当作游戏规则继续约束当前实现。
+    if (operation === 'estimateKoishiBrokenShieldDamageLevel') return Math.max(0, Math.trunc(a.foodLevel ?? 0)) + Math.max(0, Math.trunc(a.beverageLevel ?? 0));
+    if (operation === 'estimateKoishiBrokenShieldEvaluationScore') {
+      const level = Math.max(0, Math.trunc(a.foodLevel ?? 0)) + Math.max(0, Math.trunc(a.beverageLevel ?? 0));
+      return level >= 8 ? 4 : level >= 5 ? 3 : 2;
+    }
+    if (operation === 'estimateKoishiBrokenShieldFeedScore') {
+      assert.equal(a.levelToDamage, undefined, '该旧输入矩阵只验证缺失映射拒绝；真实/非线性表另有独立原生专项');
+      return 0;
+    }
     if (operation.startsWith('compare')) return Math.sign(fn(a.left, a.right));
     if (operation === 'getVerifiedMissionRecipeSortContext') {
       // 冻结 main 仅认识普通任务配方，此矩阵只比较旧输入；新特殊产物由 C# 专项独立验证。
@@ -259,7 +304,7 @@ try {
     }
   }
   assert.equal(failed, 0, 'C# 与 TS 存在语义差异。');
-  console.log(`PASS C# recommendation differential: ${fixtures.length} cases; full JSON equality; input immutability checked.`);
+  console.log(`PASS C# recommendation differential: ${fixtures.length} cases; frozen candidate/full JSON equality with explicit native-rule adapter; input immutability checked.`);
 } finally {
   await vite.close();
 }

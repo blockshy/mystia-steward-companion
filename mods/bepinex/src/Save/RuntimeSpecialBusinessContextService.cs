@@ -54,9 +54,14 @@ internal static class RuntimeSpecialBusinessContextService
     private static double? _targetTimeProgress;
     private static double? _targetTagTimeProgress;
     private static bool? _koishiShieldBroken;
-    private static string[] _koishiFoodPreferenceTags = Array.Empty<string>();
-    private static string[] _koishiFoodHateTags = Array.Empty<string>();
-    private static string[] _koishiBeveragePreferenceTags = Array.Empty<string>();
+    private static readonly RuntimeKoishiRuleState KoishiRules = new();
+    private static IReadOnlyList<string> _koishiFoodPreferenceTags => KoishiRules.FoodPreferences;
+    private static IReadOnlyList<string> _koishiFoodHateTags => KoishiRules.FoodHates;
+    private static IReadOnlyList<string> _koishiBeveragePreferenceTags => KoishiRules.BeveragePreferences;
+    private static IReadOnlyDictionary<int, int> _koishiLevelToDamage => KoishiRules.LevelToDamage;
+    private static bool _koishiRulesAvailable => KoishiRules.Available;
+    private static long _koishiRuleRevision => KoishiRules.Revision;
+    private static string _koishiRulesError => KoishiRules.Error;
     private static int? _currentSpellCount;
     private static int? _targetSpellCount;
     private static DateTime? _lastTargetUpdatedUtc;
@@ -403,6 +408,10 @@ internal static class RuntimeSpecialBusinessContextService
             WackyKoishiFoodPreferenceTags = target.WackyKoishiFoodPreferenceTags.ToList(),
             WackyKoishiFoodHateTags = target.WackyKoishiFoodHateTags.ToList(),
             WackyKoishiBeveragePreferenceTags = target.WackyKoishiBeveragePreferenceTags.ToList(),
+            WackyKoishiLevelToDamage = target.WackyKoishiLevelToDamage.ToDictionary(x => x.Key, x => x.Value),
+            WackyKoishiRulesAvailable = target.WackyKoishiRulesAvailable,
+            WackyKoishiRuleRevision = target.WackyKoishiRuleRevision,
+            WackyKoishiRulesError = target.WackyKoishiRulesError,
             CurrentSpellCount = target.CurrentSpellCount,
             TargetSpellCount = target.TargetSpellCount,
             RecommendationPolicy = rule.RecommendationPolicy,
@@ -776,10 +785,20 @@ internal static class RuntimeSpecialBusinessContextService
 
     private static void OnKoishiClueTagsGenerated(object? __instance, object[] __args)
     {
-        RunCaptureCallback("koishi clue tags", () => CaptureKoishiClueTagsGenerated(__instance, __args));
+        RunCaptureCallback("koishi clue tags", () =>
+        {
+            try { CaptureKoishiClueTagsGenerated(__instance, __args); }
+            catch
+            {
+                // 原生包装器读取也可能直接抛错。撤销当前规则后再交给统一诊断，避免异常绕过
+                // TryRead 的失败分支并留下前一轮可执行映射。
+                InvalidateKoishiRules("当前线索或计分映射读取异常，等待完整刷新。");
+                throw;
+            }
+        });
     }
 
-    /// <summary>在生成回调之后读取本次线索分组；失败仅记录诊断，不以部分解析结果覆盖缓存。</summary>
+    /// <summary>在主线程生成回调之后原子投影本轮线索和计分映射；任一读取失败均撤销旧规则。</summary>
     private static void CaptureKoishiClueTagsGenerated(object? instance, object[] args)
     {
         if (!string.Equals(CurrentChallengeType, SpecialBusinessChallengeTypes.WackyCookingCompetition, StringComparison.Ordinal)) return;
@@ -787,6 +806,7 @@ internal static class RuntimeSpecialBusinessContextService
         var context = ResolveKoishiGenerationContext(instance, args);
         if (context == null)
         {
+            InvalidateKoishiRules("当前线索闭包身份无法确认。");
             LogKoishiGeneratedClues(
                 "failed",
                 "DisplayClass13_0 context not found",
@@ -815,6 +835,7 @@ internal static class RuntimeSpecialBusinessContextService
             out var tagCount,
             out var failureReason))
         {
+            InvalidateKoishiRules(failureReason);
             LogKoishiGeneratedClues(
                 "failed",
                 failureReason,
@@ -831,7 +852,12 @@ internal static class RuntimeSpecialBusinessContextService
             return;
         }
 
-        UpdateKoishiClueTags(foodPreferenceTags, foodHateTags, beveragePreferenceTags);
+        if (!RuntimeKoishiRuleReader.TryRead(ReadMemberValue(context, "levelToDamageDic"), out var levelToDamage, out var mappingError))
+        {
+            InvalidateKoishiRules(mappingError);
+            return;
+        }
+        UpdateKoishiClueTags(foodPreferenceTags, foodHateTags, beveragePreferenceTags, levelToDamage);
         LogKoishiGeneratedClues(
             "captured",
             "",
@@ -920,16 +946,17 @@ internal static class RuntimeSpecialBusinessContextService
             return false;
         }
 
-        if (tagIds.Length < expectedCount)
+        if (tagIds.Length != expectedCount)
         {
-            failureReason = $"koishiTag count {tagIds.Length} is less than expected {expectedCount}";
+            failureReason = $"koishiTag count {tagIds.Length} does not equal expected {expectedCount}";
             return false;
         }
 
         foodPreferenceTags = ResolveKoishiClueTags("food-like", tagIds.Take(likeFoodTagNum));
         foodHateTags = ResolveKoishiClueTags("food-hate", tagIds.Skip(likeFoodTagNum).Take(hateFoodTagNum));
         beveragePreferenceTags = ResolveKoishiClueTags("beverage-like", tagIds.Skip(likeFoodTagNum + hateFoodTagNum).Take(likeBeverageTagNum));
-        if (foodPreferenceTags.Length == 0 || beveragePreferenceTags.Length == 0)
+        if (foodPreferenceTags.Length != likeFoodTagNum || foodHateTags.Length != hateFoodTagNum
+            || beveragePreferenceTags.Length != likeBeverageTagNum || likeFoodTagNum == 0 || likeBeverageTagNum == 0)
         {
             failureReason = "resolved clue tags are incomplete";
             return false;
@@ -1323,9 +1350,7 @@ internal static class RuntimeSpecialBusinessContextService
         _targetTimeProgress = null;
         _targetTagTimeProgress = null;
         _koishiShieldBroken = null;
-        _koishiFoodPreferenceTags = Array.Empty<string>();
-        _koishiFoodHateTags = Array.Empty<string>();
-        _koishiBeveragePreferenceTags = Array.Empty<string>();
+        ClearKoishiRulesLocked();
         _currentSpellCount = null;
         _targetSpellCount = null;
         _lastTargetUpdatedUtc = null;
@@ -1343,9 +1368,7 @@ internal static class RuntimeSpecialBusinessContextService
             if (!IsKoishiPhaseThreeLocked(phase))
             {
                 _koishiShieldBroken = null;
-                _koishiFoodPreferenceTags = Array.Empty<string>();
-                _koishiFoodHateTags = Array.Empty<string>();
-                _koishiBeveragePreferenceTags = Array.Empty<string>();
+                ClearKoishiRulesLocked();
             }
 
             return;
@@ -1355,9 +1378,7 @@ internal static class RuntimeSpecialBusinessContextService
         _targetTimeProgress = null;
         _targetTagTimeProgress = null;
         _koishiShieldBroken = null;
-        _koishiFoodPreferenceTags = Array.Empty<string>();
-        _koishiFoodHateTags = Array.Empty<string>();
-        _koishiBeveragePreferenceTags = Array.Empty<string>();
+        ClearKoishiRulesLocked();
     }
 
     private static bool IsKoishiPhaseWithoutFoodTargetLocked(string phase)
@@ -1487,7 +1508,8 @@ internal static class RuntimeSpecialBusinessContextService
     private static void UpdateKoishiClueTags(
         IReadOnlyList<string> foodPreferenceTags,
         IReadOnlyList<string> foodHateTags,
-        IReadOnlyList<string> beveragePreferenceTags)
+        IReadOnlyList<string> beveragePreferenceTags,
+        IReadOnlyDictionary<int, int> levelToDamage)
     {
         if (!RuntimeNightBusinessLifecycle.IsActive) return;
 
@@ -1495,9 +1517,7 @@ internal static class RuntimeSpecialBusinessContextService
         lock (SyncRoot)
         {
             SwitchTargetContextLocked(rawChallengeType, "koishi");
-            _koishiFoodPreferenceTags = NormalizeTagCollection(foodPreferenceTags);
-            _koishiFoodHateTags = NormalizeTagCollection(foodHateTags);
-            _koishiBeveragePreferenceTags = NormalizeTagCollection(beveragePreferenceTags);
+            KoishiRules.Commit(foodPreferenceTags, foodHateTags, beveragePreferenceTags, levelToDamage);
             _lastTargetUpdatedUtc = DateTime.UtcNow;
             _lastAction = $"koishi clues foodLike={SpecialBusinessDiagnostics.FormatTags(_koishiFoodPreferenceTags)}; foodHate={SpecialBusinessDiagnostics.FormatTags(_koishiFoodHateTags)}; beverageLike={SpecialBusinessDiagnostics.FormatTags(_koishiBeveragePreferenceTags)}";
             _changeVersion++;
@@ -1505,47 +1525,34 @@ internal static class RuntimeSpecialBusinessContextService
         }
     }
 
-    private static string[] NormalizeTagCollection(IEnumerable<string> source)
+    /// <summary>本轮读取失败立即撤销旧规则；不允许前一轮线索或映射继续授予自动化许可。</summary>
+    private static void InvalidateKoishiRules(string error)
     {
-        return source
-            .Select(value => value.Trim())
-            .Where(value => value.Length > 0)
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(value => value, StringComparer.Ordinal)
-            .ToArray();
+        if (!TryReadTargetOwner("koishi", out var rawChallengeType)) return;
+        lock (SyncRoot)
+        {
+            SwitchTargetContextLocked(rawChallengeType, "koishi");
+            KoishiRules.Clear(error);
+            _changeVersion++;
+        }
+    }
+
+    private static void ClearKoishiRulesLocked()
+    {
+        KoishiRules.Clear();
     }
 
     /// <summary>
-    /// 为线索闭包读取整数序列：优先按正 Count/Length 逐项访问，否则使用兼容枚举。
-    /// 此路径没有前后数量一致性验证，成功只表示取得非空可转换序列；分组覆盖要求由调用方检查。
+    /// 为线索闭包读取已知 List/数组，逐项要求精确 Int32 并复核容器数量，禁止宽松枚举或数值转换。
     /// </summary>
     private static bool TryReadIntList(object collection, out int[] values, out int count)
     {
         values = Array.Empty<int>();
-        count = RuntimeReflectionUtility.ToInt(ReadMemberValue(collection, "Count") ?? ReadMemberValue(collection, "Length"), int.MinValue);
-        var items = new List<int>();
-        if (count > 0)
-        {
-            for (var index = 0; index < count; index++)
-            {
-                var value = RuntimeReflectionUtility.InvokeMethod(collection, "get_Item", index);
-                var item = RuntimeReflectionUtility.ToInt(value, int.MinValue);
-                if (item == int.MinValue) return false;
-                items.Add(item);
-            }
-
-            values = items.ToArray();
-            return values.Length > 0;
-        }
-
-        foreach (var item in RuntimeReflectionUtility.EnumerateObjects(collection))
-        {
-            var value = RuntimeReflectionUtility.ToInt(item, int.MinValue);
-            if (value == int.MinValue) return false;
-            items.Add(value);
-        }
-
-        values = items.ToArray();
+        count = 0;
+        if (RuntimeConcreteCollectionReader.TryReadIntArray(collection, out var array, out _)) values = array.ToArray();
+        else if (RuntimeConcreteCollectionReader.TryReadList(collection, out var list, out _)
+                 && list.All(item => item is int)) values = list.Cast<int>().ToArray();
+        else return false;
         count = values.Length;
         return values.Length > 0;
     }
@@ -2258,6 +2265,10 @@ internal static class RuntimeSpecialBusinessContextService
                 _koishiFoodPreferenceTags,
                 _koishiFoodHateTags,
                 _koishiBeveragePreferenceTags,
+                _koishiLevelToDamage,
+                _koishiRulesAvailable,
+                _koishiRuleRevision,
+                _koishiRulesError,
                 _currentSpellCount,
                 _targetSpellCount,
                 _lastTargetUpdatedUtc,
@@ -2437,6 +2448,10 @@ internal static class RuntimeSpecialBusinessContextService
         IReadOnlyList<string> WackyKoishiFoodPreferenceTags,
         IReadOnlyList<string> WackyKoishiFoodHateTags,
         IReadOnlyList<string> WackyKoishiBeveragePreferenceTags,
+        IReadOnlyDictionary<int, int> WackyKoishiLevelToDamage,
+        bool WackyKoishiRulesAvailable,
+        long WackyKoishiRuleRevision,
+        string WackyKoishiRulesError,
         int? CurrentSpellCount,
         int? TargetSpellCount,
         DateTime? LastUpdatedUtc,
@@ -2461,6 +2476,10 @@ internal static class RuntimeSpecialBusinessContextService
             Array.Empty<string>(),
             Array.Empty<string>(),
             Array.Empty<string>(),
+            new Dictionary<int, int>(),
+            false,
+            0,
+            "",
             null,
             null,
             null,

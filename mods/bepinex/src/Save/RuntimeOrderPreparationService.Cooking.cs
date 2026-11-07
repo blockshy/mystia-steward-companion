@@ -79,13 +79,17 @@ internal static partial class RuntimeOrderPreparationService
         int? cookerGridZ,
         CookingCollectionTarget collectionTarget)
     {
-        var recipe = InvokeStatic(DataBaseCoreTypeName, "RefRecipe", new object?[] { recipeId });
+        // 只围绕现有同步调用细分计时，不预热/缓存原生对象，不移动任何身份、拓扑或扣料门禁。
+        object? recipe;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.recipe"))
+            recipe = InvokeStatic(DataBaseCoreTypeName, "RefRecipe", new object?[] { recipeId });
         if (recipe == null)
         {
             return CookingStartResult.Failed($"无法从游戏数据库读取料理配方：{recipeName} #{recipeId}。");
         }
 
-        var baseFood = CreateFoodFromRecipe(recipe);
+        object? baseFood;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.baseFood")) baseFood = CreateFoodFromRecipe(recipe);
         if (baseFood == null)
         {
             return CookingStartResult.Failed($"无法从配方创建料理对象：{recipeName} #{recipeId}。");
@@ -169,7 +173,8 @@ internal static partial class RuntimeOrderPreparationService
         object? cookResult;
         try
         {
-            cookResult = CreateCookResult(recipe, extraIngredientIds, cooker);
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.result"))
+                cookResult = CreateCookResult(recipe, extraIngredientIds, cooker);
         }
         catch (Exception ex)
         {
@@ -289,6 +294,7 @@ internal static partial class RuntimeOrderPreparationService
         {
             try
             {
+                using var deductionScope = RuntimePerformanceDiagnostics.MeasureStage("action.cook.deduct");
                 foreach (var ingredientId in ingredientIds)
                 {
                     InvokeRuntimeStorageOut("IngredientOut", ingredientId);
@@ -358,7 +364,8 @@ internal static partial class RuntimeOrderPreparationService
 
         try
         {
-            InvokeInstance(cookController, "SetCook", new object?[] { finalFood, recipe, true });
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.setCook"))
+                InvokeInstance(cookController, "SetCook", new object?[] { finalFood, recipe, true });
         }
         catch (Exception ex)
         {
@@ -387,7 +394,8 @@ internal static partial class RuntimeOrderPreparationService
                 + $"已交还玩家手动处理且不会自动操作该厨具：{ownershipDiagnostic}");
         }
 
-        var qteResult = TryHandleCookingQte();
+        CookingQteResult qteResult;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.qte")) qteResult = TryHandleCookingQte();
         if (yuumaTopologyLease != null
             && !YuumaCookerTopologyObserver.TryValidateFreshLease(
                 yuumaTopologyLease,
@@ -406,7 +414,8 @@ internal static partial class RuntimeOrderPreparationService
 
         try
         {
-            InvokeInstance(cookController, "StartCookCountDown", new object?[] { 1f, false });
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.countdown"))
+                InvokeInstance(cookController, "StartCookCountDown", new object?[] { 1f, false });
         }
         catch (Exception ex)
         {
@@ -424,7 +433,8 @@ internal static partial class RuntimeOrderPreparationService
         var cookSystem = RuntimeCookerReflection.GetCookSystemManager();
         if (cookSystem != null)
         {
-            TryInvokeInstance(cookSystem, "CallCookerStartCallback", new object?[] { finalFood, recipe });
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.callback"))
+                TryInvokeInstance(cookSystem, "CallCookerStartCallback", new object?[] { finalFood, recipe });
         }
 
         if (yuumaTopologyLease != null
@@ -1127,6 +1137,7 @@ internal static partial class RuntimeOrderPreparationService
         RuntimeCookingContentMutation? expectedCompletedMutation = null,
         long minimumContentRevision = 0)
     {
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.collect.reacquire");
         binding = null!;
         failureKind = AutomationCookerReacquireFailureKind.TransientUnavailable;
 
@@ -2036,6 +2047,7 @@ internal static partial class RuntimeOrderPreparationService
         int recipeCookerType,
         RuntimeCookerReservation reservation)
     {
+        using var resolutionScope = RuntimePerformanceDiagnostics.MeasureStage("action.cook.resolveCooker");
         if (recipeCookerType <= 0)
         {
             return (false, false, null, null, $"配方厨具类型无效：{recipeCookerType}。");

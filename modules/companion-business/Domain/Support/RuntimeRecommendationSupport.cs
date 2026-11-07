@@ -15,7 +15,7 @@ public static class RuntimeRecommendationSupport
     public static JsonObject BuildRecommendationRuntimeContext(JsonObject runtime, JsonObject runtimeSets, JsonObject preferences, JsonObject data, JsonObject? options = null)
     {
         var unavailable = Bool(runtimeSets["hasCookerSnapshot"]) && Items(runtimeSets["runtimeUnavailableCookerNames"]).Any();
-        return new JsonObject
+        return Recommendation.RecommendationEngine.CopyPopularityContext(runtime, new JsonObject
         {
             ["availableRecipeIds"] = Clone(runtimeSets["recipeIds"]),
             ["availableIngredientIds"] = Clone(runtimeSets["ingredientIds"]),
@@ -36,7 +36,7 @@ public static class RuntimeRecommendationSupport
             ["filterMissingCookers"] = Bool(preferences["filterMissingCookers"]) || unavailable,
             ["budget"] = Clone(options?["budget"]),
             ["budgetPolicy"] = Text(preferences["recommendationBudgetPolicy"], "block"),
-        };
+        });
     }
 
     /// <summary>根据客人及点单标签构造收藏排序信号，收藏不会在此处绕过候选硬约束。</summary>

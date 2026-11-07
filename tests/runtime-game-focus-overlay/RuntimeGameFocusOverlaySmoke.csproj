@@ -4,6 +4,8 @@
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><LangVersion>10.0</LangVersion>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeVisualWorkBudget.cs" Link="Production/RuntimeVisualWorkBudget.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="Production/RuntimePerformanceDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Ui/GameFocusOverlayModels.cs" Link="Production/GameFocusOverlayModels.cs" />
     <Compile Include="../../mods/bepinex/src/Ui/RuntimeGameFocusOverlay.cs" Link="Production/RuntimeGameFocusOverlay.cs" />
     <Compile Include="../../mods/bepinex/src/Ui/RuntimeGameFocusImageCache.cs" Link="Production/RuntimeGameFocusImageCache.cs" />

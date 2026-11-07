@@ -4,7 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const readSource = (relativePath) => fs.readFileSync(path.join(root, relativePath), 'utf8');
+// Git 工作树可能使用 CRLF；统一源码换行后再检查精确调用和禁止调用，避免相同语义在
+// Windows 上误报缺少 Count 门禁，也避免负向断言因换行不匹配而漏过复杂字典枚举。
+const readSource = (relativePath) => fs.readFileSync(path.join(root, relativePath), 'utf8').replaceAll('\r\n', '\n');
 
 function listFilesRecursively(directory) {
   return fs.readdirSync(directory, { withFileTypes: true })

@@ -12,7 +12,13 @@ public sealed class RuntimeNormalOrderSnapshotService
     private const string OrderingElementTypeName = "NightScene.UI.GuestManagementUtility.OrderingElement";
     private static readonly TimeSpan RuntimeCapturedOrderMaxAge = TimeSpan.FromHours(6);
     private static readonly object FirstSeenLock = new();
-    private static readonly Dictionary<string, DateTime> FirstSeenByOrderKey = new(StringComparer.Ordinal);
+    private static readonly RuntimeNormalOrderProjection FirstSeenProjection = new();
+    // 成员候选为固定协议元数据，不随订单创建数组；数组私有且只读使用，绝不保存游戏实例。
+    private static readonly string[] FoodRequestMembers = { "foodRequest", "FoodRequest", "requestFoodId", "RequestFoodId", "RequestFoodID" };
+    private static readonly string[] BeverageRequestMembers = { "beverageRequest", "BeverageRequest", "requestBevId", "RequestBevId", "requestBeverageId", "RequestBeverageId", "RequestBeverageID" };
+    private static readonly string[] SellableIdMembers = { "Id", "ID", "id", "foodID", "FoodID" };
+    private static readonly string[] GuestIdMembers = { "Id", "ID", "id", "CharacterID", "characterID" };
+    private static readonly string[] TextMembers = { "Name", "name", "DisplayName", "displayName", "StringId", "stringId", "Text", "text", "Value", "value", "Title", "title" };
 
     private readonly IReadOnlyDictionary<int, Recipe> _recipesById;
     private readonly IReadOnlyDictionary<int, Beverage> _beveragesById;
@@ -150,174 +156,43 @@ public sealed class RuntimeNormalOrderSnapshotService
     }
 
     /// <summary>
-    /// 为当前可见分组维护首次观察时间，而非游戏内创建时间；离开当前结果的键立即淘汰。
-    /// 锁只保护托管排序表，不允许在后台线程读取游戏对象。
+    /// 首次观察状态只由该主线程入口持有；纯托管投影按经营代次隔离，
+    /// 测试使用自己的投影实例，不污染真实订单生命周期或首次观察表。
     /// </summary>
     private static IReadOnlyList<NormalBusinessOrder> ApplyFirstSeenOrder(IEnumerable<NormalBusinessOrder> orders)
     {
-        var grouped = orders
-            .GroupBy(BuildOrderKey, StringComparer.Ordinal)
-            .Select(group => new
-            {
-                Key = group.Key,
-                Order = MergeOrderGroup(group),
-            })
-            .ToList();
-        var activeKeys = grouped.Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
-        var now = DateTime.UtcNow;
-
         lock (FirstSeenLock)
         {
-            foreach (var staleKey in FirstSeenByOrderKey.Keys.Where(key => !activeKeys.Contains(key)).ToList())
+            var projected = FirstSeenProjection.Project(orders, RuntimeNightBusinessLifecycle.Generation, DateTime.UtcNow);
+            for (var index = 0; index < projected.Count; index++)
             {
-                FirstSeenByOrderKey.Remove(staleKey);
+                var order = projected[index];
+                if (string.IsNullOrWhiteSpace(order.TraceId))
+                    projected[index] = CopyWithFirstSeen(order, order.FirstSeenAtUtc!.Value);
             }
-
-            foreach (var group in grouped)
-            {
-                if (!FirstSeenByOrderKey.TryGetValue(group.Key, out var firstSeen))
-                {
-                    firstSeen = now;
-                    FirstSeenByOrderKey[group.Key] = firstSeen;
-                }
-            }
-
-            return grouped
-                .Select(group => CopyWithFirstSeen(group.Order, FirstSeenByOrderKey[group.Key]))
-                .ToList();
+            return projected;
         }
     }
 
-    // 原生地址可能复用，分组键必须包含活动生命周期；无身份回退键仅用于展示去重。
-    private static string BuildOrderKey(NormalBusinessOrder order)
-    {
-        var rawKey = !string.IsNullOrWhiteSpace(order.OrderKey)
-            ? order.OrderKey
-            : $"{order.DeskCode}|{order.FoodId}|{order.BeverageId}";
-        return order.OrderLifecycleSequence > 0
-            ? $"{rawKey}|lifecycle:{order.OrderLifecycleSequence}"
-            : $"{rawKey}|unbound";
-    }
-
-    /// <summary>
-    /// 合并同一分组的展示字段和已读状态；正生命周期序号不唯一时撤销自动化资格。
-    /// 金额等展示字段取首个已知值，耐心值则要求唯一，避免冲突触发执行策略。
-    /// </summary>
+    // 保留独立合并入口，便于多来源耐心/身份回归直接验证生产语义。
     private static NormalBusinessOrder MergeOrderGroup(IEnumerable<NormalBusinessOrder> group)
-    {
-        var orders = group.ToList();
-        var first = orders.First();
-        var guestName = orders
-            .Select(order => order.GuestName)
-            .FirstOrDefault(IsSpecificNormalGuestName) ?? first.GuestName;
-        var specialBusinessRoleSource = ResolveSpecialBusinessRoleSource(orders);
-        var lifecycleSequences = orders
-            .Select(order => order.OrderLifecycleSequence)
-            .Where(sequence => sequence > 0)
-            .Distinct()
-            .Take(2)
-            .ToArray();
-        var orderLifecycleSequence = lifecycleSequences.Length == 1 ? lifecycleSequences[0] : -1;
-        var patienceValues = orders.Select(order => order.PatienceRemainingRatio).Where(value => value.HasValue).Distinct().Take(2).ToArray();
-        var guestImage = RuntimeGuestImageIdentityReader.Merge(orders.Select(order =>
-            new RuntimeGuestImageIdentity(order.GuestImageKind, order.GuestImageId, order.GuestName)));
-        return new NormalBusinessOrder
-        {
-            TraceId = first.TraceId,
-            OrderKey = first.OrderKey,
-            OrderLifecycleSequence = orderLifecycleSequence,
-            DeskCode = first.DeskCode,
-            GuestId = orders
-                .Select(order => order.GuestId)
-                .FirstOrDefault(value => value.HasValue),
-            RuntimeGuestId = specialBusinessRoleSource?.RuntimeGuestId,
-            GuestImageKind = guestImage.Kind,
-            GuestImageId = guestImage.Id,
-            GuestName = guestName,
-            SpecialBusinessRole = specialBusinessRoleSource?.SpecialBusinessRole ?? "",
-            SpecialBusinessRoleLabel = specialBusinessRoleSource?.SpecialBusinessRoleLabel ?? "",
-            FoodPreferenceTags = orders
-                .SelectMany(order => order.FoodPreferenceTags)
-                .Distinct(StringComparer.Ordinal)
-                .ToList(),
-            BeveragePreferenceTags = orders
-                .SelectMany(order => order.BeveragePreferenceTags)
-                .Distinct(StringComparer.Ordinal)
-                .ToList(),
-            Fund = orders.Select(order => order.Fund).FirstOrDefault(value => value.HasValue),
-            BaseFundCarry = orders.Select(order => order.BaseFundCarry).FirstOrDefault(value => value.HasValue),
-            MaxFundCarry = orders.Select(order => order.MaxFundCarry).FirstOrDefault(value => value.HasValue),
-            ExtraFundByBuff = orders.Select(order => order.ExtraFundByBuff).FirstOrDefault(value => value.HasValue),
-            WillPayMoney = orders.Select(order => order.WillPayMoney).FirstOrDefault(value => value.HasValue),
-            RemainingOrderCount = orders.Select(order => order.RemainingOrderCount).FirstOrDefault(value => value.HasValue),
-            FoodId = first.FoodId,
-            FoodName = first.FoodName,
-            BeverageId = first.BeverageId,
-            BeverageName = first.BeverageName,
-            HasServedFood = orders.Any(order => order.HasServedFood),
-            HasServedBeverage = orders.Any(order => order.HasServedBeverage),
-            ReadyToEvaluate = orders.Any(order => order.ReadyToEvaluate),
-            HasEvaluated = orders.Any(order => order.HasEvaluated),
-            // 多来源同一精确生命周期仅接受唯一已读数值；冲突不取最小值，避免误触发低耐心策略。
-            PatienceRemainingRatio = orderLifecycleSequence > 0 && patienceValues.Length == 1 ? patienceValues[0] : null,
-            ControllerAvailable = orders.Any(order => order.ControllerAvailable),
-            CanAutomate = orderLifecycleSequence > 0 && orders.Any(order => order.CanAutomate),
-            ActionBlockReason = orderLifecycleSequence > 0
-                ? ResolveActionBlockReason(orders)
-                : "订单活动生命周期身份缺失或冲突，暂不执行自动化。",
-            FirstSeenAtUtc = first.FirstSeenAtUtc,
-            Source = string.Join("/", orders.Select(order => order.Source).Where(source => !string.IsNullOrWhiteSpace(source)).Distinct(StringComparer.Ordinal)),
-        };
-    }
-
-    private static NormalBusinessOrder? ResolveSpecialBusinessRoleSource(IReadOnlyList<NormalBusinessOrder> orders)
-    {
-        return orders
-            .Where(order => !string.IsNullOrWhiteSpace(order.SpecialBusinessRole))
-            .OrderByDescending(order => order.ControllerAvailable && order.CanAutomate)
-            .ThenByDescending(order => order.ControllerAvailable)
-            .FirstOrDefault();
-    }
-
-    private static bool IsSpecificNormalGuestName(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return false;
-        var text = value.Trim();
-        return !string.Equals(text, "普客", StringComparison.Ordinal)
-            && !string.Equals(text, "普通客", StringComparison.Ordinal)
-            && !string.Equals(text, "Normal guest", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(text, "NormalGuest", StringComparison.OrdinalIgnoreCase);
-    }
+        => RuntimeNormalOrderProjection.Merge(group);
 
     // 已有 TraceId 保持稳定；仅在缺失时使用带首次观察信息的托管投影生成关联标识。
     private static NormalBusinessOrder CopyWithFirstSeen(NormalBusinessOrder order, DateTime firstSeenAtUtc)
     {
+        // Trace 只读取这些标识字段；不复制偏好列表和其他展示字段来构造临时 Trace 输入。
         var traceOrder = new NormalBusinessOrder
         {
             OrderKey = order.OrderKey,
             OrderLifecycleSequence = order.OrderLifecycleSequence,
+            FirstSeenAtUtc = firstSeenAtUtc,
             DeskCode = order.DeskCode,
-            GuestId = order.GuestId,
-            RuntimeGuestId = order.RuntimeGuestId,
-            GuestImageKind = order.GuestImageKind,
-            GuestImageId = order.GuestImageId,
             GuestName = order.GuestName,
-            SpecialBusinessRole = order.SpecialBusinessRole,
-            SpecialBusinessRoleLabel = order.SpecialBusinessRoleLabel,
-            FoodPreferenceTags = order.FoodPreferenceTags.ToList(),
-            BeveragePreferenceTags = order.BeveragePreferenceTags.ToList(),
-            Fund = order.Fund,
-            BaseFundCarry = order.BaseFundCarry,
-            MaxFundCarry = order.MaxFundCarry,
-            ExtraFundByBuff = order.ExtraFundByBuff,
-            WillPayMoney = order.WillPayMoney,
-            RemainingOrderCount = order.RemainingOrderCount,
             FoodId = order.FoodId,
             FoodName = order.FoodName,
             BeverageId = order.BeverageId,
             BeverageName = order.BeverageName,
-            FirstSeenAtUtc = firstSeenAtUtc,
-            PatienceRemainingRatio = order.PatienceRemainingRatio,
         };
 
         return new NormalBusinessOrder
@@ -358,18 +233,6 @@ public sealed class RuntimeNormalOrderSnapshotService
             FirstSeenAtUtc = firstSeenAtUtc,
             Source = order.Source,
         };
-    }
-
-    private static string ResolveActionBlockReason(IReadOnlyList<NormalBusinessOrder> orders)
-    {
-        if (orders.Any(order => order.CanAutomate)) return "";
-
-        var reason = orders
-            .Select(order => order.ActionBlockReason)
-            .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
-        return string.IsNullOrWhiteSpace(reason)
-            ? "订单仍在 HUD 中，但未读取到可执行客人控制器。"
-            : reason;
     }
 
     /// <summary>读取控制器暴露的可视订单及元素；兼容性枚举结果不用于证明活动集合完整。</summary>
@@ -458,7 +321,9 @@ public sealed class RuntimeNormalOrderSnapshotService
         string source,
         long expectedLifecycleSequence = -1)
     {
-        var resolution = RuntimeOrderTypeResolver.Resolve(order);
+        RuntimeOrderTypeResolution resolution;
+        using (RuntimePerformanceDiagnostics.MeasureStage("capture.normal.type"))
+            resolution = RuntimeOrderTypeResolver.Resolve(order);
         if (!resolution.Resolved
             || resolution.Kind != RuntimeOrderKind.Normal
             || resolution.ReadableOrder == null)
@@ -467,29 +332,41 @@ public sealed class RuntimeNormalOrderSnapshotService
         }
 
         var readableOrder = resolution.ReadableOrder;
-        var lifecycleAvailable = TryReadActiveOrderLifecycle(
-            readableOrder,
-            controller,
-            out var orderLifecycleSequence);
-        if (expectedLifecycleSequence > 0
-            && (!lifecycleAvailable || orderLifecycleSequence != expectedLifecycleSequence))
+        bool lifecycleAvailable;
+        long orderLifecycleSequence;
+        SpecialBusinessOrderClassification classification;
+        using (RuntimePerformanceDiagnostics.MeasureStage("capture.normal.identity"))
         {
-            return null;
+            lifecycleAvailable = TryReadActiveOrderLifecycle(readableOrder, controller, out orderLifecycleSequence);
+            if (expectedLifecycleSequence > 0
+                && (!lifecycleAvailable || orderLifecycleSequence != expectedLifecycleSequence)) return null;
+            classification = SpecialBusinessOrderClassifier.Classify(readableOrder, controller, source);
         }
-        var classification = SpecialBusinessOrderClassifier.Classify(readableOrder, controller, source);
-
-        var requestFood = SafeGet(readableOrder, "RequestFood") ?? SafeInvoke(readableOrder, "get_RequestFood");
-        var requestBeverage = SafeGet(readableOrder, "RequestBeverage") ?? SafeInvoke(readableOrder, "get_RequestBeverage");
-        var foodId = ReadSellableId(requestFood, ReadFirstMember(readableOrder, "foodRequest", "FoodRequest", "requestFoodId", "RequestFoodId", "RequestFoodID"));
-        var beverageId = ReadSellableId(requestBeverage, ReadFirstMember(readableOrder, "beverageRequest", "BeverageRequest", "requestBevId", "RequestBevId", "requestBeverageId", "RequestBeverageId", "RequestBeverageID"));
-        var recipe = ResolveRecipeByFoodId(foodId);
-        _beveragesById.TryGetValue(beverageId, out var beverage);
-        var guest = SafeGet(readableOrder, "Guest") ?? SafeInvoke(readableOrder, "get_Guest");
-        var orderingGuest = SafeGet(controller, "OrderingGuest");
-        var guestId = ReadGuestId(guest) ?? ReadGuestId(orderingGuest);
-        var guestImage = RuntimeGuestImageIdentityReader.Resolve(guest, orderingGuest,
-            _normalGuestImageNames, _rareGuestImageNames, RuntimeReflectionUtility.TryCastRuntimeObject,
-            RuntimeReflectionUtility.GetMemberValue);
+        object? requestFood, requestBeverage;
+        int foodId, beverageId;
+        Recipe? recipe;
+        Beverage? beverage;
+        using (RuntimePerformanceDiagnostics.MeasureStage("capture.normal.request"))
+        {
+            requestFood = SafeGet(readableOrder, "RequestFood") ?? SafeInvoke(readableOrder, "get_RequestFood");
+            requestBeverage = SafeGet(readableOrder, "RequestBeverage") ?? SafeInvoke(readableOrder, "get_RequestBeverage");
+            foodId = ReadSellableId(requestFood, ReadFirstMember(readableOrder, FoodRequestMembers));
+            beverageId = ReadSellableId(requestBeverage, ReadFirstMember(readableOrder, BeverageRequestMembers));
+            recipe = ResolveRecipeByFoodId(foodId);
+            _beveragesById.TryGetValue(beverageId, out beverage);
+        }
+        object? guest, orderingGuest;
+        int? guestId;
+        RuntimeGuestImageIdentity guestImage;
+        using (RuntimePerformanceDiagnostics.MeasureStage("capture.normal.guest"))
+        {
+            guest = SafeGet(readableOrder, "Guest") ?? SafeInvoke(readableOrder, "get_Guest");
+            orderingGuest = SafeGet(controller, "OrderingGuest");
+            guestId = ReadGuestId(guest) ?? ReadGuestId(orderingGuest);
+            guestImage = RuntimeGuestImageIdentityReader.Resolve(guest, orderingGuest,
+                _normalGuestImageNames, _rareGuestImageNames, RuntimeReflectionUtility.TryCastRuntimeObject,
+                RuntimeReflectionUtility.GetMemberValue);
+        }
         // 普通订单只描述点单形状，不能把同数字 ID 的稀客偏好误读为普客客群偏好。
         var normalCustomer = RuntimeGuestImageIdentityReader.ResolveNormalCustomer(guestImage, _normalCustomersById);
         var orderKey = BuildRuntimeOrderKey(readableOrder);
@@ -500,6 +377,10 @@ public sealed class RuntimeNormalOrderSnapshotService
             ?? classification.RoleLabel
             ?? "";
 
+        // 固定阶段名只计数值；关闭诊断时 scope 不读时钟，不为每个字段输出日志。
+        using var stateScope = RuntimePerformanceDiagnostics.MeasureStage("capture.normal.state");
+        // 六个财务字段共用本次调用的来源顺序；数组不进入字段或跨帧缓存。
+        var financeSources = new[] { controller, orderingGuest, guest };
         return new NormalBusinessOrder
         {
             OrderKey = orderKey,
@@ -514,12 +395,12 @@ public sealed class RuntimeNormalOrderSnapshotService
             SpecialBusinessRoleLabel = classification.RoleLabel ?? "",
             FoodPreferenceTags = normalCustomer?.PositiveTags.ToList() ?? new List<string>(),
             BeveragePreferenceTags = normalCustomer?.BeverageTags.ToList() ?? new List<string>(),
-            Fund = ReadNullableIntMember("GetFund", controller, orderingGuest, guest),
-            BaseFundCarry = ReadNullableIntMember("BaseFundCarry", controller, orderingGuest, guest),
-            MaxFundCarry = ReadNullableIntMember("MaxFundCarry", controller, orderingGuest, guest),
-            ExtraFundByBuff = ReadNullableIntMember("ExtraFundByBuff", controller, orderingGuest, guest),
-            WillPayMoney = ReadNullableBoolMember("WillPayMoney", controller, orderingGuest, guest),
-            RemainingOrderCount = ReadNullableIntMember("RemainOrderCount", controller, orderingGuest, guest),
+            Fund = ReadNullableIntMember("GetFund", financeSources),
+            BaseFundCarry = ReadNullableIntMember("BaseFundCarry", financeSources),
+            MaxFundCarry = ReadNullableIntMember("MaxFundCarry", financeSources),
+            ExtraFundByBuff = ReadNullableIntMember("ExtraFundByBuff", financeSources),
+            WillPayMoney = ReadNullableBoolMember("WillPayMoney", financeSources),
+            RemainingOrderCount = ReadNullableIntMember("RemainOrderCount", financeSources),
             FoodId = foodId,
             FoodName = recipe?.Name ?? ReadTextLikeValue(requestFood) ?? "",
             BeverageId = beverageId,
@@ -591,7 +472,7 @@ public sealed class RuntimeNormalOrderSnapshotService
 
     private static int ReadSellableId(object? sellable, object? fallback)
     {
-        foreach (var member in new[] { "Id", "ID", "id", "foodID", "FoodID" })
+        foreach (var member in SellableIdMembers)
         {
             var value = SafeGet(sellable, member) ?? SafeInvoke(sellable, $"get_{member}");
             var parsed = RuntimeReflectionUtility.ToInt(value, int.MinValue);
@@ -633,7 +514,7 @@ public sealed class RuntimeNormalOrderSnapshotService
         value = RuntimeReflectionUtility.NormalizeKeyValueValue(value);
         if (value == null) return null;
 
-        foreach (var member in new[] { "Name", "name", "DisplayName", "displayName", "StringId", "stringId", "Text", "text", "Value", "value", "Title", "title" })
+        foreach (var member in TextMembers)
         {
             var memberValue = SafeGet(value, member);
             var text = NormalizeText(memberValue);
@@ -705,7 +586,7 @@ public sealed class RuntimeNormalOrderSnapshotService
 
     private static int? ReadGuestId(object? guest)
     {
-        foreach (var member in new[] { "Id", "ID", "id", "CharacterID", "characterID" })
+        foreach (var member in GuestIdMembers)
         {
             var value = SafeGet(guest, member);
             var parsed = RuntimeReflectionUtility.ToInt(value, int.MinValue);

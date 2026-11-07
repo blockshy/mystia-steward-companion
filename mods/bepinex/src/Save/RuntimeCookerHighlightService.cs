@@ -15,12 +15,21 @@ internal static class RuntimeCookerHighlightService
     private static readonly List<string> StaleKeys = new();
     // 仅存 Mod 自有视觉；非主线程关闭时延迟到下一次主线程 Tick 释放 Unity 资源。
     private static readonly List<RuntimeCookerColorBlocks> PendingDisposals = new();
+    private static bool _releaseIdleMasks;
     private static RuntimeUiTargetSetSnapshot _desiredTargetSet = RuntimeUiTargetSetSnapshot.Disabled;
     private static long _appliedTargetGeneration;
     private static bool _suspended = true;
     private static int _topologyMutationDepth;
     private static float _nextScanAt;
     private static string _status = "disabled";
+    // 跨帧仅保留精确控制器键和游标，不保存目录项、Transform、Sprite或Candidate。
+    // 游标在目标版本变化时也保留，使持续更新的目标不会总从第一口锅重建。
+    private static readonly HashSet<string> PendingSurfaces = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, PreparedSurface> PreparedSurfaces = new(StringComparer.Ordinal);
+    private static string _surfaceCursor = "";
+    private static string _continuingKey = "";
+    private static int _continuingGrants;
+    private static long _surfaceGeneration;
 
     public static string Status
     {
@@ -47,10 +56,17 @@ internal static class RuntimeCookerHighlightService
         lock (VisualRoot)
         {
             DrainDisposalsLocked();
-            if (_suspended || _topologyMutationDepth > 0) return;
+            if (_suspended || _topologyMutationDepth > 0)
+            {
+                RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Cooker);
+                return;
+            }
             if (!lifecycle.IsActive || desired.SessionGeneration != lifecycle.Generation || !HasCookerHighlightTargets(desired))
             {
+                RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Cooker);
                 ReleaseAllLocked();
+                if (!lifecycle.IsActive || desired.SessionGeneration != lifecycle.Generation || desired.Generation == 0)
+                    RequestIdleMaskReleaseLocked();
                 _status = "disabled";
                 return;
             }
@@ -76,6 +92,7 @@ internal static class RuntimeCookerHighlightService
             _suspended = true;
             _topologyMutationDepth = 0;
             ReleaseAllLocked();
+            RequestIdleMaskReleaseLocked();
             _nextScanAt = 0f;
             _status = "suspended: " + reason;
         }
@@ -86,6 +103,7 @@ internal static class RuntimeCookerHighlightService
         lock (VisualRoot)
         {
             ReleaseAllLocked();
+            RequestIdleMaskReleaseLocked();
             _suspended = false;
             _topologyMutationDepth = 0;
             _nextScanAt = 0f;
@@ -105,6 +123,7 @@ internal static class RuntimeCookerHighlightService
             lock (VisualRoot)
             {
                 ReleaseAllLocked();
+                RequestIdleMaskReleaseLocked();
                 _nextScanAt = 0f;
                 _status = "topology changing: " + reason;
             }
@@ -131,6 +150,7 @@ internal static class RuntimeCookerHighlightService
 
     private static void ScanAndApply(RuntimeUiTargetSetSnapshot targetSet)
     {
+        using var scanScope = RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.scan");
         lock (VisualRoot)
         {
             if (_suspended || _topologyMutationDepth > 0 || !IsCurrent(targetSet)) return;
@@ -138,16 +158,17 @@ internal static class RuntimeCookerHighlightService
         }
         try
         {
-            // 锁表必须先于目录和实例属性读取：尤魔技能可能正在拆卸/替换厨具对象。
+            // 目录与安全撤回不受视觉预算限制。只保存本调用栈的目录项，先核验全部当前身份。
+            IReadOnlyList<RuntimeCookerControllerEntry> entries;
+            var live = new Dictionary<string, RuntimeUiTargetKinds>(StringComparer.Ordinal);
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.directory"))
+            {
             if (!RuntimeCookerReflection.TryReadLockedCookerPositions(out var lockedPositions, out var lockStatus))
                 throw new InvalidOperationException(lockStatus);
             var cookSystem = RuntimeCookerReflection.GetCookSystemManager()
                 ?? throw new InvalidOperationException("cooker system unavailable");
-            if (!RuntimeCookerReflection.TryReadCookerControllerEntriesFromCookSystem(cookSystem, lockedPositions, out var entries, out var directoryStatus))
+            if (!RuntimeCookerReflection.TryReadCookerControllerEntriesFromCookSystem(cookSystem, lockedPositions, out entries, out var directoryStatus))
                 throw new InvalidOperationException(directoryStatus);
-            var grid = ReadReferenceGrid();
-            var candidates = new Dictionary<string, Candidate>(StringComparer.Ordinal);
-            var rejected = new List<string>();
             foreach (var entry in entries)
             {
                 if (lockedPositions.Contains(entry.GridPosition)) continue;
@@ -157,69 +178,155 @@ internal static class RuntimeCookerHighlightService
                 if (state.IsEmptyDesk) continue;
                 var claims = RuntimeUiTargetKinds.None;
                 foreach (var cookerTypeId in state.TypeIds) claims |= targetSet.GetCookerClaims(cookerTypeId);
-                if (claims == RuntimeUiTargetKinds.None) continue;
-                Candidate? candidate;
-                try { candidate = ReadCookerAnchor(entry, grid, claims); }
-                catch (Exception exception)
+                // 已有显示的锚点/可见性核验不延后；昂贵的格心/模板/精灵几何仍留在预算后。
+                lock (VisualRoot)
+                if (ActiveVisuals.TryGetValue(entry.ControllerIdentity, out var bound))
                 {
-                    // 单个桌格的美术模板或排序不受支持，只撤回这一处视觉；不让它牵连其他已确证厨具。
-                    if (rejected.Count < 8) rejected.Add($"{entry.GridPosition.X},{entry.GridPosition.Y}: {exception.GetBaseException().Message}");
-                    continue;
+                    try
+                    {
+                    var visual = RuntimeReflectionUtility.GetMemberValue(entry.Controller, "visual");
+                    var source = visual == null ? null : RuntimeReflectionUtility.GetMemberValue(visual, "m_CookerSpriteRenderer") as SpriteRenderer;
+                    if (visual?.GetType().FullName != "NightScene.UI.CookingUtility.CookAnimator"
+                        || visual is not Component component || source == null || !source.enabled
+                        || !component.gameObject.activeInHierarchy || !source.gameObject.activeInHierarchy
+                        || !source.transform.IsChildOf(component.transform)
+                        || !RuntimeReflectionUtility.TryReadNativeObjectPointer(source.transform, out var anchor)
+                        || anchor != bound.AnchorPointer || source.transform.GetInstanceID() != bound.AnchorInstance)
+                        ReleaseVisualLocked(entry.ControllerIdentity);
+                    else if (RuntimeCookerBackgroundSurface.ReadIdentity(entry.GridPosition) != bound.SourceIdentity)
+                        bound.Blocks.Hide(); // 原图/模板/矩阵换代先撤回；预算只决定何时重新构建。
+                    }
+                    catch { ReleaseVisualLocked(entry.ControllerIdentity); } // 局部美术身份失败不撤销其它已确证锅。
                 }
-                if (candidate == null) continue;
-                if (!candidates.TryAdd(entry.ControllerIdentity, candidate))
+                if (claims != RuntimeUiTargetKinds.None && !live.TryAdd(entry.ControllerIdentity, claims))
                     throw new InvalidOperationException("ambiguous cooker identity");
+            }
             }
             lock (VisualRoot)
             {
                 if (_suspended || _topologyMutationDepth > 0 || !IsCurrent(targetSet)) return;
                 StaleKeys.Clear();
                 foreach (var key in ActiveVisuals.Keys)
-                    if (!candidates.ContainsKey(key)) StaleKeys.Add(key);
+                    if (!live.ContainsKey(key)) StaleKeys.Add(key);
                 foreach (var key in StaleKeys) ReleaseVisualLocked(key);
-                foreach (var pair in candidates)
+                foreach (var pair in ActiveVisuals) pair.Value.Blocks.HideIfColorsChanged(live[pair.Key], targetSet.Palette);
+                if (_surfaceGeneration != targetSet.Generation || PendingSurfaces.Count == 0)
                 {
-                    var candidate = pair.Value;
+                    PendingSurfaces.Clear();
+                    foreach (var key in live.Keys) PendingSurfaces.Add(key);
+                    _surfaceGeneration = targetSet.Generation;
+                }
+                PendingSurfaces.RemoveWhere(key => !live.ContainsKey(key));
+                foreach (var key in PreparedSurfaces.Keys.Where(key => !live.ContainsKey(key)).ToArray()) PreparedSurfaces.Remove(key);
+                // 未获预算前不读referenceGrid、模板和表面。顺序只含字符串，原生对象每帧重读。
+                var keys = live.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                var start = Array.FindIndex(keys, key => string.CompareOrdinal(key, _surfaceCursor) > 0);
+                if (start < 0) start = 0;
+                var rejected = new List<string>();
+                for (var offset = 0; offset < keys.Length; offset++)
+                {
+                    var key = keys[(start + offset) % keys.Length];
+                    if (!PendingSurfaces.Contains(key)) continue;
+                    if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Cooker)) break;
+                    PendingSurfaces.Remove(key);
+                    if (_continuingKey != key) { _continuingKey = key; _continuingGrants = 0; }
+                    _continuingGrants++;
                     try
                     {
-                        if (ActiveVisuals.TryGetValue(pair.Key, out var active)
-                            && (active.AnchorPointer != candidate.AnchorPointer || active.Session != targetSet.SessionGeneration || !active.Blocks.IsAlive))
-                            ReleaseVisualLocked(pair.Key);
-                        if (!ActiveVisuals.TryGetValue(pair.Key, out active))
+                        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        var steps = 0;
+                        var complete = false;
+                        do
                         {
-                            var blocks = RuntimeCookerColorBlocks.Create(candidate.Anchor);
-                            active = new ActiveVisual(blocks, candidate.AnchorPointer, targetSet.SessionGeneration);
-                            ActiveVisuals.Add(pair.Key, active);
-                        }
-                        active.Blocks.Apply(candidate.Claims, targetSet.Palette, candidate.Surface);
+                            // 每个步骤都只使用本次主线程栈中新解析的原生包装。即使同一许可内
+                            // 合并少量热步骤，也重新核验当前目标/来源，不能续用过期Candidate。
+                            var entry = entries.First(value => value.ControllerIdentity == key);
+                            Candidate? candidate;
+                            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.surface"))
+                                candidate = ReadCookerAnchor(entry, ReadReferenceGrid(), live[key]);
+                            if (!IsCurrent(targetSet))
+                            {
+                                foreach (var stale in ActiveVisuals.Values) stale.Blocks.Hide();
+                                PendingSurfaces.Clear(); PreparedSurfaces.Clear(); _nextScanAt = 0f;
+                                return;
+                            }
+                            if (candidate == null) { ReleaseVisualLocked(key); complete = true; break; }
+                            var sourceIdentity = RuntimeCookerBackgroundSurface.ReadIdentity(entry.GridPosition);
+                            var anchorInstance = candidate.Anchor.GetInstanceID();
+                            if (ActiveVisuals.TryGetValue(key, out var active)
+                                && (active.AnchorPointer != candidate.AnchorPointer || active.AnchorInstance != anchorInstance
+                                    || active.Session != targetSet.SessionGeneration || !active.Blocks.IsAlive))
+                                ReleaseVisualLocked(key);
+                            var stamp = new PreparedSurface(sourceIdentity, candidate.AnchorPointer, anchorInstance,
+                                targetSet.SessionGeneration, candidate.Surface.Position, candidate.Surface.Geometry,
+                                candidate.Surface.Layer, candidate.Surface.SortingLayer, candidate.Surface.SortingOrder,
+                                candidate.Surface.TemplatePointer);
+                            if (!PreparedSurfaces.TryGetValue(key, out var prepared) || prepared != stamp)
+                            {
+                                // 来源核实本身是一个步骤。首次昂贵surface读取后先交还本帧；
+                                // 记录只有纯值，不持有Sprite/Transform/目录包装或原生数组。
+                                PreparedSurfaces[key] = stamp;
+                                if (ActiveVisuals.TryGetValue(key, out active)) active.Blocks.Hide();
+                            }
+                            else if (!ActiveVisuals.TryGetValue(key, out active))
+                            {
+                                RuntimeCookerColorBlocks blocks;
+                                using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.create"))
+                                    blocks = RuntimeCookerColorBlocks.Create(candidate.Anchor);
+                                active = new ActiveVisual(blocks, candidate.AnchorPointer, anchorInstance,
+                                    targetSet.SessionGeneration, sourceIdentity);
+                                ActiveVisuals.Add(key, active);
+                            }
+                            else
+                            {
+                                ActiveVisuals[key] = active = active with { SourceIdentity = sourceIdentity };
+                                complete = active.Blocks.ApplyStep(candidate.Claims, targetSet.Palette,
+                                    candidate.Surface, targetSet.SessionGeneration);
+                                if (!IsCurrent(targetSet))
+                                {
+                                    // 原生资源操作可能同步回调并撤销目标。渲染发生前再关一次发布门，
+                                    // 不允许旧许可完成的自有节点留到下一帧才被撤回。
+                                    active.Blocks.Hide(); PendingSurfaces.Clear(); PreparedSurfaces.Clear();
+                                    _nextScanAt = 0f;
+                                    return;
+                                }
+                                if (complete)
+                                    _status = "active: cooker native placement bands; "
+                                        + $"sprite:{candidate.Surface.Sprite.Pointer:x}/template:{candidate.Surface.TemplatePointer:x}"
+                                        + $"/position:{candidate.Surface.Position.x:F3},{candidate.Surface.Position.y:F3},{candidate.Surface.Position.z:F3}"
+                                        + $"/sorting:{candidate.Surface.SortingLayer}:{candidate.Surface.SortingOrder}"
+                                        + $"/anchor:{candidate.AnchorPointer:x}/{candidate.Surface.SortingContext}/{active.Blocks.GeometryStatus}";
+                            }
+                            steps++;
+                            // 每个步骤完成后才检查软预算；一个原生调用不能被中断。每许可至多
+                            // 四步防止单锅独占，热态可合并微步骤，避免八锅积成长时间空白。
+                        } while (!complete && steps < 8 && (!RuntimeVisualWorkBudget.IsFrameBudgetActive
+                            || steps < 4 && RuntimeVisualWorkBudget.CanContinueBatch(started, steps)));
+                        if (!complete) PendingSurfaces.Add(key);
+                        // 先让一口稳定锅完成六个阶段，避免八锅按阶段齐步前进导致长时间
+                        // 全部空白；最多连续六次许可后强制轮换，持续变动的前锅不能饿死后锅。
+                        if (complete || _continuingGrants >= 6)
+                        { _surfaceCursor = key; _continuingKey = ""; _continuingGrants = 0; }
                     }
                     catch (Exception exception)
                     {
-                        // 显示资源或单锅网格失败只撤回该精确实例；目录有效时不能清空其它厨具。
-                        // 遮罩增强失败另由 Blocks 使用原图安全回退，此处处理无法继续绘制的真实局部错误。
-                        ReleaseVisualLocked(pair.Key);
-                        if (rejected.Count < 8) rejected.Add($"{pair.Key}: {exception.GetBaseException().Message}");
+                        _surfaceCursor = key; _continuingKey = ""; _continuingGrants = 0;
+                        ReleaseVisualLocked(key);
+                        if (rejected.Count < 8) rejected.Add($"{key}: {exception.GetBaseException().Message}");
                     }
                 }
-                // 仅在低频目录复核后更新诊断纯文本，不逐帧记录。下一轮实机日志可以确认实际图块与模板。
-                _status = "active: cooker native placement bands; " + string.Join("; ", candidates
-                    .Where(pair => ActiveVisuals.ContainsKey(pair.Key)).Select(pair =>
-                {
-                    var value = pair.Value;
-                    return
-                    $"sprite:{value.Surface.Sprite.Pointer:x}/template:{value.Surface.TemplatePointer:x}"
-                    + $"/position:{value.Surface.Position.x:F3},{value.Surface.Position.y:F3},{value.Surface.Position.z:F3}"
-                    + $"/sorting:{value.Surface.SortingLayer}:{value.Surface.SortingOrder}"
-                    + $"/anchor:{value.AnchorPointer:x}/{value.Surface.SortingContext}"
-                    + $"/{ActiveVisuals[pair.Key].Blocks.GeometryStatus}";
-                }));
+                if (PendingSurfaces.Count > 0) _nextScanAt = 0f;
+                if (ActiveVisuals.Count == 0 && (live.Count == 0 || rejected.Count > 0)) RequestIdleMaskReleaseLocked();
                 if (rejected.Count > 0) _status += "; skipped=" + string.Join(" | ", rejected);
             }
         }
         catch (Exception exception)
         {
-            // 目录、几何或对象身份不确定时只移除本 Mod 的视觉，绝不猜测新厨具或修改原材质。
-            lock (VisualRoot) { ReleaseAllLocked(); _status = "unavailable: " + exception.GetBaseException().Message; }
+            lock (VisualRoot)
+            {
+                ReleaseAllLocked(); RequestIdleMaskReleaseLocked();
+                _status = "unavailable: " + exception.GetBaseException().Message;
+            }
         }
     }
 
@@ -292,12 +399,15 @@ internal static class RuntimeCookerHighlightService
 
     private static void ReleaseVisualLocked(string key)
     {
+        PreparedSurfaces.Remove(key);
         if (!ActiveVisuals.Remove(key, out var active)) return;
         if (Environment.CurrentManagedThreadId == RuntimeNightBusinessLifecycle.Snapshot.ThreadId) active.Blocks.Dispose();
         else PendingDisposals.Add(active.Blocks);
     }
     private static void ReleaseAllLocked()
     {
+        PendingSurfaces.Clear(); PreparedSurfaces.Clear(); _surfaceGeneration = 0;
+        _continuingKey = ""; _continuingGrants = 0;
         var isMainThread = Environment.CurrentManagedThreadId == RuntimeNightBusinessLifecycle.Snapshot.ThreadId;
         foreach (var active in ActiveVisuals.Values)
             if (isMainThread) active.Blocks.Dispose(); else PendingDisposals.Add(active.Blocks);
@@ -309,10 +419,24 @@ internal static class RuntimeCookerHighlightService
     {
         foreach (var blocks in PendingDisposals) blocks.Dispose();
         PendingDisposals.Clear();
+        if (_releaseIdleMasks)
+        {
+            RuntimeCookerAlphaMask.ReleaseUnused();
+            _releaseIdleMasks = false;
+        }
+    }
+    private static void RequestIdleMaskReleaseLocked()
+    {
+        _releaseIdleMasks = true;
+        if (Environment.CurrentManagedThreadId == RuntimeNightBusinessLifecycle.Snapshot.ThreadId) DrainDisposalsLocked();
     }
 
     // 仅自有视觉及纯值身份跨帧保留。游戏 Transform 只在本次扫描 Candidate 的局部生命周期内存在。
-    private sealed record ActiveVisual(RuntimeCookerColorBlocks Blocks, nint AnchorPointer, long Session);
+    private readonly record struct PreparedSurface(RuntimeCookerBackgroundSurface.SourceIdentity Identity,
+        nint Anchor, int AnchorInstance, long Session, Vector3 Position, Matrix4x4 Geometry,
+        int Layer, int SortingLayer, int SortingOrder, nint Regional);
+    private sealed record ActiveVisual(RuntimeCookerColorBlocks Blocks, nint AnchorPointer, int AnchorInstance, long Session,
+        RuntimeCookerBackgroundSurface.SourceIdentity SourceIdentity);
     private sealed record Candidate(Transform Anchor, nint AnchorPointer, RuntimeUiTargetKinds Claims,
         RuntimeCookerBackgroundSurface Surface);
 }

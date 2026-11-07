@@ -121,6 +121,7 @@ public sealed partial class AutomationCoordinator
         if (_runtimeEnabled && !enabled) InvalidateRequests();
         _runtimeEnabled = enabled;
         IndexAndReconcileOrders(snapshot, preferences, nowMs);
+        ReconcileBeverageYields(snapshot);
         var commands = new List<JsonObject>();
         if (!_runtimeEnabled)
         {
@@ -128,6 +129,14 @@ public sealed partial class AutomationCoordinator
             // 客户端没有控制权。这里只选择展示原因，原 enabled/authorized 判定完全不变。
             // 若本轮原本允许执行，却由订单对账检测出重复身份或容量问题，则保留其明确说明。
             if (!enabled) _message = DisabledAutomationMessage(snapshot, preferences);
+            return Status(commands);
+        }
+        // 送酒等已提交事务之后，现场与库存必须由主线程真实重读。该等待不是权限丢失，
+        // 不能 ClearSession/InvalidateRequests 丢掉送酒回执或已提交任务，也不能用旧输入重放。
+        // 此处在对账之后、预约与续接之前停止新增命令；字段缺省保留旧夹具的完整事实约定。
+        if (!J.Bool(snapshot["orderActionFactsReady"], true))
+        {
+            _message = "等待已提交动作的订单与库存事实刷新。";
             return Status(commands);
         }
         var bucket = nowMs / RareTickMs;
@@ -248,6 +257,7 @@ public sealed partial class AutomationCoordinator
             // 当作阶段完成，也不能接续旧请求中预先准备的动作或丢弃已确认的料理任务。
             if (TryDeferRareParticipationAdmission(state, request, response, nowMs)) return;
             ApplyOrderResponse(state, request, response, nowMs);
+            if (TryAcceptBeverageYield(state, request, response)) return;
             // 被宿主或适配器拒绝的请求不能触发“预检后准备”续接；等待只允许既有流程继续对账。
             if (J.Str(automation["outcome"]) is not ("progressed" or "completed" or "waiting")) return;
             if (J.Bool(state["paused"]) || J.Bool(state["completed"]) || J.Num(state["nextAttemptAtMs"]) > nowMs) return;
@@ -416,6 +426,7 @@ public sealed partial class AutomationCoordinator
         _usedCookers.Clear();
         _rejectedRecipes.Clear();
         _resetUncertainOrders.Clear();
+        _awaitingBeverageSnapshot.Clear();
         _cookerBucket = -1;
         _rejectionScope = "";
     }

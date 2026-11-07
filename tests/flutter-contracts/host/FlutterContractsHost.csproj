@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../../WorkerHost.props" />
   <Import Project="BepInExRuntime.props" />
   <!-- 复用 migration/flutter 的真实 HTTP 隔离宿主路线；链接当前生产源码，不复制路由或存储协议。 -->
   <PropertyGroup>

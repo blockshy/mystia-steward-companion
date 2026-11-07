@@ -38,6 +38,8 @@ void expectFormat(void Function() action) {
 /// 无第三方测试框架，直接由锁定 Dart 运行；失败非零退出，不依赖可能被关闭的 assert。
 Future<void> main(List<String> args) async {
   validateModels();
+  validateNativeScoringSourceContext();
+  validatePopularitySourceContext();
   checks += validateOrderPresentation();
   await validateLiveOrdersBeforeBusiness();
   await validateOrderDisplayContinuity();
@@ -52,6 +54,92 @@ Future<void> main(List<String> args) async {
   await validateHandshakeAndResume();
   if (!args.contains('--unit-only')) await validateRealHost();
   stdout.writeln('PASS: $checks 个协议/传输/状态断言。游戏运行证据=false。');
+}
+
+/// 等级表只改变评分来源，不改变订单身份。即使旧方案的订单完全相同，规则改变后也必须失效。
+/// 使用独立变更向量覆盖字段遗漏，避免仅比较客户端自己构造的两个相同上下文。
+void validateNativeScoringSourceContext() {
+  final authority = DeviceAuthorityState.fromJson(authorityJson());
+  final rules = <String, Object?>{
+    'active': true,
+    'challengeTypeAvailable': true,
+    'challengeType': 'Story_WackyCookingCompetition',
+    'wackyKoishiShieldBroken': true,
+    'wackyKoishiRulesAvailable': true,
+    'wackyKoishiRuleRevision': 7,
+    'wackyKoishiLevelToDamage': {'1': 2, '2': 5},
+    'wackyKoishiRulesError': '',
+  };
+  BusinessSourceContext context(JsonMap special) =>
+      BusinessSourceContext.fromSnapshot(
+        GameSnapshot.fromJson({...snapshotJson(), 'specialBusiness': special}),
+        authority,
+      );
+  final original = context(rules);
+  for (final change in <JsonMap>[
+    {'wackyKoishiRulesAvailable': false},
+    {'wackyKoishiRuleRevision': 8},
+    {
+      'wackyKoishiLevelToDamage': {'1': 2, '2': 6},
+    },
+  ]) {
+    check(
+      original.key != context({...rules, ...change}).key,
+      '原生投食规则改变后不能复用旧推荐：${change.keys.single}',
+    );
+  }
+  check(
+    original.key == context({...rules, 'wackyKoishiRulesError': '仅诊断说明变化'}).key,
+    '相同原生规则不能因诊断文字变化而清空展示。',
+  );
+  check(
+    original.key ==
+        context({
+          ...rules,
+          'wackyKoishiLevelToDamage': {'2': 5, '1': 2},
+        }).key,
+    '相同等级映射的JSON属性顺序不应改变客户端来源身份。',
+  );
+}
+
+/// 同一订单的新流行规则必须立即撤回旧展示；集合顺序和重复值不属于规则变化。
+void validatePopularitySourceContext() {
+  final authority = DeviceAuthorityState.fromJson(authorityJson());
+  final rules = <String, Object?>{
+    'popularityTagsAvailable': true,
+    'popularFoodTags': ['甜', '素'],
+    'popularHateFoodTags': ['肉'],
+    'popularBeverageTags': ['水果'],
+    'popularHateBeverageTags': ['高酒精'],
+  };
+  BusinessSourceContext context(JsonMap state) =>
+      BusinessSourceContext.fromSnapshot(
+        GameSnapshot.fromJson({
+          ...snapshotJson(),
+          'recommendationState': state,
+        }),
+        authority,
+      );
+  final original = context(rules);
+  for (final field in rules.keys) {
+    check(
+      original.key !=
+          context({
+            ...rules,
+            field: field == 'popularityTagsAvailable' ? false : ['咸'],
+          }).key,
+      '动态流行规则改变后不能复用旧推荐：$field',
+    );
+  }
+  check(
+    original.key ==
+        context({
+          ...rules,
+          'popularFoodTags': ['素', '甜', '甜'],
+        }).key,
+    '完整流行标签集合的顺序及重复项不应改变来源。',
+  );
+  check(context({}).key != context(rules).key, '旧快照不能被当作已完整采集规则。');
 }
 
 /// 迁移前 v4 的真实九项定义。夹具显式保留已移除的厨具权重，不能把新版八项

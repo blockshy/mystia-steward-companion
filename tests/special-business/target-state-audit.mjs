@@ -93,9 +93,8 @@ for (const assignment of [
   '_targetTimeProgress = null;',
   '_targetTagTimeProgress = null;',
   '_koishiShieldBroken = null;',
-  '_koishiFoodPreferenceTags = Array.Empty<string>();',
-  '_koishiFoodHateTags = Array.Empty<string>();',
-  '_koishiBeveragePreferenceTags = Array.Empty<string>();',
+  // 三组线索、完整计分表和可用性必须由同一个生产状态撤销，修订号同时失效。
+  'ClearKoishiRulesLocked();',
   '_currentSpellCount = null;',
   '_targetSpellCount = null;',
   '_lastTargetUpdatedUtc = null;',
@@ -153,7 +152,7 @@ for (const [methodName, expectedKind, firstWrite] of [
   ['UpdateTargetValue', 'kind', '_targetValue ='],
   ['UpdateTargetTime', 'kind', '_targetTimeProgress ='],
   ['UpdateTargetTagTime', 'kind', '_targetTagTimeProgress ='],
-  ['UpdateKoishiClueTags', '"koishi"', '_koishiFoodPreferenceTags ='],
+  ['UpdateKoishiClueTags', '"koishi"', 'KoishiRules.Commit('],
   ['UpdateYuumaFoodTarget', '"yuuma"', '_foodTargetTags ='],
   ['UpdateYuumaTargetAnger', '"yuuma"', '_targetAnger ='],
   ['UpdateYuumaImmediateProgress', '"yuuma"', '_targetValue ='],
@@ -270,7 +269,8 @@ assert.ok(!service.includes('OnChallengeModeChanged'),
 
 const phaseResetBody = methodBody(service, 'ResetTransientStateForContextLocked');
 assert.match(phaseResetBody, /IsKoishiPhaseThreeLocked\(phase\)/);
-assert.match(phaseResetBody, /_koishiFoodPreferenceTags = Array\.Empty<string>\(\)/);
+assert.match(phaseResetBody, /ClearKoishiRulesLocked\(\)/);
+assert.match(methodBody(service, 'ClearKoishiRulesLocked'), /KoishiRules\.Clear\(\)/);
 
 const readTargetBody = methodBody(service, 'ReadTargetForChallenge');
 assert.ok(!readTargetBody.includes('ResetTargetStateLocked'),

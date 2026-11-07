@@ -2,16 +2,24 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'vite';
+import { nativeReferencePlugin, installOrderReference } from './native-order-reference.mjs';
+import { specialReferenceFunctions, installSpecialReference } from './native-special-reference.mjs';
 
 // 192个组合保证明显超过80/32输出上限。使用冻结TS完整值树和可选旧C#宿主双重对照，
 // 不以“首个ID相同”替代预算、解释、排序、阻断诊断与所有嵌套输出的一致性。
-const vite = await createServer({ configFile: 'tests/reference-client/vite.config.ts',
+const vite = await createServer({ configFile: 'tests/reference-client/vite.config.ts', plugins: [nativeReferencePlugin(specialReferenceFunctions)],
   server: { middlewareMode: true, hmr: false, watch: null }, appType: 'custom', logLevel: 'silent' });
 try {
-  const [service, preferences] = await Promise.all([
+  const [service, preferences, engine, registry, normalShared, rulesShared, yuyuko, positive] = await Promise.all([
     vite.ssrLoadModule('/src/companion/domain/service-recommendations.ts'),
     vite.ssrLoadModule('/src/companion/preferences.ts'),
+    ...['recommendation-engine/index', 'companion/domain/special-business/registry',
+      'companion/domain/special-business/normal-targets/shared', 'companion/domain/special-business/rules/shared',
+      'companion/domain/special-business/yuyuko-challenge', 'companion/domain/special-business/yuyuko-positive-spell']
+      .map(path => vite.ssrLoadModule(`/src/${path}.ts`)),
   ]);
+  const hooks = installOrderReference({ engine, registry });
+  installSpecialReference(hooks, { engine, registry, normalShared, rulesShared, yuyuko, positive });
   const ingredient = { id: 1, name: '基础材料', tags: ['素'], price: 2, level: 1 };
   const recipes = Array.from({ length: 12 }, (_, index) => ({ id: 101 + index, recipeId: 201 + index,
     name: `料理${index}`, ingredients: [ingredient.name], positiveTags: ['鲜', '素'], negativeTags: [],
@@ -41,11 +49,18 @@ try {
   const cases = [];
   function add(label, change = () => {}) {
     const payload = structuredClone(basis); change(payload);
-    const value = service.buildOrderRecommendations(payload.orders, payload.runtime, service.buildRareCustomerMap(payload.data),
+    const evaluate = () => service.buildOrderRecommendations(payload.orders, payload.runtime, service.buildRareCustomerMap(payload.data),
       service.createRecommendationCacheStore(), payload.favorites, payload.customRecipes, payload.preferences,
       payload.activeRareGuests, payload.specialBusiness, payload.specialBusinessRejectedRecipeKeys, payload.data, { usage: payload.usage });
+    const value = evaluate();
     const expected = JSON.parse(JSON.stringify({ ...value, normalOrderDetailPlans: [], normalExecutionTargets: [] }));
-    cases.push({ label, args: payload, expected });
+    // 旧 C# 只与完全未适配的冻结 TS 比较；新 C# 则对照已声明的原生规则模型。
+    // 不能把合法的评分修正误报为性能优化的行为变化，也不能用 actual 生成任何 expected。
+    globalThis.__mystiaNativeReference = {};
+    let frozenExpected;
+    try { frozenExpected = JSON.parse(JSON.stringify({ ...evaluate(), normalOrderDetailPlans: [], normalExecutionTargets: [] })); }
+    finally { globalThis.__mystiaNativeReference = hooks; }
+    cases.push({ label, args: payload, expected, frozenExpected });
   }
   add('display-80');
   add('automation-32', payload => { payload.usage = 'automation'; });
@@ -81,6 +96,17 @@ try {
       foodTargetTags: [], beverageTargetTags: [], requiredExtraIngredientIds: [] };
     payload.orders[0].specialBusinessRole = challenge === 'yuyuko' ? 'yuyuko-boss-order' : 'wacky-koishi-boss';
     payload.orders[0].remainingOrderCount = 4;
+  });
+  // 缺表时的旧夹具继续验证明确阻断；另用完整映射覆盖真实破防排序及护盾资格，
+  // 防止“全部被挡住”造成假阳性。等级表特意不单调，不能以等级和替代原生分数。
+  for (const broken of [false, true]) add(`koishi-native-${broken ? 'broken' : 'shield'}`, payload => {
+    payload.specialBusiness = { active: true, challengeTypeAvailable: true, phase: 'Phase 3',
+      challengeType: 'Story_WackyCookingCompetition', wackyKoishiRulesAvailable: true,
+      wackyKoishiShieldBroken: broken, wackyKoishiLevelToDamage: { 0: 0, 1: 19, 2: 5, 3: 31, 4: 7, 5: 13 },
+      wackyKoishiFoodPreferenceTags: ['鲜', '素'], wackyKoishiFoodHateTags: [],
+      wackyKoishiBeveragePreferenceTags: ['水果', '直饮'], maxValue: 100, targetValue: 12, currentValue: 8,
+      foodTargetTags: [], beverageTargetTags: [], requiredExtraIngredientIds: [] };
+    payload.orders[0].specialBusinessRole = 'wacky-koishi-boss'; payload.orders[0].remainingOrderCount = 4;
   });
   // 新的键排序必须保持两种三阶段评价、二阶段符卡以及阻断说明的完整TS结果。
   // 此处仍不截断原始方案集，特意覆盖同分同价与无法满足评价的诊断分支。
@@ -129,7 +155,7 @@ try {
   if (baselineIndex >= 0) {
     assert.ok(process.argv[baselineIndex + 1], '--baseline必须提供已冻结旧宿主DLL');
     old = run(process.argv[baselineIndex + 1], requests);
-    for (const [index, fixture] of cases.entries()) assert.deepStrictEqual(results[index].result, old[index].result, `${fixture.label}: 旧C#完整输出`);
+    for (const [index, fixture] of cases.entries()) assert.deepStrictEqual(old[index].result, fixture.frozenExpected, `${fixture.label}: 旧C#与未适配冻结TS完整输出`);
     for (const index of [0, 1]) assert.ok(results[index].allocatedBytes < old[index].allocatedBytes,
       `${cases[index].label}: 推迟物化必须确实降低完整求解分配`);
   }
@@ -137,5 +163,5 @@ try {
     resultSha256: createHash('sha256').update(JSON.stringify(results[index].result)).digest('hex'),
     allocatedBytes: results[index].allocatedBytes, baselineAllocatedBytes: old?.[index].allocatedBytes,
     elapsedMs: results[index].elapsedMs }));
-  console.log(`PASS plan materialization: ${cases.length} complete frozen-oracle comparisons, 10 ownership/promotion assertions, 2 cap assertions${old ? `, ${cases.length} baseline comparisons and 2 allocation reductions` : ''}.`);
+  console.log(`PASS plan materialization: ${cases.length} complete frozen-candidate/native-rule oracle comparisons, 10 ownership/promotion assertions, 2 cap assertions${old ? `, ${cases.length} unchanged-oracle baseline comparisons and 2 allocation reductions` : ''}.`);
 } finally { await vite.close(); }

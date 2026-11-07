@@ -28,6 +28,8 @@
 
 ## 安装与开始使用
 
+完整Mod包包含自动管理的本机C#推荐计算进程及其运行时，用于隔离大量推荐计算和内存分配。请保留包内 `worker/` 目录，无需另装.NET SDK；该进程不增加网络端口，客户端操作方式不变。
+
 1. 在游戏电脑按[安装 BepInEx](mods/bepinex/README.md#安装-bepinex)准备已验证的 IL2CPP #783 环境。
 2. 按[安装 Mod](mods/bepinex/README.md#安装-mod)部署完整目录。Mod、Windows/Android 客户端应成套更新，不能混用旧客户端或只复制单个 EXE/DLL。
 3. 启动游戏，等待图像初始化或缓存校验完成；进入存档后查看总览及推荐。Windows 窗口隐藏时可按 F8。

@@ -32,8 +32,9 @@ Check(!window.TryDrain(35, out _), "关闭后重新开启必须丢弃旧窗口�
 window.Record("clock-reset", 1);
 Check(!window.TryDrain(1, out _) && !window.TryDrain(6, out _), "单调时钟回退必须清空陈旧数据。");
 window.Reset(100);
-for (var index = 0; index < 100; index++) window.Record($"key{index}", 1);
-Check(window.TryDrain(105, out report) && report.Split("stage: ").Length - 1 == 96, "动态键必须受固定上限保护，并容纳实际全扩展与动作子阶段。");
+for (var index = 0; index < 200; index++) window.Record($"key{index}", 1);
+Check(window.TryDrain(105, out report) && report.Split("stage: ").Length - 1 == 192
+    && report.Contains("metricCapacity: 192; overflowObservations=8"), "动态键必须受固定上限保护，并显式报告未保留调用。");
 window.Reset(110);
 window.Record("frame.updateGap", 20);
 window.Record("frame.updateGap", 50);
@@ -145,5 +146,8 @@ foreach (var key in new[] { "capture.versionRefresh", "snapshot.activePollDue", 
     "action.rare.complete", "action.normal.complete", "action.refresh.rare", "action.refresh.normal" })
     Check(controllerText.Contains($"EndDiagnosticStage(\"{key}\","), $"必须保留独立阶段计时：{key}");
 RuntimeFrameStallDiagnosticsTests.Run();
+RuntimeOrderArrivalDiagnosticsTests.Run(Check);
+RuntimeCommittedActionRefreshTests.Run(Check, controllerText);
+RuntimeGcPauseDiagnosticsTests.Run(Check);
 RuntimeStageScopeTests.Run(Check);
 Console.WriteLine($"Runtime performance diagnostics smoke: PASS ({assertions} assertions plus frame correlation suite)");

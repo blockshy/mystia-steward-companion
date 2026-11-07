@@ -12,15 +12,19 @@ public static class YuyukoEvaluation
     public static double LevelSum(JsonNode? food, JsonNode? beverage) => Math.Max(0, Num(Obj(Obj(food)["recipe"])["level"])) + Math.Max(0, Num(Obj(Obj(beverage)["beverage"])["level"]));
     private static string[] Unique(IEnumerable<string> tags) => tags.Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.Ordinal).ToArray();
     private static string[] Without(JsonNode? tags, string required) => Unique(Strings(tags).Where(x => x.Trim() != required.Trim()));
-    public static string[] NegativeTags(JsonNode? food, string required) => Without(Obj(food)["matchedNegativeTags"], required);
+    public static string[] NegativeTags(JsonNode? food, string required) => Without(Obj(food)["matchedNegativeTags"], required)
+        .Except(Strings(Obj(food)["matchedPositiveTags"]), StringComparer.Ordinal).ToArray();
     private static double InventoryRank(JsonNode? value) => Num(value) == -1 ? 99 : Math.Min(Num(value), 99);
     public static JsonObject TagOrderPair(JsonNode? food, JsonNode? beverage, JsonNode? demand)
     {
         var f = Obj(food); var b = Obj(beverage); var d = Obj(demand);
         var basics = (Bool(f["meetsRequiredFood"]) ? 1 : 0) + (Bool(b["meetsRequiredBeverage"]) ? 1 : 0);
         var foods = Without(f["matchedPositiveTags"], Str(d["requiredFoodTag"])); var beverages = Without(b["matchedTags"], Str(d["requiredBeverageTag"]));
-        return Object(("baseDemandScore", basics), ("extraPreferenceScore", foods.Length + beverages.Length), ("evaluationScore", basics + foods.Length + beverages.Length),
-            ("foodExtraPreferenceTags", Array(foods)), ("beverageExtraPreferenceTags", Array(beverages)), ("negativeTags", Array(NegativeTags(food, Str(d["requiredFoodTag"])))));
+        var native = NativeEvaluation.EvaluateCandidatePair(food, beverage, demand);
+        var negatives = NativeEvaluation.MatchedNegativeTags(food, demand, true)
+            .Concat(NativeEvaluation.MatchedNegativeTags(beverage, demand, false));
+        return Object(("baseDemandScore", basics), ("extraPreferenceScore", native.ExtraPreferenceScore), ("evaluationScore", native.EvaluationScore),
+            ("foodExtraPreferenceTags", Array(foods)), ("beverageExtraPreferenceTags", Array(beverages)), ("negativeTags", Array(negatives)));
     }
     public static JsonObject PositiveSpellPair(JsonNode? food, JsonNode? beverage, JsonNode? demand)
     {
@@ -34,10 +38,19 @@ public static class YuyukoEvaluation
     public static double PositivePlanScore(JsonObject plan)
     {
         if (plan["food"] == null || plan["beverage"] == null || Str(plan["bucket"]) == "blocked") return double.NegativeInfinity;
-        var f = Obj(plan["food"]); var b = Obj(plan["beverage"]); var e = PositiveSpellPair(f, b, plan["demand"]);
-        return (Bool(e["canTriggerPositiveSpell"]) ? 1e9 : 0) + Num(e["evaluationScore"]) * 1e7 + Num(e["extraPreferenceScore"]) * 1e6 + Num(e["baseDemandScore"]) * 1e5
+        return PositivePairScore(Obj(plan["food"]), Obj(plan["beverage"]), plan["demand"]);
+    }
+    /// <summary>纯值配对排序，不为候选比较构造临时方案或标签解释 JSON。</summary>
+    public static double PositivePairScore(JsonObject f, JsonObject b, JsonNode? demand)
+        => PositivePairScore(f, b, NativeEvaluation.EvaluateCandidatePair(f, b, demand));
+
+    /// <summary>配对搜索复用单侧预计算的合并结果，避免再次扫描标签集合。</summary>
+    public static double PositivePairScore(JsonObject f, JsonObject b, NativeEvaluationResult e)
+    {
+        var allowed = e.BaseDemandScore == 2 && e.NegativeCount == 0 && e.EvaluationScore >= 4;
+        return (allowed ? 1e9 : 0) + e.EvaluationScore * 1e7 + e.ExtraPreferenceScore * 1e6 + e.BaseDemandScore * 1e5
             + Math.Min(Num(Obj(f["recipe"])["price"]) + Num(Obj(b["beverage"])["price"]), 999) * 10 + InventoryRank(b["ownedQuantity"])
-            - Arr(e["negativeTags"]).Count * 1e8 - Math.Ceiling(Num(f["resourcePressure"]) * 100) - Arr(f["extraIngredients"]).Count;
+            - e.NegativeCount * 1e8 - Math.Ceiling(Num(f["resourcePressure"]) * 100) - Arr(f["extraIngredients"]).Count;
     }
     public static int ComparePositivePlans(JsonObject left, JsonObject right)
     { var score = PositivePlanScore(right).CompareTo(PositivePlanScore(left)); return score != 0 ? score : Num(left["estimatedPrice"]).CompareTo(Num(right["estimatedPrice"])); }
@@ -56,7 +69,9 @@ public static class YuyukoEvaluation
                 var f = Obj(food); var recipe = Obj(f["recipe"]); var basis = Strings(recipe["positiveTags"]).ToHashSet(StringComparer.Ordinal);
                 effective = new[] { Str(recipe["cooker"]) }.Concat(Strings(f["activeTags"])).Where(x => x.Length > 0).Distinct(StringComparer.Ordinal).Where(x => !basis.Contains(x)).ToArray();
                 positive = effective.Where(Strings(Obj(preferences)["positiveTags"]).Contains).ToArray(); negative = effective.Where(Strings(Obj(preferences)["negativeTags"]).Contains).ToArray();
-                score = Math.Clamp(2 + positive.Length - negative.Length, 0, 4);
+                // 已制作的候选即使零加料也对应非 null Modifier 数组；厨具、动态价格和大份标签
+                // 可以属于有效新增标签。精确 ID 由调用方 ExactData 保证，这里只投影原生基础档位。
+                score = NativeEvaluation.EvaluateNormalOrder(true, true, true, basis, effective, Strings(Obj(preferences)["positiveTags"]));
             }
         }
         return Object(("mode", mode), ("evaluationScore", score), ("levelSum", level), ("effectiveModifierTags", Array(effective)), ("positiveModifierTags", Array(positive)), ("negativeModifierTags", Array(negative)));
@@ -68,11 +83,10 @@ public static class YuyukoEvaluation
         {
             e["evaluationScore"] = food != null && beverage != null ? StoryScore(level) : 0;
             e["extraPreferenceScore"] = 0; e["foodExtraPreferenceTags"] = new JsonArray(); e["beverageExtraPreferenceTags"] = new JsonArray(); e["negativeTags"] = new JsonArray();
-            e["canProgress"] = Num(e["baseDemandScore"]) == 2 && Num(e["evaluationScore"]) >= 3;
+            e["canProgress"] = Num(e["baseDemandScore"]) == 2 && Num(e["evaluationScore"]) is >= 3 and <= 4;
         }
         else if (mode == "retake-tag-order")
         {
-            e["evaluationScore"] = Math.Clamp(Num(e["evaluationScore"]) - Arr(e["negativeTags"]).Count, 0, 4);
             e["canProgress"] = food != null && beverage != null && Num(e["baseDemandScore"]) == 2 && Arr(e["negativeTags"]).Count == 0 && Num(e["evaluationScore"]) >= 3;
         }
         else { e["evaluationScore"] = 0; e["extraPreferenceScore"] = 0; e["foodExtraPreferenceTags"] = new JsonArray(); e["beverageExtraPreferenceTags"] = new JsonArray(); e["negativeTags"] = new JsonArray(); e["canProgress"] = false; }
@@ -80,12 +94,23 @@ public static class YuyukoEvaluation
     }
     public static bool IsProgressPlan(JsonObject plan, string mode) => Str(plan["bucket"]) != "blocked" && Bool(RarePair(mode, plan["food"], plan["beverage"], plan["demand"])["canProgress"]);
     public static double PairScore(string mode, JsonObject food, JsonObject beverage, JsonNode? demand)
+        => ProgressPairScore(mode, food, beverage, demand);
+
+    /// <summary>按已确认场景规则形成排序值，原生档位与项目无厌恶安全策略分别计算。</summary>
+    public static double ProgressPairScore(string mode, JsonObject food, JsonObject beverage, JsonNode? demand)
+        => ProgressPairScore(mode, food, beverage, NativeEvaluation.EvaluateCandidatePair(food, beverage, demand));
+
+    /// <summary>配对搜索传入已合并的原生贡献；故事等级规则仍独立于标准 Tag 评分。</summary>
+    public static double ProgressPairScore(string mode, JsonObject food, JsonObject beverage, NativeEvaluationResult e)
     {
-        var e = RarePair(mode, food, beverage, demand);
-        return (Bool(e["canProgress"]) ? 1e9 : 0) + (Num(e["evaluationScore"]) >= 4 ? 1e8 : 0) + Num(e["evaluationScore"]) * 1e7
-            + Num(e[mode == "story-level-sum" ? "levelSum" : "extraPreferenceScore"]) * 1e6 + Num(e["baseDemandScore"]) * 1e5
+        var level = LevelSum(food, beverage);
+        var score = mode == "story-level-sum" ? StoryScore(level) : mode == "retake-tag-order" ? e.EvaluationScore : 0;
+        var negatives = mode == "story-level-sum" ? 0 : e.NegativeCount;
+        var allowed = e.BaseDemandScore == 2 && negatives == 0 && score >= 3 && score <= 4;
+        return (allowed ? 1e9 : 0) + (score == 4 ? 1e8 : 0) + (score <= 4 ? score : 0) * 1e7
+            + (mode == "story-level-sum" ? level : e.ExtraPreferenceScore) * 1e6 + e.BaseDemandScore * 1e5
             + Math.Min(Num(Obj(food["recipe"])["price"]) + Num(Obj(beverage["beverage"])["price"]), 999) * 10 + InventoryRank(beverage["ownedQuantity"])
-            - Arr(e["negativeTags"]).Count * 1e8 - Math.Ceiling(Num(food["resourcePressure"]) * 100) - Arr(food["extraIngredients"]).Count;
+            - negatives * 1e8 - Math.Ceiling(Num(food["resourcePressure"]) * 100) - Arr(food["extraIngredients"]).Count;
     }
     public static double PlanScore(JsonObject plan, string mode) => plan["food"] == null || plan["beverage"] == null || Str(plan["bucket"]) == "blocked" ? double.NegativeInfinity : PairScore(mode, Obj(plan["food"]), Obj(plan["beverage"]), plan["demand"]);
     public static int ComparePlans(JsonObject left, JsonObject right, string mode)
@@ -133,7 +158,7 @@ public static class YuyukoEvaluation
         if (b == null) parts.Add("缺少酒水候选"); else if (!Bool(Obj(b)["meetsRequiredBeverage"])) parts.Add($"酒水未满足点单 {SpecialBusinessRules.TextOr(Str(d["requiredBeverageTag"]), "未知")}");
         if (positive && f != null && b != null && Num(e["baseDemandScore"]) == 2 && Num(e["extraPreferenceScore"]) < 2)
             parts.Add($"除点单 Tag 外仅命中 {Key(Num(e["extraPreferenceScore"]))} 个当前稀客喜好，触发正面符卡需要至少 2 个");
-        if (!positive && f != null && b != null && Num(e["evaluationScore"]) < 3)
+        if (!positive && f != null && b != null && Num(e["evaluationScore"]) is < 3 or > 4)
         {
             var evidence = mode == "story-level-sum" ? $"等级合计 {Key(Num(e["levelSum"]))}" : $"点单基础 {Key(Num(e["baseDemandScore"]))}，额外喜好 {Key(Num(e["extraPreferenceScore"]))}";
             parts.Add($"预计{EvaluationLabel(Num(e["evaluationScore"]))}，未达满意（Good）/完美（ExGood）（{evidence}）");
@@ -153,6 +178,6 @@ public static class YuyukoEvaluation
     private static string PreferenceText(JsonObject e)
     { var tags = Strings(e["foodExtraPreferenceTags"]).Concat(Strings(e["beverageExtraPreferenceTags"])).ToArray(); return $"额外喜好 {Key(Num(e["extraPreferenceScore"]))}{(tags.Length > 0 ? $"（{string.Join("、", tags)}）" : "")}"; }
     private static string NegativeText(JsonObject e) => Arr(e["negativeTags"]).Count > 0 ? $"当前稀客厌恶 {string.Join("、", Strings(e["negativeTags"]))}" : "无当前稀客厌恶 Tag";
-    public static double StoryScore(double level) => level >= 8 ? 4 : level >= 5 ? 3 : level >= 2 ? 2 : level > 0 ? 1 : 0;
-    public static string EvaluationLabel(double score) => score >= 4 ? "完美（ExGood）" : score >= 3 ? "满意（Good）" : score >= 2 ? "普通（Normal）" : "未形成可推进评价";
+    public static double StoryScore(double level) => level >= 8 ? 4 : level >= 5 ? 3 : level >= 2 ? 2 : 5;
+    public static string EvaluationLabel(double score) => score == 5 ? "未判定（Null）" : score >= 4 ? "完美（ExGood）" : score >= 3 ? "满意（Good）" : score >= 2 ? "普通（Normal）" : "未形成可推进评价";
 }

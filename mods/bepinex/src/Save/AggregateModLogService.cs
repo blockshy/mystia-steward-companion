@@ -35,32 +35,114 @@ internal static class AggregateModLogService
     private static long _currentBytes;
     private static bool _enabled;
     private static string _lastAutomationKey = "";
-    private static OrderLogContext? _lastAutomationContext;
+    private static string _lastAutomationContext = "";
     private static string _lastAutomationMessage = "";
     private static int _lastAutomationRepeatCount;
     private static int _lastAutomationReportedCount;
-    private static DateTime _lastAutomationFirstAt = DateTime.MinValue;
+    private static DateTimeOffset _lastAutomationFirstAt = DateTimeOffset.MinValue;
+    private static DateTimeOffset _lastAutomationLastAt = DateTimeOffset.MinValue;
     private static string _pendingWriterRecoveryReason = "";
 
-    // 性能窗口已经在主线程冻结为不可变字符串；它们无需阻塞当前帧等待磁盘、
-    // 轮换或其它日志的写入锁。普通事件和自动化日志仍保留原即时写入合同。
-    // 同时限制条数与字符串预算，磁盘异常不能使诊断队列无限占用内存。
+    // 所有高频入口共用有界队列。普通事件、自动化和性能窗口都不得在 Unity 调用
+    // 线程等待磁盘、文件健康检查或轮换锁；关闭/重配/显式导出才允许等待排空。
+    // 保留既有容量，单条超大记录整条拒绝并明确报告，不能截断成看似完整的 JSON。
     internal const int MaximumDeferredSections = 128;
     internal const long MaximumDeferredBytes = 2L * 1024L * 1024L;
-    private static readonly ConcurrentQueue<DeferredSection> DeferredSections = new();
-    private static int _deferredCount;
-    private static long _deferredBytes;
-    private static long _deferredDroppedSections;
     private static int _deferredWorkerScheduled;
     private static long _writerGeneration;
+    private static LogSession? _session;
+    [ThreadStatic] private static int _producerDepth;
+    [ThreadStatic] private static LogSession? _producerSession;
 
-    private sealed record DeferredSection(long Generation, DateTimeOffset CapturedAt,
-        string Channel, string Title, string Content, long ReservedBytes);
+    private enum RecordKind { Section, Automation, Event, Facts }
+
+    /// <summary>队列中只有托管不可变值；绝不保存 LogEventArgs、Unity 对象或订单上下文引用。</summary>
+    private sealed record LogRecord(RecordKind Kind, DateTimeOffset CapturedAt, int ProducerThread,
+        string Name, string Context, string Content, long ReservedBytes, DiagnosticFact[]? Facts = null);
+
+    /// <summary>
+    /// 可跨线程传递的封闭诊断值类型；构造时复制集合，只允许字符串、整数与布尔值。
+    /// 不接受 object、游戏实例或延迟求值委托，因此后台格式化不会触碰 Unity/IL2CPP。
+    /// </summary>
+    internal readonly struct DiagnosticFact
+    {
+        private readonly string _key;
+        private readonly string? _text;
+        private readonly long _number;
+        private readonly byte _kind;
+        private readonly string[]? _tags;
+        private readonly int[]? _ids;
+        private DiagnosticFact(string key, string? text = null, long number = 0, byte kind = 0,
+            string[]? tags = null, int[]? ids = null)
+            => (_key, _text, _number, _kind, _tags, _ids) = (key, text, number, kind, tags, ids);
+        internal static DiagnosticFact Text(string key, string? value) => new(key, value ?? "");
+        internal static DiagnosticFact Number(string key, long value) => new(key, number: value, kind: 1);
+        internal static DiagnosticFact Flag(string key, bool value) => new(key, number: value ? 1 : 0, kind: 2);
+        // 诊断自身不能为异常集合无界分配；保留一个超限哨兵，入队时整条拒绝并记损失，
+        // 不能把被截短的标签/加料伪装成完整执行事实。
+        internal static DiagnosticFact Tags(string key, IEnumerable<string>? value)
+            => new(key, kind: 3, tags: (value ?? Array.Empty<string>()).Take(257).ToArray());
+        internal static DiagnosticFact Ids(string key, IEnumerable<int>? value)
+            => new(key, kind: 4, ids: (value ?? Array.Empty<int>()).Take(257).ToArray());
+        internal long Bytes => (_tags?.Length > 256 || _ids?.Length > 256) ? MaximumDeferredBytes + 1 : 64L + 2L * (_key?.Length ?? 0) + 2L * (_text?.Length ?? 0)
+            + (_tags?.Sum(tag => 16L + 2L * (tag?.Length ?? 0)) ?? 0) + 4L * (_ids?.Length ?? 0);
+        internal bool Same(in DiagnosticFact other) => _key == other._key && _kind == other._kind
+            && _text == other._text && _number == other._number
+            && (_tags == null ? other._tags == null : other._tags != null && _tags.SequenceEqual(other._tags))
+            && (_ids == null ? other._ids == null : other._ids != null && _ids.SequenceEqual(other._ids));
+        internal void AppendTo(StringBuilder builder)
+        {
+            builder.Append(_key).Append(": ");
+            switch (_kind)
+            {
+                case 1: builder.Append(_number.ToString(System.Globalization.CultureInfo.InvariantCulture)); break;
+                case 2: builder.Append(_number != 0 ? "True" : "False"); break;
+                // 文本格式沿用既有请求日志，便于旧分析器继续读取；规范化只在消费者执行。
+                case 3:
+                    var tags = _tags!.Where(tag => !string.IsNullOrWhiteSpace(tag)).Select(tag => tag.Trim()).Distinct(StringComparer.Ordinal).ToArray();
+                    builder.Append(tags.Length == 0 ? "(none)" : string.Join("、", tags)); break;
+                case 4:
+                    var ids = _ids!.Where(id => id >= 0).ToArray();
+                    builder.Append(ids.Length == 0 ? "(none)" : string.Join(",", ids)); break;
+                default: builder.Append(_text); break;
+            }
+            builder.AppendLine();
+        }
+    }
+
+    // 合并表属于消费者，受条目数与保留字节双重上限约束；与排队的 2 MiB 预算独立核算。
+    private const int MaximumFactKeys = 64;
+    private const long MaximumFactRetentionBytes = 128 * 1024;
+    private sealed class FactRepeat
+    {
+        internal LogRecord Record;
+        internal long Repeats;
+        internal DateTimeOffset LastAt;
+        internal FactRepeat(LogRecord record) { Record = record; LastAt = record.CapturedAt; }
+    }
+
+    /// <summary>
+    /// 每次日志启用拥有独立队列、预算与损失计数。生产者在发布内容之前登记，并在 finally
+    /// 释放；重配先关闭准入，再等待这些已准入生产者，保证旧会话不会迟到写入新文件。
+    /// 所有等待都在显式生命周期调用侧；普通生产者不取得 SyncRoot、不等待消费者。
+    /// </summary>
+    private sealed class LogSession
+    {
+        internal readonly long Generation;
+        internal readonly ConcurrentQueue<LogRecord> Queue = new();
+        internal int Accepting = 1, Producers, Count;
+        internal long Bytes, DroppedSections, DroppedAutomation, DroppedEvents, OversizedRecords, OversizedLargestBytes, RejectedLifecycleCalls;
+        internal readonly Dictionary<(string Channel, string Title, string Key), FactRepeat> FactRepeats = new();
+        internal long FactBytes;
+        internal LogSession(long generation) => Generation = generation;
+        internal bool HasDrops => Interlocked.Read(ref DroppedSections) > 0 || Interlocked.Read(ref DroppedAutomation) > 0
+            || Interlocked.Read(ref DroppedEvents) > 0 || Interlocked.Read(ref RejectedLifecycleCalls) > 0;
+    }
 
     /// <summary>
     /// 高频诊断只读取已发布的开关快照，不等待后台日志持有的写盘/轮换锁。
-    /// 此值不能代替写入许可：实际 Append/Configure/Shutdown 仍在 SyncRoot 内核验并操作
-    /// writer。开关仅在锁内完成对应状态转换后发布，读线程不接触 writer 或其它可变字段。
+    /// 此值不能代替准入：Append 会登记并再次核验当前会话；只有消费者及显式生命周期
+    /// 边界在 SyncRoot 内操作 writer。读线程不接触 writer 或其它可变文件状态。
     /// </summary>
     public static bool Enabled => Volatile.Read(ref _enabled);
 
@@ -103,6 +185,7 @@ internal static class AggregateModLogService
 
     public static void Configure(bool enabled, string? configuredPath, int maxFileCount)
     {
+        RejectReentrantLifecycleWait();
         var path = ResolvePath(configuredPath);
         var normalizedMaxFileCount = NormalizeMaxFileCount(maxFileCount);
         lock (SyncRoot)
@@ -137,6 +220,7 @@ internal static class AggregateModLogService
                 WriteServiceLineLocked("aggregate log enabled");
                 _listener = new AggregateLogListener();
                 Logger.Listeners.Add(_listener);
+                Volatile.Write(ref _session, new LogSession(_writerGeneration));
                 Volatile.Write(ref _enabled, true);
             }
             catch
@@ -148,6 +232,7 @@ internal static class AggregateModLogService
 
     public static void Shutdown()
     {
+        RejectReentrantLifecycleWait();
         lock (SyncRoot)
         {
             DisableLocked("aggregate log shutdown");
@@ -156,57 +241,138 @@ internal static class AggregateModLogService
 
     public static void AppendSection(string channel, string title, string content)
     {
+        var session = EnterProducer();
+        if (session == null) return;
         try
         {
-            lock (SyncRoot)
-            {
-                if (!_enabled) return;
-                AppendSectionLocked(channel, title, content, DateTimeOffset.Now);
-            }
+            Enqueue(session, RecordKind.Section, DateTimeOffset.Now, Environment.CurrentManagedThreadId,
+                channel ?? "", title ?? "", content ?? "");
         }
-        catch
-        {
-            // Logging diagnostics must never affect the game process.
-        }
+        catch { CountDrop(session, RecordKind.Section); }
+        finally { ExitProducer(session); }
     }
 
     /// <summary>
-    /// 将已经冻结的性能诊断窗口交给单个后台消费者。入口只操作有界托管队列，
-    /// 不取得写入锁、不检查文件、不等待Flush，也不捕获Unity对象或委托。
-    /// 时间戳使用采样提交时刻；后台延迟不能把旧帧窗口伪装成后来的游戏状态。
+    /// 兼容已有性能窗口入口；所有段落现在具有相同的异步提交合同。时间戳在调用
+    /// 线程捕获，后台延迟不会把旧帧窗口伪装成稍后的游戏状态。
     /// </summary>
-    public static void AppendDeferredSection(string channel, string title, string content)
+    public static void AppendDeferredSection(string channel, string title, string content) => AppendSection(channel, title, content);
+
+    /// <summary>
+    /// 接纳已冻结的事实，并把文本渲染与重复合并留给日志消费者。repeatKey 仅用于请求/观察快照；
+    /// 失败、终态和提交不确定事件必须传空键，以便逐条保留。时间戳仍为生产时刻。
+    /// </summary>
+    internal static void AppendFacts(string channel, string title, string repeatKey, DiagnosticFact[] facts)
     {
+        var session = EnterProducer();
+        if (session == null) return;
         try
         {
-            var generation = Volatile.Read(ref _writerGeneration);
-            // 先读代次再读开关：重配恰好发生在二者之间时，最坏丢弃旧诊断，
-            // 不能把旧会话内容绑定到后来开启的新文件。
-            if (!Enabled) return;
-            var bytes = 2L * channel.Length + 2L * title.Length + 2L * content.Length + 128L;
-            if (Interlocked.Increment(ref _deferredCount) > MaximumDeferredSections)
-            {
-                Interlocked.Decrement(ref _deferredCount);
-                Interlocked.Increment(ref _deferredDroppedSections);
-                ScheduleDeferredWriter();
-                return;
-            }
-            if (Interlocked.Add(ref _deferredBytes, bytes) > MaximumDeferredBytes)
-            {
-                Interlocked.Add(ref _deferredBytes, -bytes);
-                Interlocked.Decrement(ref _deferredCount);
-                Interlocked.Increment(ref _deferredDroppedSections);
-                ScheduleDeferredWriter();
-                return;
-            }
-            DeferredSections.Enqueue(new DeferredSection(generation, DateTimeOffset.Now,
-                channel, title, content, bytes));
-            ScheduleDeferredWriter();
+            if (facts.Length > 64) { CountDrop(session, RecordKind.Facts); return; }
+            Enqueue(session, RecordKind.Facts, DateTimeOffset.Now, Environment.CurrentManagedThreadId,
+                channel, title, repeatKey, (DiagnosticFact[])facts.Clone());
         }
+        catch { CountDrop(session, RecordKind.Facts); }
+        finally { ExitProducer(session); }
+    }
+
+    /// <summary>生产线程冻结事实失败也纳入损失摘要；诊断异常不能改变正在执行的订单。</summary>
+    internal static void RecordFactFreezeFailure()
+    {
+        var session = EnterProducer();
+        if (session == null) return;
+        try { CountDrop(session, RecordKind.Facts); }
+        finally { ExitProducer(session); }
+    }
+
+    /// <summary>
+    /// 显式排空当前已提交队列，仅供 HTTP 诊断导出及离线测试使用。此调用可能等待
+    /// 慢磁盘，禁止放入 Update、日志回调或游戏动作；不等待尚在冻结内容的生产者。
+    /// </summary>
+    public static void FlushPending()
+    {
+        RejectReentrantLifecycleWait();
+        lock (SyncRoot)
+        {
+            var session = Volatile.Read(ref _session);
+            if (session != null) { DrainSessionLocked(session); FlushFactRepeatsLocked(session); }
+        }
+    }
+
+    private static LogSession? EnterProducer()
+    {
+        var session = Volatile.Read(ref _session);
+        if (!Enabled || session == null || Volatile.Read(ref session.Accepting) == 0) return null;
+        Interlocked.Increment(ref session.Producers);
+        // 关闭可能恰好发生在第一次读取与登记之间。登记后重查，关闭方会等已经通过
+        // 此检查的生产者释放，未通过者立即退出且不向新会话转投这份旧消息。
+        if (Enabled && Volatile.Read(ref session.Accepting) != 0 && ReferenceEquals(session, Volatile.Read(ref _session)))
+        { _producerDepth++; _producerSession = session; return session; }
+        Interlocked.Decrement(ref session.Producers);
+        return null;
+    }
+
+    private static void ExitProducer(LogSession session)
+    {
+        if (--_producerDepth == 0) _producerSession = null;
+        Interlocked.Decrement(ref session.Producers);
+    }
+
+    /// <summary>
+    /// 外部日志对象的 ToString/SourceName 不得重入等待型生命周期接口，否则会等待自己
+    /// 释放的生产者计数，或与正在关闭的线程形成反锁。明确拒绝并记录该会话的次数；
+    /// 事件入口会按冻结失败报告该消息损失，finally 仍释放准入，不静默挂住游戏线程。
+    /// </summary>
+    private static void RejectReentrantLifecycleWait()
+    {
+        if (_producerDepth == 0) return;
+        var session = _producerSession;
+        if (session != null) { Interlocked.Increment(ref session.RejectedLifecycleCalls); ScheduleDeferredWriter(); }
+        throw new InvalidOperationException("日志内容冻结回调不能重入 Configure、Shutdown 或 FlushPending；已拒绝本次生命周期调用。");
+    }
+
+    private static void Enqueue(LogSession session, RecordKind kind, DateTimeOffset capturedAt,
+        int producerThread, string name, string context, string content, DiagnosticFact[]? facts = null)
+    {
+        var bytes = 2L * name.Length + 2L * context.Length + 2L * content.Length + 128L;
+        if (facts != null) foreach (var fact in facts) bytes += fact.Bytes;
+        if (bytes > MaximumDeferredBytes)
+        {
+            Interlocked.Increment(ref session.OversizedRecords);
+            RetainMaximum(ref session.OversizedLargestBytes, bytes);
+            CountDrop(session, kind);
+            return;
+        }
+        if (Interlocked.Increment(ref session.Count) > MaximumDeferredSections)
+        { Interlocked.Decrement(ref session.Count); CountDrop(session, kind); return; }
+        if (Interlocked.Add(ref session.Bytes, bytes) > MaximumDeferredBytes)
+        {
+            Interlocked.Add(ref session.Bytes, -bytes); Interlocked.Decrement(ref session.Count);
+            CountDrop(session, kind); return;
+        }
+        try { session.Queue.Enqueue(new LogRecord(kind, capturedAt, producerThread, name, context, content, bytes, facts)); }
         catch
         {
-            // 诊断提交失败不能改变调用方的帧、自动化许可或异常结果。
+            Interlocked.Add(ref session.Bytes, -bytes); Interlocked.Decrement(ref session.Count);
+            throw;
         }
+        ScheduleDeferredWriter();
+    }
+
+    private static void CountDrop(LogSession session, RecordKind kind)
+    {
+        if (kind == RecordKind.Automation) Interlocked.Increment(ref session.DroppedAutomation);
+        else if (kind == RecordKind.Event) Interlocked.Increment(ref session.DroppedEvents);
+        else Interlocked.Increment(ref session.DroppedSections);
+        ScheduleDeferredWriter();
+    }
+
+    /// <summary>摘要失败恢复与并发拒绝共用原子最大值，不能覆盖另一生产者刚记录的更大长度。</summary>
+    private static void RetainMaximum(ref long destination, long value)
+    {
+        long previous;
+        do { previous = Interlocked.Read(ref destination); }
+        while (value > previous && Interlocked.CompareExchange(ref destination, value, previous) != previous);
     }
 
     private static void ScheduleDeferredWriter()
@@ -223,43 +389,72 @@ internal static class AggregateModLogService
 
     private static void WriteDeferredSectionsInBackground()
     {
+        var summaryWriteFailed = false;
         try
         {
-            // 只在消费者取得锁后出队，因此Shutdown/Configure可以在同一锁内
-            // 排空旧会话，避免已出队的记录跨文件重配丢失或写入新配置路径。
-            lock (SyncRoot) DrainDeferredSectionsLocked();
+            // 一次最多处理取得锁时已经提交的有界批次，持续日志不会永久占住生命周期锁。
+            // 关闭与重配也在同一锁内排空；不会出现两个消费者同时操作 writer。
+            lock (SyncRoot)
+            {
+                var session = Volatile.Read(ref _session);
+                if (session != null) summaryWriteFailed = DrainSessionLocked(session);
+            }
         }
         catch { /* 写入故障留给下一条记录恢复，未知提交不自动重放。 */ }
         finally
         {
             Volatile.Write(ref _deferredWorkerScheduled, 0);
             // 处理“消费者看见空队列”和“生产者入队”之间的边界，不留孤立记录。
-            if (!DeferredSections.IsEmpty || Interlocked.Read(ref _deferredDroppedSections) > 0)
-                ScheduleDeferredWriter();
+            var session = Volatile.Read(ref _session);
+            // 写入失败后不因仍有损失统计而空转重试；后续真实记录/显式Flush再恢复。
+            // 新生产者的入队发生在标志清零前或后都能被此复查或其自身Schedule观察到。
+            if (session != null && (!session.Queue.IsEmpty || !summaryWriteFailed && session.HasDrops)) ScheduleDeferredWriter();
         }
     }
 
     /// <summary>关闭或重配允许显式等待落盘；它不在每帧性能诊断的调用路径上。</summary>
-    private static void DrainDeferredSectionsLocked()
+    private static bool DrainSessionLocked(LogSession session)
     {
-        while (DeferredSections.TryDequeue(out var section))
+        var remaining = Volatile.Read(ref session.Count);
+        while (remaining-- > 0 && session.Queue.TryDequeue(out var record))
         {
-            Interlocked.Decrement(ref _deferredCount);
-            Interlocked.Add(ref _deferredBytes, -section.ReservedBytes);
-            if (!_enabled || section.Generation != _writerGeneration) continue;
-            try { AppendSectionLocked(section.Channel, section.Title, section.Content, section.CapturedAt); }
-            catch { /* 不重放结果未知的记录；后续记录继续触发写入器恢复。 */ }
-        }
-        var dropped = Interlocked.Exchange(ref _deferredDroppedSections, 0);
-        if (dropped > 0 && _enabled)
-        {
+            Interlocked.Decrement(ref session.Count);
+            Interlocked.Add(ref session.Bytes, -record.ReservedBytes);
             try
             {
-                WriteServiceLineLocked($"deferred diagnostic capacity exceeded; droppedSections={dropped}; "
-                    + $"maximumSections={MaximumDeferredSections}; maximumBytes={MaximumDeferredBytes}");
+                if (record.Kind == RecordKind.Section) AppendSectionLocked(record.Name, record.Context, record.Content, record.CapturedAt);
+                else if (record.Kind == RecordKind.Facts) AppendFactsLocked(session, record);
+                else if (record.Kind == RecordKind.Automation) AppendAutomationLocked(record);
+                else WriteLineLocked($"{record.CapturedAt:yyyy-MM-dd HH:mm:ss.fff zzz} [bepinex] level={record.Name} source={EscapeToken(record.Context)} thread={record.ProducerThread} {NormalizeMessage(record.Content)}");
             }
-            catch { /* 容量告警也不能进入游戏控制流。 */ }
+            catch { /* 不重放结果未知的记录；下一条通过已有恢复边界继续写入。 */ }
         }
+        if (session.HasDrops)
+        {
+            var sections = Interlocked.Exchange(ref session.DroppedSections, 0);
+            var automation = Interlocked.Exchange(ref session.DroppedAutomation, 0);
+            var events = Interlocked.Exchange(ref session.DroppedEvents, 0);
+            var oversized = Interlocked.Exchange(ref session.OversizedRecords, 0);
+            var largest = Interlocked.Exchange(ref session.OversizedLargestBytes, 0);
+            var rejectedLifecycle = Interlocked.Exchange(ref session.RejectedLifecycleCalls, 0);
+            try
+            {
+                WriteServiceLineLocked($"log queue capacity or freeze failure; generation={session.Generation}; droppedSections={sections}; "
+                    + $"droppedAutomation={automation}; droppedEvents={events}; oversizedRecords={oversized}; largestRejectedUtf16Bytes={largest}; "
+                    + $"reentrantLifecycleRejected={rejectedLifecycle}; maximumSections={MaximumDeferredSections}; maximumBytes={MaximumDeferredBytes}; recordsRejectedWhole=true");
+            }
+            catch
+            {
+                // 损失摘要本身写入失败时保留计数，下一条记录恢复后仍有可核查说明；不重放
+                // 已失败的原始事件，也不在坏盘上凭损失计数创建无限后台重试循环。
+                Interlocked.Add(ref session.DroppedSections, sections); Interlocked.Add(ref session.DroppedAutomation, automation);
+                Interlocked.Add(ref session.DroppedEvents, events); Interlocked.Add(ref session.OversizedRecords, oversized);
+                Interlocked.Add(ref session.RejectedLifecycleCalls, rejectedLifecycle);
+                RetainMaximum(ref session.OversizedLargestBytes, largest);
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void AppendSectionLocked(string channel, string title, string content, DateTimeOffset capturedAt)
@@ -281,73 +476,139 @@ internal static class AggregateModLogService
         }
     }
 
+    private static void AppendFactsLocked(LogSession session, LogRecord record)
+    {
+        // 文件外部删除后的恢复必须先于合并检查，否则全部重复的观察会掩盖丢失的首条记录。
+        EnsureWriterLocked();
+        var key = (record.Name, record.Context, record.Content);
+        if (record.Content.Length > 0 && session.FactRepeats.TryGetValue(key, out var previous))
+        {
+            var same = previous.Record.Facts!.Length == record.Facts!.Length;
+            for (var i = 0; same && i < record.Facts.Length; i++)
+                same = previous.Record.Facts![i].Same(record.Facts[i]);
+            if (same)
+            {
+                previous.Repeats++;
+                previous.LastAt = record.CapturedAt;
+                if (previous.Repeats >= AutomationRepeatSummaryCount
+                    || previous.LastAt - previous.Record.CapturedAt >= AutomationRepeatSummaryInterval)
+                    FlushFactRepeatLocked(previous);
+                return;
+            }
+            FlushFactRepeatLocked(previous);
+            session.FactBytes -= previous.Record.ReservedBytes;
+            session.FactRepeats.Remove(key);
+        }
+        var text = new StringBuilder();
+        foreach (var fact in record.Facts!) fact.AppendTo(text);
+        AppendSectionLocked(record.Name, record.Context, text.ToString(), record.CapturedAt);
+        if (record.Content.Length == 0 || record.ReservedBytes > MaximumFactRetentionBytes) return;
+        while (session.FactRepeats.Count >= MaximumFactKeys
+            || session.FactBytes + record.ReservedBytes > MaximumFactRetentionBytes)
+        {
+            var oldest = session.FactRepeats.First();
+            FlushFactRepeatLocked(oldest.Value);
+            session.FactBytes -= oldest.Value.Record.ReservedBytes;
+            session.FactRepeats.Remove(oldest.Key);
+        }
+        session.FactRepeats.Add(key, new FactRepeat(record));
+        session.FactBytes += record.ReservedBytes;
+    }
+
+    private static void FlushFactRepeatLocked(FactRepeat repeat)
+    {
+        if (repeat.Repeats == 0) return;
+        AppendSectionLocked(repeat.Record.Name, repeat.Record.Context + " Repeat Summary",
+            $"key: {repeat.Record.Content}\nrepeated: {repeat.Repeats}\nfirst: {repeat.Record.CapturedAt:O}\nlast: {repeat.LastAt:O}",
+            repeat.LastAt);
+        repeat.Repeats = 0;
+        repeat.Record = repeat.Record with { CapturedAt = repeat.LastAt };
+    }
+
+    private static void FlushFactRepeatsLocked(LogSession session)
+    {
+        EnsureWriterLocked();
+        foreach (var repeat in session.FactRepeats.Values.ToArray()) FlushFactRepeatLocked(repeat);
+    }
+
     public static void AppendAutomation(string action, OrderLogContext? context, string message)
     {
+        var session = EnterProducer();
+        if (session == null) return;
         try
         {
-            lock (SyncRoot)
-            {
-                if (!_enabled) return;
-                EnsureWriterLocked();
-
-                var now = DateTime.Now;
-                var contextText = FormatContext(context);
-                var key = string.Join("|", action, contextText, message);
-                if (string.Equals(key, _lastAutomationKey, StringComparison.Ordinal))
-                {
-                    _lastAutomationRepeatCount++;
-                    var unreportedCount = _lastAutomationRepeatCount - _lastAutomationReportedCount;
-                    if (unreportedCount < AutomationRepeatSummaryCount && now - _lastAutomationFirstAt < AutomationRepeatSummaryInterval)
-                    {
-                        return;
-                    }
-
-                    WriteAutomationLineLocked(
-                        "repeat",
-                        context,
-                        $"上一条重复 {unreportedCount} 次，累计 {_lastAutomationRepeatCount - 1} 次；{message}");
-                    _lastAutomationReportedCount = _lastAutomationRepeatCount;
-                    _lastAutomationFirstAt = now;
-                    return;
-                }
-
-                FlushAutomationRepeatSummaryLocked();
-                WriteAutomationLineLocked(action, context, message);
-                _lastAutomationKey = key;
-                _lastAutomationContext = context;
-                _lastAutomationMessage = message;
-                _lastAutomationRepeatCount = 1;
-                _lastAutomationReportedCount = 1;
-                _lastAutomationFirstAt = now;
-            }
+            // 订单上下文在调用线程冻结为文本；消费者及重复汇总从不保留可变对象引用。
+            var capturedAt = DateTimeOffset.Now;
+            Enqueue(session, RecordKind.Automation, capturedAt, Environment.CurrentManagedThreadId,
+                action ?? "", FormatContext(context), message ?? "");
         }
-        catch
+        catch { CountDrop(session, RecordKind.Automation); }
+        finally { ExitProducer(session); }
+    }
+
+    private static void AppendAutomationLocked(LogRecord record)
+    {
+        // 即使后续只增加重复计数，也先检测活动路径；外部删除后必须重新写出完整原始事件。
+        EnsureWriterLocked();
+        var now = record.CapturedAt;
+        var key = string.Join("|", record.Name, record.Context, record.Content);
+        if (string.Equals(key, _lastAutomationKey, StringComparison.Ordinal))
         {
-            // Logging diagnostics must never affect game automation.
+            _lastAutomationRepeatCount++;
+            _lastAutomationLastAt = now;
+            var unreportedCount = _lastAutomationRepeatCount - _lastAutomationReportedCount;
+            if (unreportedCount < AutomationRepeatSummaryCount && now - _lastAutomationFirstAt < AutomationRepeatSummaryInterval) return;
+            WriteAutomationLineLocked("repeat", record.Context,
+                $"上一条重复 {unreportedCount} 次，累计 {_lastAutomationRepeatCount - 1} 次；{record.Content}", now);
+            _lastAutomationReportedCount = _lastAutomationRepeatCount;
+            _lastAutomationFirstAt = now;
+            return;
         }
+
+        FlushAutomationRepeatSummaryLocked();
+        WriteAutomationLineLocked(record.Name, record.Context, record.Content, now);
+        _lastAutomationKey = key;
+        _lastAutomationContext = record.Context;
+        _lastAutomationMessage = record.Content;
+        _lastAutomationRepeatCount = 1;
+        _lastAutomationReportedCount = 1;
+        _lastAutomationFirstAt = now;
+        _lastAutomationLastAt = now;
     }
 
     private static void WriteEvent(LogEventArgs eventArgs)
     {
+        var session = EnterProducer();
+        if (session == null) return;
         try
         {
-            lock (SyncRoot)
-            {
-                if (!_enabled) return;
-                WriteLineLocked(FormatEvent(eventArgs));
-            }
+            // Data.ToString 和 SourceName 可能访问原生包装对象，必须在生产线程完成。
+            // 排队内容只剩字符串、时间和线程号，后台绝不重新调用外部对象。
+            var capturedAt = DateTimeOffset.Now; var thread = Environment.CurrentManagedThreadId;
+            var source = eventArgs.Source?.SourceName ?? "unknown";
+            var level = eventArgs.Level.ToString(); var message = eventArgs.Data?.ToString() ?? "";
+            Enqueue(session, RecordKind.Event, capturedAt, thread, level, source, message);
         }
-        catch
-        {
-            // Logging diagnostics must never affect the game process.
-        }
+        catch { CountDrop(session, RecordKind.Event); }
+        finally { ExitProducer(session); }
     }
 
     private static void DisableLocked(string reason)
     {
         try
         {
-            DrainDeferredSectionsLocked();
+            var session = Volatile.Read(ref _session);
+            if (session != null) Volatile.Write(ref session.Accepting, 0);
+            Volatile.Write(ref _enabled, false);
+            if (session != null)
+            {
+                // 只有显式关闭/重配允许等待已准入的生产者，普通日志入口无任何等待。
+                // 等待期间不读取 Unity；生产者的 finally 保证冻结或入队异常也会释放。
+                var spin = new SpinWait();
+                while (Volatile.Read(ref session.Producers) != 0) spin.SpinOnce();
+                DrainSessionLocked(session);
+                FlushFactRepeatsLocked(session);
+            }
             if (_listener != null)
             {
                 Logger.Listeners.Remove(_listener);
@@ -367,6 +628,7 @@ internal static class AggregateModLogService
         finally
         {
             Volatile.Write(ref _enabled, false);
+            Volatile.Write(ref _session, null);
             // 在关闭旧writer后推进会话边界；关闭期间迟到的旧记录绝不写入新路径。
             Interlocked.Increment(ref _writerGeneration);
             CloseWriterLocked();
@@ -542,13 +804,6 @@ internal static class AggregateModLogService
         return int.TryParse(name[(dotIndex + 1)..], out var index) ? index : 0;
     }
 
-    private static string FormatEvent(LogEventArgs eventArgs)
-    {
-        var sourceName = eventArgs.Source?.SourceName ?? "unknown";
-        var message = NormalizeMessage(eventArgs.Data?.ToString() ?? "");
-        return $"{FormatTimestamp()} [bepinex] level={eventArgs.Level} source={EscapeToken(sourceName)} thread={Environment.CurrentManagedThreadId} {message}";
-    }
-
     private static void FlushAutomationRepeatSummaryLocked()
     {
         if (_lastAutomationRepeatCount <= _lastAutomationReportedCount) return;
@@ -557,30 +812,33 @@ internal static class AggregateModLogService
         WriteAutomationLineLocked(
             "repeat",
             _lastAutomationContext,
-            $"上一条重复 {unreportedCount} 次，累计 {_lastAutomationRepeatCount - 1} 次；{_lastAutomationMessage}");
+            $"上一条重复 {unreportedCount} 次，累计 {_lastAutomationRepeatCount - 1} 次；{_lastAutomationMessage}", _lastAutomationLastAt);
         _lastAutomationReportedCount = _lastAutomationRepeatCount;
     }
 
     private static void ResetAutomationRepeatStateLocked()
     {
         _lastAutomationKey = "";
-        _lastAutomationContext = null;
+        _lastAutomationContext = "";
         _lastAutomationMessage = "";
         _lastAutomationRepeatCount = 0;
         _lastAutomationReportedCount = 0;
-        _lastAutomationFirstAt = DateTime.MinValue;
+        _lastAutomationFirstAt = _lastAutomationLastAt = DateTimeOffset.MinValue;
     }
 
     private static void ResetDiagnosticStateLocked()
     {
+        // 恢复后的首份事实须完整重写；其余待排队记录仍保有生产时刻。
+        var session = Volatile.Read(ref _session);
+        if (session != null) { session.FactRepeats.Clear(); session.FactBytes = 0; }
         ResetAutomationRepeatStateLocked();
         RuntimeStaticDataDiagnosticFormatter.Reset();
         SpecialBusinessDiagnostics.Reset();
     }
 
-    private static void WriteAutomationLineLocked(string action, OrderLogContext? context, string message)
+    private static void WriteAutomationLineLocked(string action, string frozenContext, string message, DateTimeOffset capturedAt)
     {
-        WriteLineLocked($"{FormatTimestamp()} [automation] action={EscapeToken(action)} {FormatContext(context)} message={EscapeToken(NormalizeMessage(message))}");
+        WriteLineLocked($"{capturedAt:yyyy-MM-dd HH:mm:ss.fff zzz} [automation] action={EscapeToken(action)} {frozenContext} message={EscapeToken(NormalizeMessage(message))}");
     }
 
     private static string FormatContext(OrderLogContext? context)

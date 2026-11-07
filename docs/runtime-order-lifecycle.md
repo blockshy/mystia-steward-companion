@@ -1,6 +1,6 @@
 # 运行时订单生命周期
 
-更新日期：2026-11-06
+更新日期：2026-11-08
 
 本文档只定义普客与稀客订单从原生创建绑定到终态退休的权威身份、Hook 和业务投影。运行时目录与场景读取见 [运行时 Provider](runtime-provider.md)，订单后续副作用见 [自动化运行时](automation-runtime.md)，特殊经营的命名例外见[特殊经营实现](special-business-implementation.md)。
 
@@ -12,6 +12,8 @@
 - `GuestsManager.SetManualControllerOrderInternal(...)`
 
 两条路径都必须取得同一 `OrderBase` 与 `GuestGroupController` 的非零 IL2CPP 原生指针，并通过共享 `RuntimeOrderTypeResolver` 唯一解析为 `NormalOrder` 或 `SpecialOrder`。解析为零种或同时解析为两种具体类型都拒绝捕获。
+
+`SetManualControllerOrderInternal` 使用共用 `OrderBase` 签名，因此同一次调用会到达普客与稀客两个捕获器的 postfix。每个捕获器只处理自己的具体订单类型；已经明确解析为另一类型的输入属于“不适用”，不能把解析器返回的 `null` 误报为原生 setter 没有设置 `ManualOrder`。未知或损坏类型仍保留解析失败诊断，本类型的 `ManualOrder == false`、原始字段缺损及回调缺失也仍按原有规则记录失败并保留对应安全门禁，不改变原生 setter 或生命周期提交顺序。`tests/special-order-runtime-capture` 直接调用生产 postfix，覆盖双向类型隔离和真实失败保留；这是隔离回归，实机 Hook 安装和原生回调行为仍以游戏日志为准。
 
 创建提交前还必须精确确认：
 
@@ -52,6 +54,12 @@
 
 同一组原生指针被游戏复用时必须分配新 lifecycle；仅比较指针无法阻止 ABA。清理经营状态只清空活动身份和回执，不回退 lifecycle 或 receipt 的进程水位。
 
+两类捕获器提供 `SnapshotForLifecycle` 精确候选索引。索引受原捕获集合上限约束（普客 64 项、稀客 32 项），捕获变更立即清除旧引用，
+按变更版本/经营代次重建；同版本命中复用只读集合，仍逐次检查捕获保留时限。指定但不存在的 lifecycle 返回空集合，
+不会退回同桌/同名猜测；未携带有效 lifecycle 的兼容请求继续走原快照路径。
+该索引只省去全量复制、排序和筛选，不是执行授权：当前 `PeekOrders` 归属、原始点单字段、
+手动评价绑定、经营状态与原生终态身份仍在主线程按原路径复核，后台不得访问索引内的游戏对象。
+
 普客业务另外发布规范 raw `orderKey`、0-based `DeskCode`、原订单料理与酒水身份。稀客强身份另外包含：
 
 - 0-based `DeskCode`
@@ -72,6 +80,14 @@ Tag ID 是 signed 原生身份，`0`、`-1` 等合法值必须原样保留；读
 只有 `IsOrdering == true`、订单 `IsFullfilled == false` 且 `OnPatientUpdatedCallback` 非空时才接受数值；当前值和最大值必须为实际整数、最大值大于零且当前值位于0到最大值之间。读取失败、倒计时已退出、订单已送齐或生命周期变化返回 `null`，不沿用旧低值、不把异常夹到0或1。
 
 等待条通过周期快照及750毫秒的窄采样更新，不增加全场景扫描或每帧读取。更新复制托管订单数据，不修改捕获版本、订单身份或原生耐心；比例参与显示快照变化，但被排除在料理需求指纹和推荐输入之外。调度规则只使用本次已确认采样，执行边界见[稀客调度](rare-order-participation.md)。
+
+## 已提交送酒后的事实刷新
+
+`beverage-committed-yield` 只表示本次送酒事务已完成、料理尚未开工。控制器仅接受具备精确生命周期、成功送酒步骤和完整让帧字段的回执，在下一次 Update 合并执行一次真实库存读取及所需普客/稀客订单强制读取，不将回执中的 `servedBeverage` 填入现场快照，也不降低通用稀客五秒缓存期限。
+
+读取期间发布 `orderActionFactsReady=false`；只有本次实际库存读取成功、所需订单集合完整且同一经营代次仍活动时才恢复为 true。完整空集合代表旧单已终结，也可完成重采；部分读取、异常或保留的旧 `_state` 不能算新鲜事实。失败重试最多每秒一次，关闭普通自动刷新仍会完成这项已提交动作的观察；换代或退场取消旧票据。
+
+该字段只阻止新增订单动作，不改变全局运行时权限、客户端租约或已提交料理任务的推进。主线程仍返回专用 `waiting / committed-action-facts-pending`，恢复后必须基于新快照重新规划并复核目标、库存、锅位、身份和权限；不能续用旧请求或重复扣酒。专项 `tests/runtime-performance-diagnostics` 覆盖票据、延迟快照、库存/集合失败、换代和终结边界；实际 Unity 读取与帧时仍需实机验证。
 
 ## 身份漂移隔离
 

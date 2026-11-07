@@ -155,6 +155,10 @@ namespace MystiaStewardCompanion.LocalApi
         {
             Publish(snapshot, catalog);
             var frame = CaptureBusinessFrame(); MaterializeBusinessTree(projection);
+            _ = EvaluateBusinessOrders(ref frame, out _, out _);
+            // 本用例人工构造普客投影，必须同时提供与摘要配对的展示正文；不启动替代计算器。
+            var display = J.Obj(J.Clone(projection)); display.Remove("normalExecutionTargets");
+            _businessOrderDisplay = System.Text.Encoding.UTF8.GetBytes(display.ToJsonString());
             var targets = BusinessQueries.BindNormalTargetRows(projection["normalExecutionTargets"], frame.Snapshot);
             _ = AdvanceBusinessAutomation(frame, projection, targets, BusinessNow);
             var publication = CreateBusinessPublication(frame, projection, targets, new JsonObject(), 0);
@@ -166,7 +170,7 @@ namespace MystiaStewardCompanion.LocalApi
         internal string ProbeWarmPipeline(bool legacy)
         {
             var frame = CaptureBusinessFrame();
-            var result = EvaluateBusinessOrders(frame, out _, out _);
+            var result = EvaluateBusinessOrders(ref frame, out _, out _);
             if (!legacy)
             {
                 var normal = BusinessQueries.BindNormalTargetRows(result["normalExecutionTargets"], frame.Snapshot);
@@ -176,7 +180,7 @@ namespace MystiaStewardCompanion.LocalApi
                 lock (_businessLock) { _businessFrame = _businessResultFrame = frame; _businessResult = publication; _businessError = null; }
                 return GetBusinessStatusJson("protocolVersion=1");
             }
-            result = BusinessQueries.BindCurrentNormalTargets(result, frame.Snapshot);
+            result = BusinessQueries.BindCurrentNormalTargets(ReadWorkerFullForTest(), frame.Snapshot);
             var recommendations = J.Object(("recommendations", result["recommendations"]), ("isCurrent", true), ("pending", false), ("error", null));
             var normalTargets = J.Object(("targets", result["normalExecutionTargets"]), ("isCurrent", true), ("pending", false), ("error", null));
             _ = _businessCoordinator.Advance(J.Object(("snapshot", frame.Snapshot), ("preferences", frame.Preferences),

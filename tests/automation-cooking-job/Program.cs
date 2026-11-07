@@ -4,6 +4,7 @@ using MystiaStewardCompanion.Save;
 
 try
 {
+    ActionYieldTests.Run();
     VerifyAutomationCompletionInvariant();
     VerifyRuntimeAutomationControlIntegrationContract();
     VerifyCommittedDeliveryEvaluationBoundary();
@@ -2167,6 +2168,9 @@ static string FindRepositoryRoot()
 
 static string ExtractSourceBlock(string source, string marker)
 {
+    // 源码可采用 LF 或 CRLF，事务边界断言不应依赖当前工作树换行格式。
+    source = source.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+    marker = marker.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
     var markerIndex = source.IndexOf(marker, StringComparison.Ordinal);
     if (markerIndex < 0)
     {

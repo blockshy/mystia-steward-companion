@@ -241,9 +241,10 @@ RuntimePerformanceDiagnostics.BindStageRecorder(diagnosticOwner, (key, elapsed) 
 try { RuntimeSeatHighlightService.Tick(); }
 finally { RuntimePerformanceDiagnostics.ClearStageRecorder(diagnosticOwner); }
 Assert(creationStages.Select(item => item.Key).SequenceEqual(new[] {
-        "ui.seat.textureCreate", "ui.seat.pixelFill", "ui.seat.textureUpload", "ui.seat.spriteGeometry", "ui.seat.whiteSprite" })
+        "ui.seat.clone", "ui.seat.textureCreate", "ui.seat.pixelFill", "ui.seat.textureUpload", "ui.seat.spriteGeometry", "ui.seat.whiteSprite",
+        "ui.seat.prepareSprite", "ui.seat.create" })
        && creationStages.All(item => double.IsFinite(item.Milliseconds) && item.Milliseconds >= 0),
-    "真实首次创建应按原执行顺序记录五段有限耗时，不改变资源调用顺序。");
+    "真实首次创建应保持内部资源顺序，依次结束精灵准备/克隆/整体创建作用域；所有耗时均为有限非负值。");
 
 Assert(GameObject.Instantiated.Count == 1, "A target must create exactly one private selection clone.");
 Assert(GameObject.Created.Count == 1, "A target must create exactly one independent SpriteRenderer object.");
@@ -869,7 +870,8 @@ RuntimePerformanceDiagnostics.BindStageRecorder(diagnosticOwner, (key, elapsed) 
 try { RuntimeSeatHighlightService.Tick(); }
 finally { RuntimePerformanceDiagnostics.ClearStageRecorder(diagnosticOwner); }
 Assert(creationStages.Select(item => item.Key).SequenceEqual(new[] {
-        "ui.seat.textureCreate", "ui.seat.pixelFill", "ui.seat.textureUpload", "ui.seat.whiteSprite" }),
+        "ui.seat.clone", "ui.seat.textureCreate", "ui.seat.pixelFill", "ui.seat.textureUpload", "ui.seat.whiteSprite",
+        "ui.seat.prepareSprite", "ui.seat.create" }),
     "上传失败也必须结束当前计时，但不能凭诊断继续创建 Sprite。");
 Texture2D.ThrowOnSetPixels32 = false;
 Assert(RuntimeSeatHighlightService.Status.Contains("rejected white pixel upload", StringComparison.Ordinal),
@@ -1125,6 +1127,115 @@ static void ExerciseHotQueries(RuntimeUiTargetSetSnapshot targets, string key)
 }
 
 RuntimeSeatHighlightService.Dispose("dual target seat coverage complete");
+
+// 预算只推迟新节点：已有座位声明撤回必须立即销毁，等待中的声明也不能跨发布复活。
+RuntimeSeatHighlightService.Resume("visual work budget regression");
+RuntimeVisualWorkBudget.BeginFrame();
+Assert(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "夹具必须先用完本帧重建预算。");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+RuntimeSeatHighlightService.Tick();
+Assert(LiveSeatClones().Length == 0, "预算耗尽时不能偷偷创建座位克隆。");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100));
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeSeatHighlightService.Tick();
+Assert(LiveSeatClones().Length == 0, "已经撤回的待建座位不得在后续帧复活。");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeSeatHighlightService.Tick();
+Assert(LiveSeatClones().Length == 1 && !LiveSeatClones()[0].activeSelf,
+    "首个单位只准备隐藏克隆，不应叠加白精灵和最终绑定。");
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+Assert(LiveSeatClones().Length == 1 && !LiveSeatClones()[0].activeSelf,
+    "第二个单位准备白精灵后仍须保持自有克隆隐藏，不得显示未绑定内容。");
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+Assert(LiveSeatClones().Length == 1 && LiveSeatFillObjects().Length == 1,
+    "第三个单位必须完成当前身份的精确绑定。");
+RuntimeVisualWorkBudget.BeginFrame();
+Assert(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "撤回夹具须保持预算耗尽。");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100));
+RuntimeSeatHighlightService.Tick();
+Assert(LiveSeatClones().Length == 0, "座位撤回必须独立于重建预算立即执行。");
+RuntimeSeatHighlightService.Dispose("visual work budget regression complete");
+// 在每一个中间阶段撤回，都必须释放当时已经取得所有权的隐藏节点/白纹理。
+for (var stopAfter = 1; stopAfter <= 2; stopAfter++)
+{
+    RuntimeSeatHighlightService.Resume("staged cancellation");
+    RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+    var spriteStart = Sprite.Created.Count; var textureStart = Texture2D.Created.Count;
+    for (var step = 0; step < stopAfter; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+    RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
+    RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100)); RuntimeSeatHighlightService.Tick();
+    Assert(LiveSeatClones().Length == 0 && LiveSeatFillObjects().Length == 0
+        && Sprite.Created.Skip(spriteStart).All(value => value.m_CachedPtr == IntPtr.Zero)
+        && Texture2D.Created.Skip(textureStart).All(value => value.m_CachedPtr == IntPtr.Zero),
+        "中间阶段撤回后仍遗留自有资源或显示未完成节点。");
+}
+RuntimeSeatHighlightService.Resume("source replacement while pending");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+for (var step = 0; step < 2; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+var oldPendingClone = LiveSeatClones().Single();
+var originalDesk = manager.Desks[0];
+manager.Desks[0] = (new InteractableTile(sourceSprite), originalDesk.Position);
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+Assert(oldPendingClone.m_CachedPtr == IntPtr.Zero && LiveSeatClones().Length == 0,
+    "同桌号替换原生tile后仍发布旧阶段的自有克隆。");
+for (var step = 0; step < 3; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+Assert(LiveSeatFillObjects().Length == 1, "来源换代不应进入失败退避或永久丢失新身份显示。");
+RuntimeSeatHighlightService.Dispose("staged source replacement complete");
+manager.Desks[0] = originalDesk;
+
+// 白精灵在第二个视觉单位已创建，但尚未交给 SpriteRenderer；这个真实跨帧空窗
+// 不能只依赖 CLR 引用。模拟资源卸载只针对这两个尚未绑定的自有资产。
+RuntimeSeatHighlightService.Resume("pending asset unload protection");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+for (var step = 0; step < 2; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+var protectedPendingSprite = Sprite.Created[^1];
+var protectedPendingTexture = Texture2D.Created[^1];
+Assert(protectedPendingSprite.hideFlags == HideFlags.HideAndDontSave
+    && protectedPendingTexture.hideFlags == HideFlags.HideAndDontSave,
+    "未绑定的白精灵及纹理必须在创建时取得卸载保护。");
+UnityEngine.Object.SimulateUnusedAssetUnload(protectedPendingSprite, protectedPendingTexture);
+Assert(protectedPendingSprite.m_CachedPtr != IntPtr.Zero && protectedPendingTexture.m_CachedPtr != IntPtr.Zero,
+    "帧间资源卸载不应使待绑定的自有白精灵或纹理失效。");
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+Assert(ReferenceEquals(GetFillRenderer(LiveSeatFillObjects().Single()).sprite, protectedPendingSprite),
+    "卸载检查之后应绑定原来的精确自有精灵，而不是退避后重建替代品。");
+RuntimeSeatHighlightService.Dispose("pending asset unload protection complete");
+Assert(protectedPendingSprite.m_CachedPtr == IntPtr.Zero && protectedPendingTexture.m_CachedPtr == IntPtr.Zero,
+    "防卸载保护不能代替显式释放，也不能让 Dispose 遗留自有资产。");
+
+// Abandon 和非主线程 Dispose 只转移所有权，不调用 Unity；之后可能再无 Tick。
+// 分别覆盖隐藏克隆、隐藏白资产、已激活视觉，验证主线程 Dispose 能直接排空释放队列。
+for (var completedSteps = 1; completedSteps <= 3; completedSteps++)
+{
+    for (var offThread = 0; offThread < 2; offThread++)
+    {
+        RuntimeSeatHighlightService.Resume("deferred owned resource disposal");
+        RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+        var spriteStart = Sprite.Created.Count;
+        var textureStart = Texture2D.Created.Count;
+        var materialStart = Material.Created.Count;
+        for (var step = 0; step < completedSteps; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+        var ownedObjects = LiveSeatClones().Concat(LiveSeatFillObjects()).ToArray();
+        var ownedAssets = Sprite.Created.Skip(spriteStart).Cast<UnityEngine.Object>()
+            .Concat(Texture2D.Created.Skip(textureStart)).Concat(Material.Created.Skip(materialStart)).ToArray();
+        if (offThread == 0) RuntimeSeatHighlightService.Abandon("scene leaving before another tick");
+        else Task.Run(() => RuntimeSeatHighlightService.Dispose("worker requests disposal")).GetAwaiter().GetResult();
+        Assert(ownedObjects.All(value => value.m_CachedPtr != IntPtr.Zero)
+            && ownedAssets.All(value => value.m_CachedPtr != IntPtr.Zero),
+            "Abandon 或非主线程 Dispose 不得直接解引用或销毁 Unity 资源。");
+        RuntimeSeatHighlightService.Dispose("main thread final disposal without tick");
+        Assert(ownedObjects.All(value => value.m_CachedPtr == IntPtr.Zero)
+            && ownedAssets.All(value => value.m_CachedPtr == IntPtr.Zero),
+            "没有后续 Tick 时，主线程 Dispose 仍必须释放全部已转移的自有资源。");
+        RuntimeSeatHighlightService.Dispose("repeat disposal is harmless");
+    }
+}
+Assert(sourceSprite.hideFlags == HideFlags.None && sourceTexture.hideFlags == HideFlags.None
+    && sourceSprite.m_CachedPtr != IntPtr.Zero && sourceTexture.m_CachedPtr != IntPtr.Zero
+    && defaultMaterial.m_CachedPtr != IntPtr.Zero,
+    "自有资源保护与延迟释放均不得修改或销毁原游戏共享资产。");
+RuntimeVisualWorkBudget.Reset();
 
 var serviceSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeSeatHighlightService.cs");
 var styleSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeTargetHighlightStyle.cs");

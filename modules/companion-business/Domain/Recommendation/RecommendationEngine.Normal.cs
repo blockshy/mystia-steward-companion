@@ -13,6 +13,7 @@ public static partial class RecommendationEngine
     public static JsonArray BuildNormalFoodRecommendations(JsonObject options)
     {
         var data = Obj(options["data"]); var context = Obj(options["context"]);
+        if (!IsPopularityContextAvailable(context)) return new JsonArray();
         var customers = Objects(GetNormalCustomersByPlace(data, Str(options["place"]))).ToArray();
         if (customers.Length == 0) return new JsonArray();
         var byName = Objects(data["ingredients"]).GroupBy(x => Str(x["name"])).ToDictionary(x => x.Key, x => x.Last());
@@ -42,14 +43,18 @@ public static partial class RecommendationEngine
     public static JsonArray BuildNormalBeverageRecommendations(JsonObject options)
     {
         var data = Obj(options["data"]); var context = Obj(options["context"]);
+        if (!IsPopularityContextAvailable(context)) return new JsonArray();
         var customers = Objects(GetNormalCustomersByPlace(data, Str(options["place"]))).ToArray();
         if (customers.Length == 0) return new JsonArray();
         var available = Numbers(context["availableBeverageIds"]).ToHashSet();
         var rows = new List<JsonObject>();
         foreach (var beverage in Objects(data["beverages"]).Where(x => available.Contains(Num(x["id"]))))
         {
-            var coverage = Coverage(customers, Strings(beverage["tags"]), "beverageTags");
-            rows.Add(Object(("beverage", beverage), ("activeTags", Array(Strings(beverage["tags"]).Distinct())), ("customerCoverage", coverage),
+            var active = HasFullPopularity(context)
+                ? Strings(ResolveBeverageTags(CopyPopularityContext(context, Object(("beverage", beverage))))["activeTags"])
+                : Strings(beverage["tags"]).Distinct().ToArray();
+            var coverage = Coverage(customers, active, "beverageTags");
+            rows.Add(Object(("beverage", beverage), ("activeTags", Array(active)), ("customerCoverage", coverage),
                 ("totalCoverage", Objects(coverage).Sum(x => Num(x["matchedTagCount"]))), ("coveredCustomerCount", Objects(coverage).Count(x => Num(x["matchedTagCount"]) > 0)),
                 ("matchedTags", Array(Objects(coverage).SelectMany(x => Strings(x["matchedTags"])).Distinct())),
                 ("conditionResults", new JsonArray(Condition("normal.beverage.coverage", "beverage", Objects(coverage).Any(x => Num(x["matchedTagCount"]) > 0) ? "boost" : "info", "soft", "普客覆盖", $"{Str(beverage["name"])}: {CoverageDetail(coverage)}")))));
@@ -78,7 +83,7 @@ public static partial class RecommendationEngine
         return covered.Length == 0 ? "未命中当前地区普客偏好。" : string.Join("；", covered.Select(x => $"{Str(x["customerName"])} {string.Join("、", Strings(x["matchedTags"]))}"));
     }
     private static int FirstComparison(params int[] comparisons) => comparisons.FirstOrDefault(x => x != 0);
-    private static JsonObject FoodTagOptions(JsonObject recipe, IEnumerable<JsonObject> extras, JsonObject context) => Object(
+    private static JsonObject FoodTagOptions(JsonObject recipe, IEnumerable<JsonObject> extras, JsonObject context) => CopyPopularityContext(context, Object(
         ("recipe", recipe), ("extraIngredients", Array(extras)), ("popularFoodTag", context["popularFoodTag"]),
-        ("popularHateFoodTag", context["popularHateFoodTag"]), ("famousShopEnabled", Bool(context["famousShopEnabled"])), ("tagPriorityRules", context["tagPriorityRules"]));
+        ("popularHateFoodTag", context["popularHateFoodTag"]), ("famousShopEnabled", Bool(context["famousShopEnabled"])), ("tagPriorityRules", context["tagPriorityRules"])));
 }

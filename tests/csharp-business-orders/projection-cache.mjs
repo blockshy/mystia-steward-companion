@@ -106,6 +106,14 @@ export async function verifyProjectionCache() {
     }, false);
     scenario('special-phase', value => { value.specialBusiness.phase = 'Phase 2'; }, false, { different: true });
     scenario('popular-tag', value => { value.runtime.popularFoodTag = '鲜'; }, false, { different: true });
+    // 新运行时能力的规则由独立 native oracle 验证；此处专门验证完整投影缓存键闭包。
+    // 旧 TS 不具备四集合接口，因此只对新增场景跳过旧评分 oracle，仍逐字段比较冷/热与无缓存。
+    for (const field of ['popularFoodTags', 'popularHateFoodTags', 'popularBeverageTags', 'popularHateBeverageTags']) {
+      scenario(`full-${field}`, value => { value.runtime[field] = [field.includes('Beverage') ? '水果' : '鲜']; }, false,
+        { withoutOracle: true, different: true, prepare: value => Object.assign(value.runtime, {
+          popularityTagsAvailable: true, popularFoodTags: [], popularHateFoodTags: [], popularBeverageTags: [], popularHateBeverageTags: [],
+        }) });
+    }
     scenario('excluded-ingredient', value => { value.preferences.recommendationExclusions.excludedIngredientIds = [2]; }, false, { different: true });
     // 规范配置默认每种料理只保留1个变体；改为2才是真实的显示/主方案投影依赖变化。
     scenario('variant-limit', value => { value.preferences.recipeVariantLimitPerBase = 2; }, false);

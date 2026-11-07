@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MystiaStewardCompanion.Business.Application;
@@ -27,7 +28,8 @@ internal sealed partial class LocalApiServer
     {
         public string IntentJson = "";
         public long Sequence, Version = -1, ExpiresAt;
-        public JsonObject? Result, SourceContext;
+        public ReadOnlyMemory<byte>? Result;
+        public JsonObject? SourceContext;
         public string? Error;
         public string SourceSnapshotSignature = "", SourceCatalogJson = "";
     }
@@ -59,14 +61,15 @@ internal sealed partial class LocalApiServer
     /// 更新/撤销共享同一严格递增序列：即使网络逆序，旧更新也不能越过 null 撤销重新登记。
     /// 过期或被淘汰的会话不允许由更新重建，客户端只能显式重新打开空会话。
     /// </summary>
-    private string UpdateBusinessPageSession(string request, HttpRequestData requestData)
+    private SegmentedJsonBody UpdateBusinessPageSessionBody(string request, HttpRequestData requestData)
     {
         var (clientId, _) = ReadRequiredClientIdentity(request);
         (string SessionId, long Sequence, JsonObject? Intent) update;
         try { update = BusinessProtocol.ParsePageSessionUpdate(HttpRequestReader.ReadRequiredJsonBody(requestData)); }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or JsonException)
         { throw new CompanionDeviceAuthorityException(400, exception.Message); }
-        JsonObject? result, sourceContext;
+        ReadOnlyMemory<byte>? result;
+        JsonObject? sourceContext;
         string sourceSignature, sourceCatalogJson;
         BusinessFrame? frame;
         long version;
@@ -85,7 +88,7 @@ internal sealed partial class LocalApiServer
             {
                 // 保留有限期的序号墓碑，不能删槽后让已在途的旧请求隐式复活。
                 session.Query = null;
-                return J.Object(("ok", true), ("protocolVersion", BusinessProtocol.Version), ("cancelled", true)).ToJsonString();
+                return SegmentedJsonBody.FromString(J.Object(("ok", true), ("protocolVersion", BusinessProtocol.Version), ("cancelled", true)).ToJsonString());
             }
             var json = update.Intent.ToJsonString();
             if (session.Query == null || session.Query.IntentJson != json)
@@ -99,12 +102,19 @@ internal sealed partial class LocalApiServer
         var sameContext = BusinessDisplayContext.Matches(sourceContext, ReadBusinessSourceContext(sourceCatalogJson));
         var current = sameContext && result != null && version == Interlocked.Read(ref _businessInputVersion)
             && frame != null && IsBusinessFrameCurrent(frame);
-        return J.Object(("protocolVersion", BusinessProtocol.Version), ("isCurrent", current),
+        var metadata = J.Object(("protocolVersion", BusinessProtocol.Version), ("isCurrent", current),
             ("pending", !current && queryError == null && businessError == null), ("error", queryError ?? businessError),
-            ("result", sameContext ? result : null), ("inputVersion", version.ToString(CultureInfo.InvariantCulture)),
+            ("inputVersion", version.ToString(CultureInfo.InvariantCulture)),
             ("sourceContext", sameContext ? sourceContext : null),
             ("sourceSnapshotSignature", sameContext ? sourceSignature : "")).ToJsonString();
+        // 页面大结果同样直接转发；轮询只重算来源与过期标志，不再深复制或编码推荐树。
+        return new(Encoding.UTF8.GetBytes(metadata[..^1] + ",\"result\":"),
+            sameContext && result.HasValue ? result.Value : Encoding.UTF8.GetBytes("null"), Encoding.UTF8.GetBytes("}"));
     }
+
+    // 隔离测试使用完整文本观察协议；真实路由始终调用分段传输入口。
+    private string UpdateBusinessPageSession(string request, HttpRequestData requestData)
+        => UpdateBusinessPageSessionBody(request, requestData).ToJsonString();
 
     /// <summary>TTL 只清理页面计算；不修改设备在线状态、共享配置、自动化租约或其它设备槽位。</summary>
     private void PrunePageSessionsLocked(long now)
@@ -129,19 +139,35 @@ internal sealed partial class LocalApiServer
             query = session?.Query;
         }
         if (query == null || session == null || !IsBusinessFrameCurrent(frame)) return;
-        JsonObject? result = null; string? error = null;
-        try { result = BusinessQueries.EvaluatePage(JsonNode.Parse(query.IntentJson)!.AsObject(), frame.Snapshot,
-            frame.Data, frame.Preferences, frame.Favorites, frame.CustomRecipes, _businessCandidateCache); }
-        catch (Exception exception) { error = exception.GetBaseException().Message; }
+        ReadOnlyMemory<byte>? result = null; string? error = null;
+        Exception? failure = null;
+        try
+        {
+            var completed = BusinessWorker.EvaluatePageAsync(WorkerComponentsFor(frame), frame.SnapshotJson,
+                query.IntentJson, frame.Version, _businessStop.Token).GetAwaiter().GetResult();
+            result = completed.DisplayJson;
+            ObserveWorkerDiagnostics(completed);
+        }
+        catch (Exception exception)
+        {
+            error = exception.GetBaseException().Message;
+            failure = exception;
+        }
         lock (_businessLock)
         {
             PrunePageSessionsLocked(PageQueryNow);
             // 纯计算已开始时不强制中断领域算法；撤销/切条件/过期后必须丢弃该次结果，不能重新发布。
             if (!IsBusinessFrameCurrent(frame) || !_businessPageSessions.TryGetValue(session.Id, out var current)
-                || !ReferenceEquals(session, current) || !ReferenceEquals(query, current.Query)) return;
-            query.Result = result; query.Error = error; query.Version = frame.Version; query.Sequence = ++_businessQuerySequence;
-            query.SourceContext = frame.SourceContext; query.SourceSnapshotSignature = frame.SnapshotSignature;
-            query.SourceCatalogJson = frame.CatalogJson;
+                || !ReferenceEquals(session, current) || !ReferenceEquals(query, current.Query)) { }
+            else
+            {
+                query.Result = result; query.Error = error; query.Version = frame.Version; query.Sequence = ++_businessQuerySequence;
+                query.SourceContext = frame.SourceContext; query.SourceSnapshotSignature = frame.SnapshotSignature;
+                query.SourceCatalogJson = frame.CatalogJson;
+            }
         }
+        // 子进程故障同样撤销本轮尚未提交的命令。已经确认的原生锅次由主线程独立跟踪，
+        // 不因进程重启重做动作；下一轮先重新同步组件、生成当前结果，再恢复自动化。
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 }

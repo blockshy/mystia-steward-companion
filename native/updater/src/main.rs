@@ -1837,6 +1837,12 @@ mod tests {
             fs::write(root.join(file), "另一轮构建").unwrap();
             assert!(validate_staged_package(&root).is_err(), "mixed {file}");
         }
+        // Worker整树由同一份摘要清单管理，不能只检查启动关键文件，也不能作为用户文件保留。
+        reset();
+        fs::write(root.join("worker/unlisted.dll"), "清单外运行依赖").unwrap();
+        assert!(validate_staged_package(&root).is_err());
+        assert!(package_manifest::validate(&root, true).is_err());
+        fs::remove_file(root.join("worker/unlisted.dll")).unwrap();
         reset();
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("package-manifest.json")).unwrap()).unwrap();

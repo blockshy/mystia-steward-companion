@@ -427,6 +427,7 @@ internal static partial class RuntimeOrderPreparationService
     /// <exception cref="InvalidOperationException">目标类型尚未加载时抛出。</exception>
     private static object? GetSingletonInstance(string typeName)
     {
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.reflection.singleton");
         var type = FindType(typeName)
             ?? throw new InvalidOperationException($"{typeName} type is not loaded.");
         return RuntimeReflectionUtility.GetSingletonInstance(type)
@@ -456,9 +457,13 @@ internal static partial class RuntimeOrderPreparationService
     /// </summary>
     private static object? InvokeInstance(object target, string methodName, object?[] args)
     {
-        var method = InvocationMetadata.FindMethod(target.GetType(), methodName,
-            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, args)
-            ?? throw new MissingMethodException(target.GetType().FullName, methodName);
+        MethodInfo? method;
+        // 只分开既有元数据解析与实际调用，不预热方法、不缓存本次参数，也不重复 Invoke。
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.reflection.resolve"))
+            method = InvocationMetadata.FindMethod(target.GetType(), methodName,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, args);
+        if (method == null) throw new MissingMethodException(target.GetType().FullName, methodName);
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.reflection.invoke");
         return method.Invoke(target, args);
     }
 
@@ -470,12 +475,15 @@ internal static partial class RuntimeOrderPreparationService
     /// </remarks>
     private static bool TryInvokeInstance(object target, string methodName, object?[] args)
     {
-        var method = InvocationMetadata.FindMethod(target.GetType(), methodName,
-            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, args);
+        MethodInfo? method;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.reflection.resolve"))
+            method = InvocationMetadata.FindMethod(target.GetType(), methodName,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, args);
         if (method == null) return false;
 
         try
         {
+            using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.reflection.invoke");
             method.Invoke(target, args);
             return true;
         }

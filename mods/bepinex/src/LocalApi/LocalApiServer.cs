@@ -630,7 +630,7 @@ internal sealed partial class LocalApiServer : IDisposable
                         WriteResponse(stream, 200, "OK", OpenBusinessPageSession(request, requestData));
                         break;
                     case "/business/page-session/update":
-                        WriteResponse(stream, 200, "OK", UpdateBusinessPageSession(request, requestData));
+                WriteResponse(stream, 200, "OK", UpdateBusinessPageSessionBody(request, requestData));
                         break;
                     case "/business/automation/retry":
                         WriteResponse(stream, 200, "OK", RetryBusinessAutomation(request, requestData));
@@ -815,7 +815,7 @@ internal sealed partial class LocalApiServer : IDisposable
                     WriteGameMediaImage(stream, query);
                     break;
                 case "/business/status":
-                    WriteResponse(stream, 200, "OK", GetBusinessStatusJson(query));
+                WriteResponse(stream, 200, "OK", GetBusinessStatusBody(query));
                     break;
                 case "/health":
                     WriteResponse(stream, 200, "OK", BuildHealthJson());
@@ -2313,6 +2313,9 @@ internal sealed partial class LocalApiServer : IDisposable
 
     private static void AddAggregateLogEntries(ZipArchive archive, string primaryPath, int maxBytes, int maxLines, List<string> added)
     {
+        // 诊断包由独立 HTTP 请求处理线程生成，可在读取文件前等待已提交日志落盘。
+        // 普通订单和游戏每帧只入队，不能为获得同样的导出一致性而等待磁盘。
+        AggregateModLogService.FlushPending();
         foreach (var path in AggregateModLogService.EnumerateFiles(primaryPath))
         {
             var name = Path.GetFileName(path);
@@ -2358,11 +2361,16 @@ internal sealed partial class LocalApiServer : IDisposable
 
     private static void WriteResponse(NetworkStream stream, int status, string reason, string body)
     {
-        var bodyBytes = Encoding.UTF8.GetBytes(body);
+        WriteResponse(stream, status, reason, SegmentedJsonBody.FromString(body));
+    }
+
+    /// <summary>按已知UTF8长度逐段发送；大推荐正文不在HTTP线程合并或重新编码。</summary>
+    private static void WriteResponse(NetworkStream stream, int status, string reason, SegmentedJsonBody body)
+    {
         var headers = new StringBuilder();
         headers.Append("HTTP/1.1 ").Append(status).Append(' ').Append(reason).Append("\r\n");
         headers.Append("Content-Type: application/json; charset=utf-8\r\n");
-        headers.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
+        headers.Append("Content-Length: ").Append(body.Length).Append("\r\n");
         headers.Append("Cache-Control: no-store\r\n");
         headers.Append("Access-Control-Allow-Origin: *\r\n");
         headers.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
@@ -2373,10 +2381,7 @@ internal sealed partial class LocalApiServer : IDisposable
 
         var headerBytes = Encoding.ASCII.GetBytes(headers.ToString());
         stream.Write(headerBytes, 0, headerBytes.Length);
-        if (bodyBytes.Length > 0)
-        {
-            stream.Write(bodyBytes, 0, bodyBytes.Length);
-        }
+        foreach (var segment in body.Segments) stream.Write(segment.Span);
     }
 
     private static void TryWriteErrorResponse(NetworkStream? stream, int status, string reason, string error)

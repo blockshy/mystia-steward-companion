@@ -8,6 +8,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeVisualWorkBudget.cs" Link="RuntimeVisualWorkBudget.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="RuntimePerformanceDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeOrderHighlightService.cs" Link="RuntimeOrderHighlightService.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeInactiveVisualSweep.cs" Link="RuntimeInactiveVisualSweep.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeOrderTraceIdService.cs" Link="RuntimeOrderTraceIdService.cs" />

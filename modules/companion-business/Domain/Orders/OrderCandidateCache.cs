@@ -1,12 +1,14 @@
+using System.IO.Compression;
 using System.Text.Json.Nodes;
+using MystiaStewardCompanion.Business.Domain.Diagnostics;
 using MystiaStewardCompanion.Business.Domain.Recommendation;
 
 namespace MystiaStewardCompanion.Business.Domain.Orders;
 
 /// <summary>
-/// 宿主持有的有界纯计算缓存。候选键保留函数的全部值参数，仅去掉已核实未读取的另一侧点单标签，包含目录、库存、厨具、禁用项、
+/// 宿主持有的有界纯计算缓存。候选键仅规范已核实不影响完整输出的另一侧点单标签、料理侧酒水数量及食材压力等价区间，保留目录、可用库存、厨具、禁用项、
 /// 喜好、点单及特殊材料约束；订单与页面推荐投影另以完整语义输入为键，输出必须排除动态order字段。
-/// 缓存只保存不可变JSON字符串，命中仍返回独立值树，绝不保存或复用旧快照、目标代次和自动化许可。
+/// 缓存只保存不可变JSON字符串或完整料理值图的私有二进制正文；公开命中仍返回独立值树，绝不保存或复用旧快照、目标代次和自动化许可。
 /// </summary>
 public sealed class OrderCandidateCache
 {
@@ -18,10 +20,14 @@ public sealed class OrderCandidateCache
     private long _retainedBytes;
     private long _hits;
     private long _misses;
-    private sealed record Entry(string Key, string Value, long Bytes, bool IsProjection);
+    private long _planPairs, _planVisited, _planPruned, _planMaterialized;
+    private sealed record Entry(string Key, string? Json, byte[]? FoodBytes, bool FoodCompressed, int FoodDecodedLength, long Bytes, bool IsProjection, RecommendationCacheKind Kind);
+    // 小食品值图保留原二进制，避免压缩短数组；这里只影响私有表示，不截断任何候选。
+    private const int FoodCompressionMinimumBytes = 32 * 1024;
 
     /// <summary>
-    /// 默认最多保留32项、32MiB UTF-16正文。最终投影优先于中间候选，同级按最近使用顺序淘汰。
+    /// 默认最多保留32项、32MiB正文：键/普通值按UTF-16，料理值图（含全部索引表）按实际字节计费。
+    /// 最终投影与昂贵的完整料理候选同级保留，其余中间候选先淘汰，同级按最近使用顺序淘汰。
     /// 两级共用原总上限，不为满桌额外扩大内存，也不以缓存命中授予任何执行资格。
     /// </summary>
     public OrderCandidateCache(int maximumEntries = 32, long maximumBytes = 32 * 1024 * 1024)
@@ -33,13 +39,56 @@ public sealed class OrderCandidateCache
     public long RetainedBytes { get { lock (_gate) return _retainedBytes; } }
     public long Hits { get { lock (_gate) return _hits; } }
     public long Misses { get { lock (_gate) return _misses; } }
+    /// <summary>本宿主实际冷计算的累计配对工作量；缓存命中不重复计数。</summary>
+    public long PlanPairs => Interlocked.Read(ref _planPairs);
+    public long PlanVisited => Interlocked.Read(ref _planVisited);
+    public long PlanPruned => Interlocked.Read(ref _planPruned);
+    public long PlanMaterialized => Interlocked.Read(ref _planMaterialized);
 
-    /// <summary>料理候选保留所有相关输入；仅私有键排除不参与料理计算的顶层酒水点单标签。</summary>
+    internal void RecordPlanSearch(long total, long visited, long pruned, long materialized)
+    {
+        Interlocked.Add(ref _planPairs, total); Interlocked.Add(ref _planVisited, visited);
+        Interlocked.Add(ref _planPruned, pruned); Interlocked.Add(ref _planMaterialized, materialized);
+    }
+
+    /// <summary>
+    /// 料理候选只规范已证明等价的私有键；真实搜索参数及完整返回候选不变。冷计算直接
+    /// 移交同次搜索创建的完整独占树，命中才从值图物化，避免完整调用先摘要再重复展开。
+    /// 冷输出不进入缓存条目；即使容量拒绝或另一线程已先存入同键，当前输出仍独立有效。
+    /// </summary>
     public JsonArray Food(JsonObject data, JsonObject demand, JsonObject context, JsonObject? options = null)
     {
         options ??= new JsonObject();
-        var key = Key("food", data, CandidateDemand(demand, "requiredBeverageTag"), context, options);
-        return (JsonArray)Get(key, () => RecommendationEngine.BuildRareFoodCandidates(data, demand, context, options));
+        JsonArray? coldCandidates = null;
+        var values = (FrozenFoodCandidateBatch)Get(FoodKey(data, demand, context, options),
+            () => RecommendationEngine.BuildRareFoodCandidateValuesWithCandidates(data, demand, context, options, out coldCandidates), true);
+        return coldCandidates ?? values.MaterializeAll();
+    }
+
+    /// <summary>
+    /// 内部订单路径借用本次解码的纯值图；缓存本身只持有计费的byte[]。图和搜索视图仅在
+    /// 同步计算中存活，最终输出必须独立物化，不能把完整候选图借给跨帧结果长期持有。
+    /// </summary>
+    internal FrozenFoodCandidateBatch FoodValues(JsonObject data, JsonObject demand, JsonObject context, JsonObject? options = null)
+    {
+        options ??= new JsonObject();
+        return (FrozenFoodCandidateBatch)Get(FoodKey(data, demand, context, options),
+            () => RecommendationEngine.BuildRareFoodCandidateValues(data, demand, context, options), true);
+    }
+
+    /// <summary>
+    /// 完整JSON调用与内部纯值调用共用完全相同的候选键和条目，不能因返回表示不同而
+    /// 重复占用原有32项/32MiB容量；任一路径存入的正文都可供另一路径独立物化。
+    /// </summary>
+    private static string FoodKey(JsonObject data, JsonObject demand, JsonObject context, JsonObject options)
+    {
+        var keyContext = RecommendationJson.Obj(RecommendationJson.Clone(context));
+        // 食品全链不读取酒水数量；食材原数量只进入max(0,5-quantity)资源压力，且不会
+        // 写入recipe/extraIngredients目录节点。可用/排除集合与目录原文仍完整进入键。
+        // 不修改真实context，也不对酒水候选或最终配对的精确酒水库存做任何归一。
+        keyContext.Remove("ownedBeverageQty");
+        OrderRecommendationService.NormalizeProjectionIngredientPressure(keyContext);
+        return Key("food", data, CandidateDemand(demand, "requiredBeverageTag"), keyContext, options);
     }
     /// <summary>酒水候选同样只排除顶层料理点单标签，不排除顾客、特殊目标或任何上下文字段。</summary>
     public JsonArray Beverage(JsonObject data, JsonObject demand, JsonObject context) =>
@@ -64,12 +113,42 @@ public sealed class OrderCandidateCache
     /// 显式拒绝缓存order字段，防止将观察时间、送达状态或旧身份误用为当前事实。
     /// </summary>
     internal JsonObject Recommendation(string sharedInput, JsonObject order, JsonObject? budget, Func<JsonObject> build) =>
-        (JsonObject)Get("recommendation\n" + sharedInput + "\n" + order.ToJsonString() + "\n" + (budget?.ToJsonString() ?? "null"), () =>
+        (JsonObject)Get(RecommendationKey(sharedInput, order, budget), () =>
     {
         var result = build();
         if (result.ContainsKey("order")) throw new InvalidOperationException("纯推荐投影缓存不得保存订单状态。");
         return result;
     });
+
+    private static string RecommendationKey(string sharedInput, JsonObject order, JsonObject? budget)
+    {
+        using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.CandidateKey);
+        return "recommendation\n" + sharedInput + "\n" + order.ToJsonString() + "\n" + (budget?.ToJsonString() ?? "null");
+    }
+
+    /// <summary>
+    /// 普客特殊经营同样缓存最终选择，避免旧稀客/页面投影占满容量后，中间候选每轮被拒绝入缓存。
+    /// 输入只用于纯计算匹配；结果必须已剥离原订单匹配编号，由选择器每次绑定当前订单。
+    /// 与稀客和页面共享原有的32项/32MiB上限及最终投影淘汰等级，不建立独立无界缓存。
+    /// </summary>
+    internal JsonObject NormalSelection(JsonObject input, Func<JsonObject> build) =>
+        (JsonObject)Get(Key("normal-selection", input), () =>
+        {
+            var result = build(); var target = result["target"] as JsonObject;
+            if (result.Count != 2 || !result.ContainsKey("target") || !result.ContainsKey("message")
+                || (result["target"] != null && target == null)
+                || target?.ContainsKey("matchFoodId") == true || target?.ContainsKey("matchBeverageId") == true)
+                throw new InvalidOperationException("纯普客选择缓存只能保存已剥离原订单匹配编号的target和message。");
+            return result;
+        });
+
+    /// <summary>
+    /// 保存特殊经营最终配对所需的料理短名单。它是原有排序/窗口的纯计算结果，与最终目标
+    /// 同级保留，避免每次酒水库存变化都重搜料理。仍共享全缓存总容量，不保留订单身份。
+    /// 调用方必须先按原有条件过滤和稳定排序，不能用此缓存缩小既定搜索窗口。
+    /// </summary>
+    internal JsonArray NormalFoodSelection(JsonObject input, Func<JsonArray> build) =>
+        (JsonArray)Get(Key("normal-food-selection", input), build);
 
     /// <summary>
     /// 缓存只读页面的最终投影，避免命中候选后仍重复执行料理/酒水笛卡尔组合和排序。
@@ -86,49 +165,142 @@ public sealed class OrderCandidateCache
     });
 
     /// <summary>宿主销毁或主动回收时清除缓存；命中计数保留为本实例生命周期的性能诊断。</summary>
-    public void Clear() { lock (_gate) { _entries.Clear(); _lru.Clear(); _retainedBytes = 0; } }
-
-    private static string Key(string operation, params JsonObject[] input) =>
-        operation + "\n" + string.Join("\n", input.Select(value => value.ToJsonString()));
-
-    private JsonNode Get(string key, Func<JsonNode> build)
+    public void Clear()
     {
-        string? json = null;
+        Entry[]? invalidated;
+        lock (_gate)
+        {
+            invalidated = RecommendationDiagnostics.IsEnabled ? _lru.ToArray() : null;
+            _entries.Clear(); _lru.Clear(); _retainedBytes = 0;
+        }
+        if (invalidated != null)
+            foreach (var entry in invalidated) RecommendationDiagnostics.Cache(entry.Kind, RecommendationCacheEvent.Invalidated, entry.Bytes);
+    }
+
+    private static string Key(string operation, params JsonObject[] input)
+    {
+        using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.CandidateKey);
+        return operation + "\n" + string.Join("\n", input.Select(value => value.ToJsonString()));
+    }
+
+    private object Get(string key, Func<object> build, bool completeFood = false)
+    {
+        var kind = completeFood ? RecommendationCacheKind.RareFood
+            : key.StartsWith("recommendation\n", StringComparison.Ordinal) ? RecommendationCacheKind.RareResult
+            : key.StartsWith("normal-selection\n", StringComparison.Ordinal) ? RecommendationCacheKind.NormalResult
+            : key.StartsWith("normal-food-selection\n", StringComparison.Ordinal) ? RecommendationCacheKind.NormalFood
+            : key.StartsWith("page\n", StringComparison.Ordinal) ? RecommendationCacheKind.Page : RecommendationCacheKind.Beverage;
+        Entry? cached = null;
         lock (_gate)
         {
             if (_entries.TryGetValue(key, out var node))
             {
-                _lru.Remove(node); _lru.AddLast(node); _hits++; json = node.Value.Value;
+                _lru.Remove(node); _lru.AddLast(node); _hits++; cached = node.Value;
             }
             else _misses++;
         }
-        if (json != null) return JsonNode.Parse(json)!;
+        RecommendationDiagnostics.Cache(kind, cached == null ? RecommendationCacheEvent.Miss : RecommendationCacheEvent.Hit, cached?.Bytes ?? 0);
+        if (cached != null)
+        {
+            try { return ReadValue(cached); }
+            catch (Exception error) when (completeFood && error is InvalidDataException or EndOfStreamException or FormatException or System.Text.Json.JsonException)
+            {
+                // 正文是同进程私有值，并非外部输入。若检测出损坏，丢弃该份精确条目并用
+                // 当前输入重新求解；不能返回不完整候选，也不能令坏条目永久阻塞订单。
+                lock (_gate)
+                {
+                    if (_entries.TryGetValue(key, out var broken) && ReferenceEquals(broken.Value, cached))
+                    { _entries.Remove(key); _lru.Remove(broken); _retainedBytes -= cached.Bytes; }
+                    _misses++;
+                }
+                RecommendationDiagnostics.Cache(kind, RecommendationCacheEvent.Invalidated, cached.Bytes);
+                RecommendationDiagnostics.Cache(kind, RecommendationCacheEvent.Miss);
+            }
+        }
         // 昂贵搜索不占缓存锁，保证状态查询和其他独立宿主不被计算锁住。
-        var value = build(); json = value.ToJsonString();
-        var bytes = 2L * (key.Length + json.Length);
-        if (bytes > _maximumBytes) return value;
-        var isProjection = key.StartsWith("recommendation\n", StringComparison.Ordinal)
-            || key.StartsWith("page\n", StringComparison.Ordinal);
+        var value = build(); string? json = null; byte[]? foodBytes = null; var foodCompressed = false; var foodDecodedLength = 0;
+        FrozenFoodCandidateBatch? foodValues = null;
+        using (RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.CacheEncode))
+        {
+            if (completeFood)
+            {
+                // 完整候选先冻结成去重的纯值图；配方/材料/条件子树在私有表示中共享，
+                // 数组中的全部候选及其顺序不变。只缓存一种实际字节表示，不保留展开图。
+                foodValues = (FrozenFoodCandidateBatch)value;
+                foodBytes = foodValues.Encode(); foodDecodedLength = foodBytes.Length;
+                if (foodBytes.Length >= FoodCompressionMinimumBytes)
+                {
+                    var compressed = CompressFood(foodBytes);
+                    if (compressed.Length < foodBytes.Length) { foodBytes = compressed; foodCompressed = true; }
+                }
+            }
+            else json = ((JsonNode)value).ToJsonString();
+        }
+        object result = foodValues is null ? value : foodValues;
+        var bytes = 2L * key.Length + (foodBytes?.LongLength ?? 2L * json!.Length);
+        if (bytes > _maximumBytes)
+        { RecommendationDiagnostics.Cache(kind, RecommendationCacheEvent.RejectedCapacity, bytes); return result; }
+        var isProjection = completeFood || key.StartsWith("recommendation\n", StringComparison.Ordinal)
+            || key.StartsWith("page\n", StringComparison.Ordinal)
+            || key.StartsWith("normal-selection\n", StringComparison.Ordinal)
+            || key.StartsWith("normal-food-selection\n", StringComparison.Ordinal);
+        List<Entry>? evicted = null;
+        var admitted = true;
         lock (_gate)
         {
-            if (_entries.ContainsKey(key)) return value;
+            if (_entries.ContainsKey(key)) return result;
             while (_entries.Count >= _maximumEntries || _retainedBytes + bytes > _maximumBytes)
             {
                 // 一桌计算先产生体积较大的候选，再产生最终展示投影。单级 LRU 会让后几桌的
-                // 候选驱逐前几桌投影，下一轮按相同顺序计算时整圈全未命中。优先淘汰可重建
-                // 的中间候选；新的候选绝不能驱逐最终投影，放不下时本次直接返回且不缓存。
-                // 只有新的最终投影确实需要容量，才允许淘汰最久未用的同级投影。
+                // 候选驱逐前几桌投影，下一轮按相同顺序计算时整圈全未命中。优先淘汰便宜
+                // 的中间候选；完整料理压缩后与最终投影同级，防止旧投影满载长期排斥料理。
+                // 普通中间候选不能驱逐这些同级项；总条目和真实正文容量上限始终不变。
                 var oldest = _lru.First;
                 while (oldest != null && oldest.Value.IsProjection) oldest = oldest.Next;
                 if (oldest == null)
                 {
-                    if (!isProjection) return value;
+                    if (!isProjection)
+                    { admitted = false; break; }
                     oldest = _lru.First!;
                 }
                 _entries.Remove(oldest.Value.Key); _lru.Remove(oldest); _retainedBytes -= oldest.Value.Bytes;
+                // 接收器由宿主提供，不能在缓存锁中调用；仅开启诊断时记录此次少量淘汰项。
+                if (RecommendationDiagnostics.IsEnabled) (evicted ??= new List<Entry>()).Add(oldest.Value);
             }
-            _entries.Add(key, _lru.AddLast(new Entry(key, json, bytes, isProjection))); _retainedBytes += bytes;
+            if (admitted)
+            { _entries.Add(key, _lru.AddLast(new Entry(key, json, foodBytes, foodCompressed, foodDecodedLength, bytes, isProjection, kind))); _retainedBytes += bytes; }
         }
-        return value;
+        if (evicted != null)
+            foreach (var entry in evicted) RecommendationDiagnostics.Cache(entry.Kind, RecommendationCacheEvent.Evicted, entry.Bytes);
+        RecommendationDiagnostics.Cache(kind, admitted ? RecommendationCacheEvent.Stored : RecommendationCacheEvent.RejectedCapacity, bytes);
+        return result;
+    }
+
+    /// <summary>压缩字节只在缓存内部持有，从不返回调用方；小于原二进制正文时才采用。</summary>
+    private static byte[] CompressFood(byte[] value)
+    {
+        using var memory = new MemoryStream();
+        using (var gzip = new GZipStream(memory, CompressionLevel.Fastest, true))
+            gzip.Write(value, 0, value.Length);
+        return memory.ToArray();
+    }
+
+
+    /// <summary>
+    /// 解码在锁外完成。完整料理仅还原私有纯值/索引数组，普通投影仍独立解析JSON；
+    /// 不保留免费的展开副本，不复用调用方可变节点。只读缓存不授予动作许可。
+    /// </summary>
+    private static object ReadValue(Entry entry)
+    {
+        using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.CacheDecode);
+        if (entry.FoodBytes == null) return JsonNode.Parse(entry.Json!)!;
+        using var memory = new MemoryStream(entry.FoodBytes, false);
+        if (!entry.FoodCompressed) return FrozenFoodCandidateBatch.Decode(memory, entry.FoodDecodedLength);
+        using var gzip = new GZipStream(memory, CompressionMode.Decompress);
+        // BinaryReader逐字段读取1/4字节，不能直接令每个索引都进入Deflate解压器。
+        // 固定16KiB缓冲只属于本次解码，不进入缓存、不随正文大小增长。Decode仍通过
+        // 同一个buffered流检查精确长度和结尾；预读的尾随字节不会绕过完整性校验。
+        using var buffered = new BufferedStream(gzip, 16 * 1024);
+        return FrozenFoodCandidateBatch.Decode(buffered, entry.FoodDecodedLength);
     }
 }

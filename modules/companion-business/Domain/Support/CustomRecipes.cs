@@ -51,6 +51,7 @@ public static class CustomRecipes
     {
         var data = Object(options["data"]);
         var context = Object(options["context"]);
+        if (!RecommendationEngine.IsPopularityContextAvailable(context)) return new JsonArray();
         var customer = Object(options["customer"]);
         var foodTag = Text(options["requiredFoodTag"]);
         var requiredNodes = Items(options["requiredExtraIngredientIds"]).ToArray();
@@ -113,12 +114,12 @@ public static class CustomRecipes
 
     private static JsonObject BuildCandidate(JsonObject recipe, JsonObject[] extras, JsonObject entry, JsonObject demand, JsonObject context, Dictionary<string, JsonObject> ingredientsByName, bool cookerAvailable)
     {
-        var resolved = RecommendationEngine.ResolveFoodTags(new JsonObject
+        var resolved = RecommendationEngine.ResolveFoodTags(RecommendationEngine.CopyPopularityContext(context, new JsonObject
         {
             ["recipe"] = Clone(recipe), ["extraIngredients"] = Array(extras),
             ["popularFoodTag"] = Clone(context["popularFoodTag"]), ["popularHateFoodTag"] = Clone(context["popularHateFoodTag"]),
             ["famousShopEnabled"] = Bool(context["famousShopEnabled"]), ["tagPriorityRules"] = Clone(context["tagPriorityRules"]),
-        });
+        }));
         var tags = Items(resolved["activeTags"]).Select(v => Text(v)).ToArray();
         var positive = StringSet(demand["customer"]?["positiveTags"]);
         var negative = StringSet(demand["customer"]?["negativeTags"]);

@@ -143,6 +143,8 @@ public sealed class RareCustomer
     public List<string> PositiveTags { get; set; } = new();
     public List<string> NegativeTags { get; set; } = new();
     public List<string> BeverageTags { get; set; } = new();
+    /// <summary>原生 HateBevTag 派生的酒水厌恶；与料理厌恶分开保存，不能默认所有稀客均为空。</summary>
+    public List<string> BeverageNegativeTags { get; set; } = new();
 }
 
 public sealed class MissionRecipePriority
@@ -253,6 +255,12 @@ public sealed class SpecialBusinessContext
     public List<string> WackyKoishiFoodPreferenceTags { get; init; } = new();
     public List<string> WackyKoishiFoodHateTags { get; init; } = new();
     public List<string> WackyKoishiBeveragePreferenceTags { get; init; } = new();
+    /// <summary>当前经营闭包中完整读取的等级到投食分映射；空值不能被价格估值代替。</summary>
+    public Dictionary<int, int> WackyKoishiLevelToDamage { get; init; } = new();
+    /// <summary>线索与计分映射均完整时为真；规则变化或失效会增加修订号。</summary>
+    public bool WackyKoishiRulesAvailable { get; init; }
+    public long WackyKoishiRuleRevision { get; init; }
+    public string WackyKoishiRulesError { get; init; } = "";
     public int? CurrentSpellCount { get; init; }
     public int? TargetSpellCount { get; init; }
     public string RecommendationPolicy { get; init; } = "";
@@ -318,6 +326,12 @@ public sealed class ParsedSaveData
     public Dictionary<int, int> Beverages { get; init; } = new();
     public string? PopularFoodTag { get; init; }
     public string? PopularHateFoodTag { get; init; }
+    /// <summary>四类流行规则已在同一主线程读取中完整取得；false 与真实空集合不同。</summary>
+    public bool PopularityTagsAvailable { get; init; }
+    public IReadOnlyList<string> PopularFoodTags { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> PopularHateFoodTags { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> PopularBeverageTags { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> PopularHateBeverageTags { get; init; } = Array.Empty<string>();
     public bool FamousShopEnabled { get; init; }
 }
 
@@ -346,6 +360,15 @@ public sealed class RecommendationState
     public string PlacedCookerStatus { get; set; } = "";
     public string? PopularFoodTag { get; set; }
     public string? PopularHateFoodTag { get; set; }
+    /// <summary>
+    /// 完整流行规则的来源事实。只有四个原生数组及标签映射均可读时为 true；
+    /// AllAvailable 和读取失败均为 false，不能借库存兜底恢复自动推荐许可。
+    /// </summary>
+    public bool PopularityTagsAvailable { get; set; }
+    public IReadOnlyList<string> PopularFoodTags { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<string> PopularHateFoodTags { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<string> PopularBeverageTags { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<string> PopularHateBeverageTags { get; set; } = Array.Empty<string>();
     public bool FamousShopEnabled { get; set; }
 
     public static RecommendationState AllAvailable(DataRepository repository)
@@ -372,6 +395,12 @@ public sealed class RecommendationState
         {
             PopularFoodTag = save.PopularFoodTag,
             PopularHateFoodTag = save.PopularHateFoodTag,
+            PopularityTagsAvailable = save.PopularityTagsAvailable,
+            // 跨帧只传新的托管只读副本，不引用解析器或运行态数组。
+            PopularFoodTags = Array.AsReadOnly(save.PopularFoodTags.ToArray()),
+            PopularHateFoodTags = Array.AsReadOnly(save.PopularHateFoodTags.ToArray()),
+            PopularBeverageTags = Array.AsReadOnly(save.PopularBeverageTags.ToArray()),
+            PopularHateBeverageTags = Array.AsReadOnly(save.PopularHateBeverageTags.ToArray()),
             FamousShopEnabled = save.FamousShopEnabled,
         };
 

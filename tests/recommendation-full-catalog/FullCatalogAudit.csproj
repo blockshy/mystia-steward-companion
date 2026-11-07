@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 只引用调用者明确指定的已构建程序集，避免基线运行时误加载当前工作树产物。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>10.0</LangVersion>
+    <UseAppHost>false</UseAppHost>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <Target Name="RequireExplicitAssemblyDirectory" BeforeTargets="ResolveReferences"
+          Condition="'$(BusinessAssemblyDirectory)' == ''">
+    <Error Text="必须显式传入 BusinessAssemblyDirectory；不能猜测基线程序集位置。" />
+  </Target>
+  <ItemGroup>
+    <Reference Include="MystiaStewardCompanion.Business" HintPath="$(BusinessAssemblyDirectory)/MystiaStewardCompanion.Business.dll" />
+    <Reference Include="MystiaStewardCompanion.Contracts" HintPath="$(BusinessAssemblyDirectory)/MystiaStewardCompanion.Contracts.dll" />
+  </ItemGroup>
+</Project>

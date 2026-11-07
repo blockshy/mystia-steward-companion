@@ -210,7 +210,7 @@ IncludePrerelease = true
 
 Windows 树必须包含与 EXE 同级的三个小写 VC DLL：`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`，以及 `THIRD-PARTY-NOTICES.txt`。构建从精确锁定的 VS Redist x64 目录补齐并验证签名、实际版本和 SHA-256；打包只读复核，遗漏或与来源不同即失败。独立 updater 静态链接 CRT，打包读取实际 PE 导入，拒绝仍依赖 VC DLL 的产物。详细来源与命令见[本地开发](local-development.md)，许可来源见根 [NOTICE](../NOTICE) 和微软 [2026](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)/[2022](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution) 可分发代码清单。
 
-`pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <绝对SDK路径>` 依次验证参考包、格式与 Pigeon 生成一致性，自动恢复并核验测试运行库，构建真实 HTTP 宿主，运行完整 Flutter 与 Dart 契约测试，构建 Flutter Windows/updater/三个 C# DLL 并事务打包。Android 正式签名另加 `-BuildAndroidApk`；缺少现有正式密钥材料会失败，不生成 debug 签名替代品。
+`pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <绝对SDK路径>` 依次验证参考包、格式与Pigeon生成一致性，恢复并核验测试运行库，发布固定.NET 6.0.36/win-x64自包含Worker，构建真实HTTP与子进程宿主并运行完整Flutter/Dart契约测试，最后构建Flutter Windows、updater及四个根C# DLL并事务打包。打包阶段以最终Mod共享库统一worker内的对应字节，保留完整依赖与许可文件；不裁剪或单文件发布。Android正式签名另加 `-BuildAndroidApk`；缺少现有正式密钥材料会失败，不生成debug签名替代品。
 
 公共 CI 和发布前无密钥验证显式运行 `flutter:verify-unit` 与 `flutter:contracts-unit`；`production-http` 标签测试由受保护 Windows 构建的完整验证执行，私有编译引用由 workflow 恢复，额外测试运行库由构建入口恢复。发布仍要求原有两道环境审批和七个精确资产，不因 Flutter 迁移降低来源校验。
 

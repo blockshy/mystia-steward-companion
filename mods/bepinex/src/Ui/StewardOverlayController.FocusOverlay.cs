@@ -14,6 +14,11 @@ internal sealed partial class StewardOverlayController
     private GameFocusOverlaySourceScope? _gameFocusAppliedSourceScope;
     private string _gameFocusMediaGeneration = "";
     private bool _gameFocusVisible;
+    private readonly GameFocusResourcePreparationGate _gameFocusPreparationGate = new();
+
+    // 由主控制器仅在诊断窗口排出时调用；稳定Update不为诊断分配字符串。
+    private string GetGameFocusPresentationDiagnostics() => _gameFocusOverlay?.PresentationDiagnostics
+        ?? "scope=overlay-lifetime; completed=0; totalFrames=0; maxFrames=0; cancelled=0; state=disabled";
 
     /// <summary>
     /// 每帧只检查不可变引用与场景门槛。文本投影只在快照/计划/设置实际变化时重建，
@@ -34,7 +39,11 @@ internal sealed partial class StewardOverlayController
         var visible = lifecycle.IsActive && snapshot != null && snapshot.NightBusinessGeneration == lifecycle.Generation
             && snapshot.ActiveSceneName == _activeSceneName && snapshot.RuntimeLoaded && _gameMediaService?.IsReady != false;
         var mediaGeneration = _gameMediaService?.Status.Generation ?? "";
-        if (_gameFocusOverlay == null && !visible) return;
+        // 只读现有场景名/运行态事实，不为预热新增游戏对象查找。主菜单也可提前准备，
+        // 覆盖直接特殊挑战；门槛跨一次正常Update，仍不在原生回调中建字库或显示空Canvas。
+        var preparing = _gameFocusPreparationGate.Observe(_activeSceneName, state.Settings.Enabled,
+            _runtimeLoaded, RuntimeSceneReadinessCapture.IzakayaPrepReady);
+        if (_gameFocusOverlay == null && !visible && !preparing) return;
         // 委托只读取现有媒体缓存，渲染器在后台调用；Unity解码由它在主线程限量完成。
         // 永久穿透的面板没有任何输入、拖动保存或自动暂停回调。
         _gameFocusOverlay ??= new RuntimeGameFocusOverlay(
@@ -55,11 +64,13 @@ internal sealed partial class StewardOverlayController
             _gameFocusVisible = visible;
             _gameFocusMediaGeneration = mediaGeneration;
         }
-        _gameFocusOverlay.Tick();
+        if (preparing) _gameFocusOverlay.PrepareResources(state.Settings);
+        _gameFocusOverlay.Tick(); // 绕过准备场景的特殊经营仍由正常Work显示入口完成初始化。
     }
 
     private void DisposeGameFocusOverlay()
     {
+        _gameFocusPreparationGate.Reset();
         _gameFocusOverlay?.Dispose();
         _gameFocusOverlay = null;
         _gameFocusAppliedState = null;

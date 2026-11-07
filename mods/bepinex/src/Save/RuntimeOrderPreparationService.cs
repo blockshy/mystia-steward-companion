@@ -17,6 +17,18 @@ namespace MystiaStewardCompanion.Save;
 /// </remarks>
 internal static partial class RuntimeOrderPreparationService
 {
+    // 三个固定首动作标记只在主线程按经营代次更新，不持有订单/游戏对象。
+    private static long _firstNormalActionGeneration = -1;
+    private static long _firstRareActionGeneration = -1;
+    private static long _firstCollectionGeneration = -1;
+
+    private static RuntimePerformanceDiagnostics.StageScope MeasureFirstAction(ref long observedGeneration, string key)
+    {
+        var generation = RuntimeNightBusinessLifecycle.Generation;
+        if (observedGeneration == generation) return default;
+        observedGeneration = generation;
+        return RuntimePerformanceDiagnostics.MeasureStage(key);
+    }
     private const string DataBaseCoreTypeName = "GameData.Core.Collections.DataBaseCore";
     private const string DataBaseLanguageTypeName = "GameData.CoreLanguage.Collections.DataBaseLanguage";
     private const string IzakayaConfigureTypeName = "GameData.RunTime.NightSceneUtility.IzakayaConfigure";
@@ -202,10 +214,14 @@ internal static partial class RuntimeOrderPreparationService
         if (!automationGate.Allowed) return BuildAutomationGateUnavailableResult(request, "rare", automationGate);
         var sessionGeneration = automationGate.Generation;
 
+        using var firstTiming = MeasureFirstAction(ref _firstRareActionGeneration, "action.first.rarePrepare");
         var traceId = ResolveRequestTraceId(OrderTraceKind.Rare, request);
-        AppendWackyRequestDiagnostic("rare-prepare-start", request, traceId, "rare");
-        AppendYuyukoRequestDiagnostic("rare-prepare-start", request, traceId, "rare");
-        AppendYuumaAutomationDiagnostic("rare-prepare-start", request, traceId, "received");
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.rare.requestLog"))
+        {
+            AppendWackyRequestDiagnostic("rare-prepare-start", request, traceId, "rare");
+            AppendYuyukoRequestDiagnostic("rare-prepare-start", request, traceId, "rare");
+            AppendYuumaAutomationDiagnostic("rare-prepare-start", request, traceId, "received");
+        }
         var result = new OrderPreparationResult
         {
             Order = new OrderPreparationOrder
@@ -261,6 +277,7 @@ internal static partial class RuntimeOrderPreparationService
         RuntimeOrderMatch? runtimeOrderCache = null;
         RuntimeOrderMatch GetRuntimeOrder()
         {
+            using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.rare.lookup");
             runtimeOrderCache ??= yuumaRequest
                 ? FindRuntimeOrder(request, RuntimeOrderLookupPurpose.YuumaSettlement)
                 : FindRuntimeOrder(request);
@@ -450,6 +467,10 @@ internal static partial class RuntimeOrderPreparationService
             }
         }
 
+        if (beverageDeliveredThisRequest && TryFinishAfterCommittedBeverage(
+                request, result, GetRuntimeOrder(), actionTarget, sessionGeneration, normal: false))
+            return result;
+
         if (request.AutoStartCooking)
         {
             result.Automation.Stage = "cooking-start";
@@ -530,7 +551,9 @@ internal static partial class RuntimeOrderPreparationService
                     }
                     else
                     {
-                        var cookingResult = TryStartCooking(
+                        CookingStartResult cookingResult;
+                        using (RuntimePerformanceDiagnostics.MeasureStage("action.rare.cook"))
+                            cookingResult = TryStartCooking(
                             request.RecipeId,
                             request.RecipeName,
                             request.ExtraIngredientIds,
@@ -947,6 +970,7 @@ internal static partial class RuntimeOrderPreparationService
         if (!automationGate.Allowed) return BuildAutomationGateUnavailableResult(request, "normal", automationGate);
         var sessionGeneration = automationGate.Generation;
 
+        using var firstTiming = MeasureFirstAction(ref _firstNormalActionGeneration, "action.first.normalComplete");
         var traceId = ResolveRequestTraceId(OrderTraceKind.Normal, request);
         // 固定阶段只记录原同步调用的真实耗时，不提前读取运行时、不改变动作/日志顺序。
         using (RuntimePerformanceDiagnostics.MeasureStage("action.normal.requestLog"))
@@ -1299,6 +1323,10 @@ internal static partial class RuntimeOrderPreparationService
 
             evaluatedNormalItemCount = deliveredNormalItemCount;
         }
+
+        if (deliveredNormalItemCount > 0 && TryFinishAfterCommittedBeverage(
+                request, result, runtimeOrder, orderAutomationTarget, sessionGeneration, normal: true))
+            return result;
 
         if (foodDeliveryStarted)
         {
@@ -2582,6 +2610,44 @@ internal static partial class RuntimeOrderPreparationService
         ApplyStructuredAutomationOutcome(result);
 
         return result;
+    }
+
+    /// <summary>
+    /// 酒水 setter、确认和原有评价/耐心处理完成之后，才允许尚未开锅的宿主请求退出。
+    /// 不保存 request 或原生引用；下一次由宿主的新快照重新推荐、绑定身份并验证库存/厨具。
+    /// 手工 API、专用结算、已有料理 job、失败或状态不明全部保留原完整路径。
+    /// </summary>
+    private static bool TryFinishAfterCommittedBeverage(OrderPreparationRequest request,
+        OrderPreparationResult result, RuntimeOrderMatch runtimeOrder, CookingCollectionTarget? target,
+        long generation, bool normal)
+    {
+        if (request.IsBusinessInputCurrent == null || !request.AutoStartCooking || target == null
+            || runtimeOrder.Order == null || IsYuumaBossRequest(request) || IsYuyukoBossRequest(request)
+            || RequestsDarkCuisine(request) || result.CompletedOrder) return false;
+        var readable = TryReadOrderServedItem(runtimeOrder.Order, RuntimeDeliveryItemKind.Food, out var food, out _);
+        var inAirReadable = TryReadOrderInAirItem(runtimeOrder.Order, RuntimeDeliveryItemKind.Food, out var inAir, out _);
+        bool hasJob;
+        lock (AutomationCookingJobLock)
+            hasJob = AutomationCookingJobs.Any(job => IsSameCookingOrderIdentity(job.Target, target));
+        if (!AutomationActionYieldPolicy.CanYield(true, request.OrderLifecycleSequence,
+                result.ServedBeverage && result.Steps.Any(step => step.Code == OrderPreparationStepCodes.BeverageDelivered && step.Ok && !step.Skipped),
+                request.AutoStartCooking, false, false, result.Steps.Any(step => !step.Ok && !step.Skipped),
+                hasJob, readable && inAirReadable, food != null || inAir != null)) return false;
+        // 普客原路径按本次送达数量恢复耐心；让帧不能遗漏，也不能留到下一请求重复执行。
+        if (normal && !AddPatientRecoveryStepIfNeeded(result, runtimeOrder, 1))
+        { Finish(result); return true; }
+        if (!EnsureAutomationSessionActive(result, generation, "送酒事务完成并让出当前帧"))
+        { Finish(result); return true; }
+        Finish(result);
+        if (!result.Ok) return true;
+        result.Prepared = false;
+        result.ServedFood = false;
+        result.Automation.Outcome = "waiting";
+        result.Automation.Stage = "cooking-start";
+        result.Automation.ReasonCode = AutomationActionYieldPolicy.ReasonCode;
+        result.Automation.RetryAfterMs = 0;
+        AddSkipped(result, "等待下一帧料理准备", "酒水已确认送达；等待新的订单与库存快照后再验证并开始料理。");
+        return true;
     }
 
     private static void ApplyStructuredAutomationOutcome(OrderPreparationResult result)

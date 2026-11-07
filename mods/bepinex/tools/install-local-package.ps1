@@ -3,7 +3,7 @@
 .SYNOPSIS
 成套安装已构建的本机插件；不带 -Execute 时只读校验，不创建备份或暂存目录。
 .DESCRIPTION
-安装边界仅为 BepInEx/plugins/mystia-steward-companion。完整 Flutter 运行树与三个业务 DLL 成套替换，仅显式白名单附加文件保留；
+安装边界仅为 BepInEx/plugins/mystia-steward-companion。完整 Flutter/Worker 运行树与根部四个 DLL 成套替换，仅显式白名单附加文件保留；
 整个原插件先备份到仓库 temp 独占记录目录。同卷事务目录位于游戏目录同级，避免 BepInEx 扫描到重复 DLL。
 配置、核心、存档及游戏根文件只读记录前后摘要，不修改。任何验证失败都恢复原插件并核验完整原树。
 #>
@@ -29,7 +29,7 @@ $workspaceTemp = Join-Path $repository 'temp'
 $manifestTool = Join-Path $repository 'scripts/package-manifest.mjs'
 $components = @()
 $bundleFiles = @()
-$replacedRootFiles = @('MystiaStewardCompanion.BepInEx.dll', 'MystiaStewardCompanion.Contracts.dll', 'MystiaStewardCompanion.Business.dll', 'mystia-steward-companion-updater.exe', 'package-manifest.json', 'business-bundle.sha256')
+$replacedRootFiles = @('MystiaStewardCompanion.BepInEx.dll', 'MystiaStewardCompanion.Contracts.dll', 'MystiaStewardCompanion.Business.dll', 'MystiaStewardCompanion.Worker.dll', 'mystia-steward-companion-updater.exe', 'package-manifest.json', 'business-bundle.sha256')
 $comparison = [StringComparison]::OrdinalIgnoreCase
 $legacyStatusSource = 'update-status.json'
 $legacyStatusArchive = 'user-data/legacy-update-status.json'
@@ -114,13 +114,13 @@ function Read-Protection {
     }
     return $result
 }
-# 按客户端、更新器及游戏根 EXE 的进程名做保守拒绝；不终止进程，也不声称识别了精确可执行路径。
+# 按客户端、计算进程、更新器及游戏根 EXE 的进程名做保守拒绝；不终止进程，也不声称识别了精确可执行路径。
 # 同名无关进程也会阻止安装，避免在无法确认占用来源时继续替换文件。
 function Assert-ProcessesStopped {
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in @('mystia-steward-companion', 'mystia-steward-companion-updater')) { [void]$names.Add($name) }
+    foreach ($name in @('mystia-steward-companion', 'mystia-steward-companion-updater', 'MystiaStewardCompanion.WorkerHost')) { [void]$names.Add($name) }
     foreach ($file in @(Get-ChildItem -LiteralPath $GameRoot -File -Filter '*.exe')) { [void]$names.Add([IO.Path]::GetFileNameWithoutExtension($file.Name)) }
-    if ($names.Count -lt 3) { throw '游戏根目录没有 EXE，无法确认目标或检查游戏进程。' }
+    if ($names.Count -lt 4) { throw '游戏根目录没有 EXE，无法确认目标或检查游戏进程。' }
     $active = @(Get-Process -ErrorAction Stop | Where-Object { $names.Contains($_.ProcessName) })
     if ($active.Count -gt 0) { throw "游戏、伴随客户端或更新程序仍在运行：$(($active | ForEach-Object { "$($_.ProcessName) PID=$($_.Id)" }) -join '；')" }
 }
@@ -189,7 +189,7 @@ $bundleFiles = $components + @('package-manifest.json')
 $manifestHashes = [ordered]@{}
 foreach ($file in $manifest.files) { $manifestHashes[$file.path] = $file.sha256 }
 foreach ($prefix in $PreserveRelativePaths) {
-    if ($prefix -match '[\\:]|(^|/)\.\.?(/|$)' -or $prefix.StartsWith('/') -or $prefix -eq 'companion' -or $prefix.StartsWith('companion/') -or $prefix -in $replacedRootFiles) { throw "附加保留路径无效或覆盖托管命名空间：$prefix" }
+    if ($prefix -match '[\\:]|(^|/)\.\.?(/|$)' -or $prefix.StartsWith('/') -or $prefix -in @('companion','worker') -or $prefix.StartsWith('companion/') -or $prefix.StartsWith('worker/') -or $prefix -in $replacedRootFiles) { throw "附加保留路径无效或覆盖托管命名空间：$prefix" }
 }
 Assert-SameTree $packageOriginal (Read-Tree $PackageRoot) '读取期间安装包'
 $packageHashes = [ordered]@{}
@@ -210,7 +210,8 @@ if ($ArchiveLegacyUpdateStatus) {
     $legacyStatusFingerprint = $original[$legacyStatusSource]
 }
 foreach ($relative in $original.Keys) {
-    if ($relative -eq '.' -or $relative -eq 'companion' -or $relative.StartsWith('companion/', [StringComparison]::OrdinalIgnoreCase) -or $relative -in $replacedRootFiles) { continue }
+    if ($relative -eq '.' -or $relative -in @('companion','worker') -or $relative.StartsWith('companion/', [StringComparison]::OrdinalIgnoreCase) -or
+        $relative.StartsWith('worker/', [StringComparison]::OrdinalIgnoreCase) -or $relative -in $replacedRootFiles) { continue }
     if ($legacyStatusFingerprint -and $relative -ceq $legacyStatusSource) { continue }
     if (-not (Is-Preserved $relative)) { throw "原插件包含未授权保留的附加路径，请只读审查后显式加入 PreserveRelativePaths：$relative" }
     if ($relative -in $bundleFiles) { throw "附加文件与新版载荷冲突：$relative" }

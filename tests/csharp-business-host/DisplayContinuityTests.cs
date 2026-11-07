@@ -109,19 +109,35 @@ internal static class DisplayContinuityTests
             }
             foreach (var field in new[] { "active", "challengeTypeAvailable", "challengeType", "phase", "foodTargetTags",
                 "beverageTargetTags", "requiredExtraIngredientIds", "yuumaFoodTargetRevision", "wackyKoishiShieldBroken",
-                "wackyKoishiFoodPreferenceTags", "wackyKoishiFoodHateTags", "wackyKoishiBeveragePreferenceTags" })
+                "wackyKoishiFoodPreferenceTags", "wackyKoishiFoodHateTags", "wackyKoishiBeveragePreferenceTags",
+                "wackyKoishiRulesAvailable", "wackyKoishiRuleRevision", "wackyKoishiLevelToDamage" })
             {
                 var changed = J.Obj(J.Clone(snapshot));
                 var special = J.Obj(changed["specialBusiness"]);
                 special[field] = field.EndsWith("Tags", StringComparison.Ordinal) ? new JsonArray("different")
                     : field == "requiredExtraIngredientIds" ? new JsonArray(99)
                     : field == "yuumaFoodTargetRevision" ? JsonValue.Create(2)
+                    : field == "wackyKoishiRuleRevision" ? JsonValue.Create(2)
+                    : field == "wackyKoishiLevelToDamage" ? new JsonObject { ["1"] = 3 }
                     : field == "challengeTypeAvailable" ? JsonValue.Create(false)
-                    : field is "active" or "wackyKoishiShieldBroken" ? JsonValue.Create(true) : JsonValue.Create("different");
+                    : field is "active" or "wackyKoishiShieldBroken" or "wackyKoishiRulesAvailable" ? JsonValue.Create(true) : JsonValue.Create("different");
                 host.Publish(changed, catalog);
                 Check(host.Query(client, normalIntent)["result"] == null, "特殊经营语义变化未清除旧展示：" + field);
             }
             var changedCatalog = J.Obj(J.Clone(catalog)); changedCatalog["status"] = "different-catalog";
+            // 动态流行规则是评分来源；即使订单、库存及场景完全相同，也不能保留另一组规则的结果。
+            foreach (var field in new[] { "popularityTagsAvailable", "popularFoodTags", "popularHateFoodTags",
+                         "popularBeverageTags", "popularHateBeverageTags" })
+            {
+                var changed = J.Obj(J.Clone(snapshot));
+                var state = J.Obj(changed["recommendationState"]);
+                state["popularityTagsAvailable"] = true;
+                state[field] = field == "popularityTagsAvailable" ? JsonValue.Create(false) : new JsonArray("different");
+                changed["recommendationState"] = J.Clone(state);
+                host.Publish(changed, catalog);
+                Check(host.Query(client, normalIntent)["result"] == null && host.Status()["recommendations"] == null,
+                    "动态流行规则变化未撤回旧展示：" + field);
+            }
             host.Publish(snapshot, changedCatalog);
             Check(host.Query(client, normalIntent)["result"] == null && host.Status()["recommendations"] == null,
                 "目录先于快照签名变化时也必须清空旧展示。");

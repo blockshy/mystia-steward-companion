@@ -16,7 +16,8 @@
 
   <ItemGroup>
     <Compile Remove="tools/**/*.cs" />
-    <!-- 业务程序集与游戏适配程序集独立构建，发布时仅携带这两项明确的项目依赖。 -->
+    <!-- Mod保留业务协调器和契约，Worker库只实现私有管道及进程生存期，不在游戏内运行推荐。 -->
+    <ProjectReference Include="../../modules/companion-worker/MystiaStewardCompanion.Worker.csproj" />
     <ProjectReference Include="../../modules/companion-business/MystiaStewardCompanion.Business.csproj" />
     <ProjectReference Include="../../modules/companion-contracts/MystiaStewardCompanion.Contracts.csproj" />
   </ItemGroup>

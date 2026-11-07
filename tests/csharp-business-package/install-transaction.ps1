@@ -9,11 +9,11 @@ $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $temp = Join-Path $repository 'temp'
 $fixture = Join-Path $temp ('csharp-install-test-' + [Guid]::NewGuid().ToString('N'))
 $installer = Join-Path $repository 'mods/bepinex/tools/install-local-package.ps1'
-$components = @('MystiaStewardCompanion.BepInEx.dll', 'MystiaStewardCompanion.Contracts.dll', 'MystiaStewardCompanion.Business.dll',
-    'companion/mystia-steward-companion.exe', 'mystia-steward-companion-updater.exe', 'companion/flutter_windows.dll', 'companion/data/icudtl.dat', 'companion/plugin.dll',
-    'companion/msvcp140.dll', 'companion/vcruntime140.dll', 'companion/vcruntime140_1.dll',
-    'companion/data/app.so', 'companion/data/flutter_assets/AssetManifest.bin', 'companion/data/flutter_assets/FontManifest.json',
-    'companion/data/flutter_assets/NOTICES.Z', 'companion/THIRD-PARTY-NOTICES.txt')
+# 人工安装包与真实清单共用必需集合，再加非关键依赖验证整个worker命名空间成套替换。
+$module = ([Uri](Join-Path $repository 'scripts/package-manifest.mjs')).AbsoluteUri
+$components = @(& node --input-type=module -e "import {requiredFiles} from '$module'; console.log(JSON.stringify(requiredFiles));" | ConvertFrom-Json)
+if ($LASTEXITCODE -ne 0) { throw '读取安装包必需清单失败。' }
+$components += @('companion/plugin.dll', 'worker/System.Text.Json.dll')
 $checks = 0
 function Check([bool]$Condition, [string]$Message) { $script:checks++; if (-not $Condition) { throw $Message } }
 function Write-Fixture([string]$Path, [string]$Value) {
@@ -39,6 +39,8 @@ function Build-Game([string]$Name) {
     foreach ($relative in @('fixture-game.exe', 'GameAssembly.dll', 'UnityPlayer.dll', 'doorstop_config.ini',
         'BepInEx/core/BepInEx.Core.dll', 'BepInEx/config/MystiaStewardCompanion.cfg', 'BepInEx/config/MystiaStewardCompanion/favorites.json',
         'BepInEx/plugins/other-plugin/keep.dll', 'BepInEx/plugins/mystia-steward-companion/MystiaStewardCompanion.BepInEx.dll',
+        'BepInEx/plugins/mystia-steward-companion/MystiaStewardCompanion.Worker.dll',
+        'BepInEx/plugins/mystia-steward-companion/worker/retired-component.dll',
         'BepInEx/plugins/mystia-steward-companion/companion/mystia-steward-companion.exe',
         'BepInEx/plugins/mystia-steward-companion/mystia-steward-companion-updater.exe',
         'BepInEx/plugins/mystia-steward-companion/user-data/update-status.json', 'BepInEx/plugins/mystia-steward-companion/logs/note.txt')) {
@@ -67,6 +69,7 @@ foreach ($relative in $components + @('package-manifest.json')) {
 }
 Check ([IO.File]::ReadAllText((Join-Path $plugin 'user-data/update-status.json')) -ceq 'old-BepInEx/plugins/mystia-steward-companion/user-data/update-status.json') 'update-status 未保留。'
 Check ([IO.File]::ReadAllText((Join-Path $plugin 'logs/note.txt')) -ceq 'old-BepInEx/plugins/mystia-steward-companion/logs/note.txt') '原插件额外文件未保留。'
+Check (-not (Test-Path -LiteralPath (Join-Path $plugin 'worker/retired-component.dll'))) '旧Worker受管理文件错误地被当作用户文件保留。'
 Check ((Snapshot (Join-Path $record 'plugin-backup')) -ceq $beforePlugin) '工作区原件备份与完整原插件不一致。'
 Check ((Snapshot $saves) -ceq $saveBefore) '成功安装修改了存档。'
 
@@ -134,6 +137,19 @@ Write-Fixture (Join-Path $tampered 'MystiaStewardCompanion.Business.dll') 'tampe
 $rejected = $false
 try { & $installer -GameRoot $missingGame -PackageRoot $tampered -SaveRoot $saves -RecordRoot (New-Record) | Out-Null } catch { $rejected = $_.Exception.Message -like '*清单*' }
 Check $rejected '组件内容变造没有拒绝。'
+$workerTampered = Build-Package 'package-worker-tampered'
+Write-Fixture (Join-Path $workerTampered 'worker/coreclr.dll') 'tampered-runtime'
+$rejected = $false
+try { & $installer -GameRoot $missingGame -PackageRoot $workerTampered -SaveRoot $saves -RecordRoot (New-Record) | Out-Null } catch { $rejected = $_.Exception.Message -like '*清单*' }
+Check $rejected 'Worker自带运行时变造没有拒绝。'
+$workerMissing = Build-Package 'package-worker-missing'
+Remove-Item -LiteralPath (Join-Path $workerMissing 'worker/MystiaStewardCompanion.WorkerHost.exe')
+$rejected = $false
+try { & $installer -GameRoot $missingGame -PackageRoot $workerMissing -SaveRoot $saves -RecordRoot (New-Record) | Out-Null } catch { $rejected = $_.Exception.Message -like '*清单*' }
+Check $rejected 'Worker启动程序遗漏没有拒绝。'
+$rejected = $false
+try { & $installer -GameRoot $missingGame -PackageRoot $package -SaveRoot $saves -RecordRoot (New-Record) -PreserveRelativePaths @('worker') | Out-Null } catch { $rejected = $_.Exception.Message -like '*保留*' }
+Check $rejected 'Worker运行树被允许成为用户保留白名单。'
 $extra = Build-Package 'package-extra'; Write-Fixture (Join-Path $extra 'unexpected.dll') 'must-not-install'
 $rejected = $false
 try { & $installer -GameRoot $missingGame -PackageRoot $extra -SaveRoot $saves -RecordRoot (New-Record) | Out-Null } catch { $rejected = $_.Exception.Message -like '*清单*' }

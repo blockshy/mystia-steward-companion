@@ -57,15 +57,17 @@ internal sealed class RuntimePerformanceDiagnostics
     public const double WindowSeconds = 5;
     public const double SlowThresholdMs = 8;
     public const double FrameGapSlowThresholdMs = 50;
-    // 真实全扩展窗口已有62个阶段；加入动作和周期刷新子阶段后超过旧64上限。
-    // 保留固定有界容量，避免诊断后半段被截断，同时不允许动态键无限增长。
-    private const int MaximumMetrics = 96;
+    // UI资源创建和自动化动作已继续细分；保留固定192键上限，并显式报告溢出调用，
+    // 避免以后增加静态scope时悄悄丢掉后半段，也不允许动态订单键无限增长。
+    private const int MaximumMetrics = 192;
     private readonly Dictionary<string, Metric> _metrics = new(StringComparer.Ordinal);
+    private long _overflowObservations;
     private double _startedAt = double.NaN;
 
     public void Reset(double now)
     {
         _metrics.Clear();
+        _overflowObservations = 0;
         _startedAt = now;
     }
 
@@ -74,7 +76,7 @@ internal sealed class RuntimePerformanceDiagnostics
         if (string.IsNullOrEmpty(key) || !double.IsFinite(milliseconds) || milliseconds < 0) return;
         if (!_metrics.TryGetValue(key, out var metric))
         {
-            if (_metrics.Count >= MaximumMetrics) return;
+            if (_metrics.Count >= MaximumMetrics) { _overflowObservations++; return; }
             metric = new Metric();
             _metrics.Add(key, metric);
         }
@@ -102,7 +104,8 @@ internal sealed class RuntimePerformanceDiagnostics
         var builder = new StringBuilder();
         builder.Append("marker: MSC-PERF-WINDOW v1\nwindowSeconds: ").Append(Number(seconds))
             .Append("\nslowThresholdMs: ").Append(Number(SlowThresholdMs))
-            .Append("\nframeGapSlowThresholdMs: ").Append(Number(FrameGapSlowThresholdMs));
+            .Append("\nframeGapSlowThresholdMs: ").Append(Number(FrameGapSlowThresholdMs))
+            .Append("\nmetricCapacity: ").Append(MaximumMetrics).Append("; overflowObservations=").Append(_overflowObservations);
         foreach (var item in _metrics.OrderBy(item => item.Key, StringComparer.Ordinal))
         {
             var metric = item.Value;
@@ -113,6 +116,7 @@ internal sealed class RuntimePerformanceDiagnostics
                 .Append("; slow=").Append(metric.SlowCount);
         }
         _metrics.Clear();
+        _overflowObservations = 0;
         report = builder.ToString();
         return true;
     }

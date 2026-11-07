@@ -13,7 +13,10 @@ public static partial class OrderRecommendationService
         var mode = Str(rule["yuyukoProgressEvaluationMode"]);
         if (Bool(rule["preferYuyukoPositiveSpell"]) || mode == "retake-tag-order") return YuyukoEvaluation.NegativeTags(f, required).Length == 0;
         if (mode == "story-level-sum") return true;
-        return (!Bool(rule["requiresHighEvaluation"]) && !Bool(rule["preferKoishiDamage"])) || Count(f, "matchedNegativeTags") == 0;
+        // 恋破防的原生加分只读取料理/酒水等级映射；标签厌恶不参与该回调，不能继续据此排除方案。
+        if (!Bool(rule["requiresHighEvaluation"])) return true;
+        var positive = Strings(f["matchedPositiveTags"]).ToHashSet(StringComparer.Ordinal);
+        return !Strings(f["matchedNegativeTags"]).Any(tag => tag != required && !positive.Contains(tag));
     }
     /// <summary>强制和禁止加料均按精确材料编号验证；损坏或重复的规则编号不能被当作空规则放行。</summary>
     private static bool ExtrasAllowed(JsonObject f, JsonObject rule)
@@ -32,7 +35,7 @@ public static partial class OrderRecommendationService
     private static IEnumerable<JsonObject> FilterPlans(JsonObject[] plans, JsonObject rule)
     {
         if (Str(rule["blockingReason"]).Length > 0) return Enumerable.Empty<JsonObject>();
-        if (Str(Obj(rule["foodTarget"])["enforcement"]) != "require" && Count(rule, "requiredExtraIngredientIds") == 0 && Count(rule, "forbiddenExtraIngredientIds") == 0 && !Bool(rule["requiresBaseOrderMatch"]) && !Bool(rule["requiresHighEvaluation"])) return plans;
+        if (Str(Obj(rule["foodTarget"])["enforcement"]) != "require" && Count(rule, "requiredExtraIngredientIds") == 0 && Count(rule, "forbiddenExtraIngredientIds") == 0 && !Bool(rule["requiresBaseOrderMatch"]) && !Bool(rule["requiresHighEvaluation"]) && !Bool(rule["koishiShieldRule"])) return plans;
         return plans.Where(p => SafePlan(p, rule));
     }
     /// <summary>
@@ -45,15 +48,34 @@ public static partial class OrderRecommendationService
         var target = Obj(rule["foodTarget"]);
         if (Str(target["enforcement"]) == "require" && !SpecialBusinessRules.MatchesFoodTarget(f["activeTags"], target) || !ExtrasAllowed(f, rule)) return false;
         if (Bool(rule["requiresBaseOrderMatch"]) && (!Bool(f["meetsRequiredFood"]) || !Bool(b["meetsRequiredBeverage"]))) return false;
+        if (Bool(rule["koishiShieldRule"]) && !KoishiEvaluation.IsShieldPair(f, b, rule)) return false;
+        if (Bool(rule["preferKoishiDamage"]) && !KoishiEvaluation.TryReadFeedScore(rule["koishiLevelToDamage"],
+            Obj(f["recipe"])["level"], Obj(b["beverage"])["level"], out _)) return false;
         var mode = Str(rule["yuyukoProgressEvaluationMode"]);
         if (mode != "none") return YuyukoEvaluation.IsProgressPlan(p, mode);
         if (Bool(rule["preferYuyukoPositiveSpell"])) return YuyukoEvaluation.IsPositiveSpellPlan(p);
         if (!Bool(rule["requiresHighEvaluation"])) return true;
-        var preferences = Count(f, "matchedPositiveTags") + Count(b, "matchedTags");
-        return Count(f, "matchedNegativeTags") == 0 && preferences >= Num(rule["highEvaluationMinPreferenceMatches"]) && preferences + (Bool(f["meetsRequiredFood"]) ? 1 : 0) + (Bool(b["meetsRequiredBeverage"]) ? 1 : 0) >= 4;
+        var evaluation = NativeEvaluation.EvaluateCandidatePair(f, b, p["demand"]);
+        return evaluation.NegativeCount == 0 && evaluation.ExtraPreferenceScore >= Num(rule["highEvaluationMinPreferenceMatches"]) && evaluation.EvaluationScore >= 4;
+    }
+
+    /// <summary>轻量执行资格与公共 JSON 入口共用同样规则；不为筛选临时建立完整方案值树。</summary>
+    private static bool SafePlanValue(RecommendationEngine.RarePlanValue p, JsonObject rule)
+    {
+        if (p.IsBlocked || Str(rule["blockingReason"]).Length > 0 || Bool(rule["preferKoishiDamage"]) && !p.SpecialKnown) return false;
+        var f = p.Food; var b = p.Beverage; var target = Obj(rule["foodTarget"]);
+        if (Str(target["enforcement"]) == "require" && !SpecialBusinessRules.MatchesFoodTarget(f["activeTags"], target) || !ExtrasAllowed(f, rule)) return false;
+        if (Bool(rule["requiresBaseOrderMatch"]) && p.Evaluation.BaseDemandScore != 2) return false;
+        if (Bool(rule["koishiShieldRule"]) && !KoishiEvaluation.IsShieldPair(f, b, rule)) return false;
+        var mode = Str(rule["yuyukoProgressEvaluationMode"]);
+        if (mode == "story-level-sum") return p.Evaluation.BaseDemandScore == 2 && YuyukoEvaluation.StoryScore(YuyukoEvaluation.LevelSum(f, b)) is >= 3 and <= 4;
+        if (mode == "retake-tag-order") return p.Evaluation.BaseDemandScore == 2 && p.Evaluation.NegativeCount == 0 && p.Evaluation.EvaluationScore >= 3;
+        if (Bool(rule["preferYuyukoPositiveSpell"])) return p.Evaluation.BaseDemandScore == 2 && p.Evaluation.NegativeCount == 0 && p.Evaluation.EvaluationScore >= 4;
+        return !Bool(rule["requiresHighEvaluation"]) || p.Evaluation.NegativeCount == 0
+            && p.Evaluation.ExtraPreferenceScore >= Num(rule["highEvaluationMinPreferenceMatches"]) && p.Evaluation.EvaluationScore >= 4;
     }
     private static string IngredientLabel(double id) => id == 5002 ? "噗噗呦果" : id == 5005 ? "辣椒水" : $"#{Key(id)}";
-    private static JsonObject AddReasons(JsonObject plan, JsonObject rule, JsonObject sort)
+    private static JsonObject AddReasons(JsonObject plan, JsonObject rule, JsonObject sort, JsonObject? planning = null)
     {
         // 私有调用方传入本轮刚生成的独立方案，可直接补充解释；不是外部输入或候选缓存值。
         // 避免为一两条解释再次复制料理、酒水、材料和所有条件。
@@ -65,7 +87,7 @@ public static partial class OrderRecommendationService
             else if (Str(target["enforcement"]) != "none") reason = Str(target["match"]) == "all" ? $"特殊经营目标：同时满足 {string.Join("、", Strings(target["tags"]))}" : $"特殊经营目标：满足 {string.Join("、", Strings(target["tags"]))} 中至少一个";
             else if (mode != "none") reason = YuyukoEvaluation.ProgressReason(p, mode);
             else if (Bool(rule["preferYuyukoPositiveSpell"])) reason = YuyukoEvaluation.PositiveReason(p);
-            else if (Bool(rule["preferKoishiDamage"])) reason = KoishiEvaluation.PlanReason(p);
+            else if (Bool(rule["preferKoishiDamage"])) reason = KoishiEvaluation.PlanReason(p, planning);
             if (reason.Length > 0) p["reasons"] = Array(new[] { reason }.Concat(Strings(p["reasons"]).Where(x => x != reason)));
         }
         if (RecommendationEngine.IsMissionRecipeExecutionPlan(p, sort)) p["reasons"] = Array(new[] { "任务料理置顶" }.Concat(Strings(p["reasons"]).Where(x => x != "任务料理置顶")));
@@ -144,7 +166,16 @@ public static partial class OrderRecommendationService
     private static double PinRank(JsonObject c, JsonObject sort, bool food)
     {
         double rank = 0; var kind = food ? "recipe" : "beverage"; var matches = Count(c, food ? "matchedPositiveTags" : "matchedTags"); var stock = Num(c["ownedQuantity"]) == -1 ? 99 : Math.Min(Num(c["ownedQuantity"]), 99);
-        if (Bool(sort["specialPreferDamageLevel"])) rank = Math.Max(rank, food && Count(c, "matchedNegativeTags") > 0 ? 0 : 10000 + matches * 1000 + Field(c, kind, "level") * 100 - Math.Min(Field(c, kind, "price"), 999) + (food ? -Math.Ceiling(Num(c["resourcePressure"]) * 10) - Count(c, "extraIngredients") : stock));
+        if (Bool(sort["specialPreferDamageLevel"]))
+        {
+            // 破防后的候选预选也必须使用真实等级映射，否则喜好很多但投食分低的变体
+            // 会在 96/48 截断前挤走高分候选。重复查同级得到两倍贡献，只用于单侧预选；
+            // 最终配对仍以料理、酒水各自等级精确查表并执行完整预算规划。
+            var level = Obj(c[kind])["level"];
+            if (KoishiEvaluation.TryReadFeedScore(sort["specialKoishiLevelToDamage"], level, level, out var doubled))
+                rank = Math.Max(rank, 10000 + doubled * 50000 + Field(c, kind, "level") * 100
+                    - Math.Min(Field(c, kind, "price"), 999) + (food ? -Math.Ceiling(Num(c["resourcePressure"]) * 10) - Count(c, "extraIngredients") : stock));
+        }
         if (Bool(sort["specialPreferYuyukoPositiveSpell"])) rank = Math.Max(rank, YuyukoRank(c, sort, food, "retake-tag-order"));
         if (sort["specialYuyukoProgressEvaluationMode"] != null) rank = Math.Max(rank, YuyukoRank(c, sort, food, Str(sort["specialYuyukoProgressEvaluationMode"])));
         if (food && Bool(c["customRecipePinned"])) rank = Math.Max(rank, 40);

@@ -119,6 +119,13 @@ internal sealed partial class StewardOverlayController
     private readonly RuntimePerformanceDiagnostics _performanceDiagnostics = new();
     private readonly RuntimeUpdateGapSampler _updateGapSampler = new();
     private readonly RuntimeFrameStallDiagnostics _frameStallDiagnostics = new();
+    private readonly RuntimeGcPauseDiagnostics _gcPauseDiagnostics = new();
+    // 只保存托管刷新票据；送酒成功后下一 Update 重采库存和订单，不跨帧保留原生 wrapper。
+    private readonly RuntimeCommittedActionRefresh _committedActionRefresh = new();
+    private long _runtimeUpdateSequence;
+    private long _committedRefreshAttemptFrame = -1;
+    private long _rareContextReadRevision;
+    private long _normalContextReadRevision;
     private bool _performanceDiagnosticsEnabled;
     private LocalApiSnapshotDirtyDomain _localApiSnapshotDirtyDomains = LocalApiSnapshotDirtyDomain.None;
     private readonly Dictionary<string, double> _performanceMs = new(StringComparer.Ordinal);
@@ -291,6 +298,7 @@ internal sealed partial class StewardOverlayController
             _performanceDiagnostics.Reset(Time.realtimeSinceStartup);
             _updateGapSampler.Reset();
             _frameStallDiagnostics.Reset();
+            _gcPauseDiagnostics.Reset();
             _snapshotDiagnosticGate.Reset();
         }
         var started = BeginDiagnosticStage();
@@ -299,10 +307,17 @@ internal sealed partial class StewardOverlayController
         {
             // 只读取现成会话状态与 CLR 计数。GC 差值属于整个 CLR 进程，不能当成
             // Unity 原生 GC 或此 Mod 独占的停顿证据，也不能因此触发强制回收。
+            var gcInfoStarted = BeginDiagnosticStage();
+            var gc0 = GC.CollectionCount(0); var gc1 = GC.CollectionCount(1); var gc2 = GC.CollectionCount(2);
+            // 计数变化才读取最近已完成GC；该collection暂停不等于当前帧暂停，也非管家独占。
+            var gcPause = _gcPauseDiagnostics.Observe(gc0, gc1, gc2);
             _frameStallDiagnostics.BeginFrame(started, Stopwatch.Frequency, _activeSceneName,
                 RuntimeNightBusinessLifecycle.Snapshot.Generation, _runtimeLoaded && Time.timeScale > 0f,
-                GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2));
+                gc0, gc1, gc2, gcPause, _gcPauseDiagnostics.Capability);
+            // BeginFrame后才登记，GC探测成本属于当前Update，不能错误归入刚结束的上一帧。
+            EndDiagnosticStage("diagnostics.gcInfo", gcInfoStarted);
         }
+        RuntimeVisualWorkBudget.BeginFrame();
         try
         {
             UpdateCore();
@@ -339,6 +354,7 @@ internal sealed partial class StewardOverlayController
     private void UpdateCore()
     {
         if (_disposed || _config == null) return;
+        _runtimeUpdateSequence++;
         var phaseStarted = BeginDiagnosticStage();
         ProcessNightBusinessLifecycleChange();
         ProcessRareGuestParticipationStateChange();
@@ -364,6 +380,9 @@ internal sealed partial class StewardOverlayController
         phaseStarted = BeginDiagnosticStage();
         RefreshOnRuntimeSceneReadinessChange();
         EndDiagnosticStage("main.sceneReadiness", phaseStarted);
+        // 已提交动作的事实刷新优先于下一条命令；独立于普通 AutoRefresh 开关。
+        // 若读取失败仍保留门禁，已提交料理任务继续走原 ProcessAutomationCookingJobs。
+        ProcessCommittedActionRefresh();
         phaseStarted = BeginDiagnosticStage();
         ProcessPendingInventoryEdits();
         ProcessPendingInventoryBulkEdits();
@@ -390,8 +409,13 @@ internal sealed partial class StewardOverlayController
         FlushPendingLocalApiSnapshot();
         if (!_config.AutoRefreshRuntime.Value || Time.realtimeSinceStartup < _nextAutoRefreshAt) return;
         _nextAutoRefreshAt = Time.realtimeSinceStartup + Math.Max(1f, _config.AutoRefreshSeconds.Value);
-        RefreshBusinessContext(false);
-        RefreshRuntimeState(false);
+        // 同一 Update 刚执行过完整提交后重采时，不再走普通周期重复读一遍。
+        // 失败由专用票据限频重试，不用这条周期路径偷偷解除事实门禁。
+        if (_committedRefreshAttemptFrame != _runtimeUpdateSequence)
+        {
+            RefreshBusinessContext(false);
+            RefreshRuntimeState(false);
+        }
         FlushPendingLocalApiSnapshot();
     }
 
@@ -399,6 +423,8 @@ internal sealed partial class StewardOverlayController
     {
         var lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
         if (lifecycle.Version == _lastNightBusinessLifecycleVersion) return;
+
+        if (!lifecycle.IsActive) _committedActionRefresh.Reset();
 
         _lastNightBusinessLifecycleVersion = lifecycle.Version;
         if (lifecycle.Phase == NightBusinessLifecyclePhase.Inactive) return;
@@ -551,14 +577,16 @@ internal sealed partial class StewardOverlayController
         if (_specialOrderRefreshPending && now >= _nextSpecialOrderRefreshAt)
         {
             _specialOrderRefreshPending = false;
-            RefreshBusinessContext(false, force: true);
+            using (RuntimePerformanceDiagnostics.MeasureStage("capture.changed.rare"))
+                RefreshBusinessContext(false, force: true);
             return;
         }
 
         if (_normalOrderRefreshPending && now >= _nextNormalOrderCaptureRefreshAt)
         {
             _normalOrderRefreshPending = false;
-            RefreshNormalBusinessContext(force: true);
+            using (RuntimePerformanceDiagnostics.MeasureStage("capture.changed.normal"))
+                RefreshNormalBusinessContext(force: true);
             MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.NormalBusiness, "normal order capture changed");
         }
     }
@@ -769,6 +797,7 @@ internal sealed partial class StewardOverlayController
         if (_disposed) return;
 
         _disposed = true;
+        RuntimeVisualWorkBudget.Reset();
         DisposeGameFocusOverlay();
         RuntimePerformanceDiagnostics.ClearStageRecorder(this);
         _gameMediaService?.Dispose();
@@ -901,10 +930,17 @@ internal sealed partial class StewardOverlayController
     /// 本方法读取库存、解锁料理、流行 Tag、厨具和日间状态，并将配置覆盖项应用到推荐状态。
     /// 读取失败时不会清空已加载状态，除非当前场景明确不再允许使用旧运行时数据。
     /// </remarks>
-    private void RefreshRuntimeState(bool manual)
+    private void RefreshRuntimeState(bool manual) => TryRefreshRuntimeState(manual);
+
+    /// <summary>
+    /// 返回值只证明本次实际读取成功，不能由仍保留的 _state/_runtimeLoaded 推断。
+    /// 失败时旧数据仍可展示，但 InventoryReadReady 必须撤销；提交后事实门禁不会据此恢复。
+    /// </summary>
+    private bool TryRefreshRuntimeState(bool manual)
     {
-        if (_repository == null || _config == null) return;
-        if (ShouldGateNightBusinessRuntime()) return;
+        _lastRuntimeReadUtc = DateTime.MinValue;
+        if (_repository == null || _config == null) return false;
+        if (ShouldGateNightBusinessRuntime()) return false;
 
         var stopwatch = Stopwatch.StartNew();
         try
@@ -925,7 +961,7 @@ internal sealed partial class StewardOverlayController
                     _status = sceneWaitReason;
                 }
 
-                return;
+                return false;
             }
 
             if (RuntimeReflectionRecommendationStateProvider.CanReadRuntimeState(out var runtimeReason))
@@ -934,7 +970,7 @@ internal sealed partial class StewardOverlayController
                 if (!catalogRefresh.IsReady)
                 {
                     SetRuntimeCatalogWaitingState(catalogRefresh);
-                    return;
+                    return false;
                 }
 
                 RefreshMissionPresentations();
@@ -967,7 +1003,7 @@ internal sealed partial class StewardOverlayController
                 _status = manual || sourceChanged
                     ? L($"已读取游戏实时数据：{sourceLabel}", $"Live game data loaded: {sourceLabel}")
                     : L($"游戏实时数据已刷新：{sourceLabel}", $"Live game data refreshed: {sourceLabel}");
-                return;
+                return true;
             }
 
             ClearLoadedRuntime(manual
@@ -1007,6 +1043,7 @@ internal sealed partial class StewardOverlayController
             RecordPerformance("refresh.runtime", stopwatch.Elapsed);
             MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.Runtime | LocalApiSnapshotDirtyDomain.RuntimeData, "runtime refreshed");
         }
+        return false;
     }
 
     /// <summary>
@@ -1066,6 +1103,8 @@ internal sealed partial class StewardOverlayController
                 _runtimeMappedGuestSnapshot,
                 _runtimeStaticDataSnapshot);
             _businessContext = Measure("business.rare.total", provider.LoadContext);
+            _rareContextReadRevision++;
+            RecordOrderArrivals(_businessContext);
             // 完成上一单会立即刷新此集合，而HTTP快照有独立发布节流。调度身份必须在
             // 同一读取边界对齐，避免下一帧拿“新订单集合 + 旧参与队列”误拒绝后续订单。
             // 只对刚读取的托管数据做幂等对账，不增加Unity读取、不放宽完整性或人工暂停规则。
@@ -1262,6 +1301,7 @@ internal sealed partial class StewardOverlayController
                 NightBusinessLifecyclePhase = lifecycle.Phase.ToString(),
                 RuntimeNightBusinessLifecycleStatus = RuntimeNightBusinessLifecycle.Status,
                 NightBusinessAutomationAllowed = automationGate.Allowed,
+                OrderActionFactsReady = !_committedActionRefresh.IsPending,
                 NightBusinessAutomationBlockReason = automationGate.BlockReason,
                 RuntimeNightBusinessAutomationStatus = automationGate.Status,
                 CapturedAtUtc = DateTime.UtcNow,
@@ -1282,7 +1322,7 @@ internal sealed partial class StewardOverlayController
                         publishedState,
                         // 目录/场景就绪并不证明库存读取成功。只有当前发布的正是实际
                         // 读取状态，且最近读取没有失败，才允许库存页使用其中的数量。
-                        // AllAvailable 仅供经营候选展示，不能使合成99成为可写库存事实。
+                        // AllAvailable 仅保留目录展示事实，不能使合成99成为可写库存或完整评分规则。
                         inventoryReadReady: ReferenceEquals(publishedState, _state)
                             && _runtimeLoaded
                             && _lastRuntimeReadUtc != DateTime.MinValue
@@ -1552,6 +1592,7 @@ internal sealed partial class StewardOverlayController
         AppendValue(builder, snapshot.NightBusinessLifecyclePhase);
         AppendValue(builder, snapshot.RuntimeNightBusinessLifecycleStatus);
         AppendValue(builder, snapshot.NightBusinessAutomationAllowed);
+        AppendValue(builder, snapshot.OrderActionFactsReady);
         AppendValue(builder, snapshot.NightBusinessAutomationBlockReason);
         AppendValue(builder, snapshot.RuntimeNightBusinessAutomationStatus);
         AppendValue(builder, snapshot.ActiveSceneName);
@@ -1697,6 +1738,16 @@ internal sealed partial class StewardOverlayController
         AppendValue(builder, snapshot.PlacedCookerStatus);
         AppendValue(builder, snapshot.PopularFoodTag);
         AppendValue(builder, snapshot.PopularHateFoodTag);
+        // 完整规则可能只改变第二个标签或酒水侧；旧的两个标量无法代表这些评分变化。
+        AppendValue(builder, snapshot.PopularityTagsAvailable);
+        foreach (var tags in new[] { snapshot.PopularFoodTags, snapshot.PopularHateFoodTags,
+                     snapshot.PopularBeverageTags, snapshot.PopularHateBeverageTags })
+        {
+            var values = tags.Distinct(StringComparer.Ordinal).ToArray();
+            // 长度分隔各集合，避免同名标签从喜爱移到厌恶后仍得到相同串联签名。
+            AppendValue(builder, values.Length);
+            AppendStrings(builder, values);
+        }
         AppendValue(builder, snapshot.FamousShopEnabled);
     }
 
@@ -1812,6 +1863,13 @@ internal sealed partial class StewardOverlayController
         AppendStrings(builder, context.WackyKoishiFoodPreferenceTags);
         AppendStrings(builder, context.WackyKoishiFoodHateTags);
         AppendStrings(builder, context.WackyKoishiBeveragePreferenceTags);
+        // 评分规则属于真实快照语义。即使订单和HUD进度不变，映射失效也必须促使客户端
+        // 获取新快照并撤销旧方案；数量前缀与固定等级顺序避免集合边界或枚举顺序歧义。
+        AppendValue(builder, context.WackyKoishiRulesAvailable);
+        AppendValue(builder, context.WackyKoishiRuleRevision);
+        AppendValue(builder, context.WackyKoishiLevelToDamage.Count);
+        AppendIntDictionary(builder, context.WackyKoishiLevelToDamage);
+        AppendValue(builder, context.WackyKoishiRulesError);
         AppendValue(builder, context.CurrentSpellCount);
         AppendValue(builder, context.TargetSpellCount);
         AppendValue(builder, context.RecommendationPolicy);
@@ -2035,6 +2093,8 @@ internal sealed partial class StewardOverlayController
                         $"rareOrders: {_businessContext?.Orders.Count ?? -1}",
                         $"support: runtimeLoaded={_runtimeLoaded}; runtimeAvailable={gate.RuntimeAvailable}; automationAllowed={gate.Allowed}; reason={gate.BlockReason}",
                         $"uiTargets: {RuntimeUiPinningService.Status}",
+                        // 这是本面板实例累计的呈现等待帧数；只在窗口落盘时格式化，不冒充CPU耗时或窗口增量。
+                        $"focusPresentation: {GetGameFocusPresentationDiagnostics()}",
                         "scope: Mod main-thread stages only; nested stages must not be summed; not game FPS"));
             }
             // 与阶段窗口独立使用 Stopwatch 时基；保留八条最慢入口间隔及前一帧数据，
@@ -2294,6 +2354,8 @@ internal sealed partial class StewardOverlayController
         {
             var service = new RuntimeNormalOrderSnapshotService(repository);
             _normalBusinessContext = Measure("business.normal.total", service.Load);
+            _normalContextReadRevision++;
+            RecordOrderArrivals(_normalBusinessContext);
             RecordPerformanceEntries("business.normal.", service.PerformanceMs);
             _normalBusinessContextCaptureVersion = captureVersion;
             _nextNormalBusinessRefreshAt = Time.realtimeSinceStartup + NormalBusinessSnapshotCacheSeconds;
@@ -3131,6 +3193,7 @@ internal sealed partial class StewardOverlayController
         try { result = RuntimeOrderPreparationService.Prepare(request); }
         finally { EndDiagnosticStage("action.rare.prepare", started); }
         if (!IsNightBusinessSessionCurrent(sessionGeneration)) return result;
+        ScheduleCommittedActionRefresh(request, result, sessionGeneration, normal: false);
         _status = result.Ok
             ? L("已准备下一笔稀客订单。", "Next rare-customer order prepared.")
             : L($"准备下一笔稀客订单未完成：{result.Error}", $"Preparing next rare-customer order did not finish: {result.Error}");
@@ -3193,6 +3256,13 @@ internal sealed partial class StewardOverlayController
             return false;
         }
 
+        if (_committedActionRefresh.IsPending)
+        {
+            reasonCode = RuntimeCommittedActionRefresh.PendingReason;
+            reason = "送酒已提交，等待本代订单与库存事实重新读取；尚未执行下一动作。";
+            return false;
+        }
+
         return true;
     }
 
@@ -3235,6 +3305,12 @@ internal sealed partial class StewardOverlayController
         result.Automation.Stage = "runtime";
         result.Automation.ReasonCode = string.IsNullOrWhiteSpace(reasonCode) ? "runtime-unavailable" : reasonCode;
         result.Automation.RetryAfterMs = automationGateInterrupted || lifecycleUnavailable ? 0 : 1000;
+        if (reasonCode == RuntimeCommittedActionRefresh.PendingReason)
+        {
+            // 专用事实等待不算动作失败或开锅成功，不清除已送酒状态，也不重放旧命令。
+            result.Automation.Outcome = "waiting";
+            result.Automation.RetryAfterMs = 250;
+        }
         result.Steps.Add(new OrderPreparationStep
         {
             Code = result.Automation.ReasonCode,
@@ -3288,7 +3364,13 @@ internal sealed partial class StewardOverlayController
             ? L("已处理当前第一笔普客订单。", "First normal-customer order handled.")
             : L($"处理当前第一笔普客订单未完成：{result.Error}", $"Handling first normal-customer order did not finish: {result.Error}");
         started = BeginDiagnosticStage();
-        try { RefreshNormalBusinessContext(force: true); }
+        try
+        {
+            // 让帧回执在下一 Update 与库存一起重采，避免先发布“新送酒+旧库存”的混合快照，
+            // 同时省去这一次随后必被覆盖的即时普客全量读取。其它动作保持原强制刷新语义。
+            if (!ScheduleCommittedActionRefresh(request, result, sessionGeneration, normal: true))
+                RefreshNormalBusinessContext(force: true);
+        }
         finally { EndDiagnosticStage("action.refresh.normal", started); }
         MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.NormalBusiness | LocalApiSnapshotDirtyDomain.Automation, "normal order action completed");
         return result;
@@ -3298,6 +3380,88 @@ internal sealed partial class StewardOverlayController
     {
         var lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
         return lifecycle.IsActive && lifecycle.Generation == generation;
+    }
+
+    /// <summary>
+    /// 回执只能安排下一帧读取。现在就撤销库存“已新鲜读取”标记，避免发布尚未重采的旧数量；
+    /// 旧值仍可供只读展示，真正的执行门禁由 OrderActionFactsReady 和现帧检查共同承担。
+    /// </summary>
+    private bool ScheduleCommittedActionRefresh(OrderPreparationRequest request,
+        OrderPreparationResult result, long generation, bool normal)
+    {
+        if (!_committedActionRefresh.Schedule(generation, _runtimeUpdateSequence, normal, request, result)) return false;
+        _lastRuntimeReadUtc = DateTime.MinValue;
+        MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.Automation | LocalApiSnapshotDirtyDomain.Runtime,
+            "committed action facts pending");
+        return true;
+    }
+
+    /// <summary>
+    /// 将一次真实库存读取和必要的强制订单读取放在同一主线程边界，之后才恢复新增动作。
+    /// 不修改通用五秒缓存策略、不使用旧 _state 的非空性证明成功，也不填造送酒事实。
+    /// 暂时失败每秒最多重试一次；关闭普通自动刷新仍会完成已提交动作的必要观察。
+    /// </summary>
+    private void ProcessCommittedActionRefresh()
+    {
+        var lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
+        if (!_committedActionRefresh.TryBegin(lifecycle.Generation, _runtimeUpdateSequence,
+                Time.realtimeSinceStartup, lifecycle.IsActive, out var batch)) return;
+        _committedRefreshAttemptFrame = _runtimeUpdateSequence;
+        var inventoryRead = false;
+        var normalRead = false;
+        var rareRead = false;
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.refresh.committedFacts");
+        try
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.refresh.inventory"))
+                inventoryRead = TryRefreshRuntimeState(manual: false);
+            if (!inventoryRead || !IsNightBusinessSessionCurrent(batch.Generation)) return;
+            if (batch.Normal)
+            {
+                var before = _normalContextReadRevision;
+                var context = RefreshNormalBusinessContext(force: true);
+                normalRead = _normalContextReadRevision != before && context?.OrdersReadComplete == true
+                    && string.IsNullOrEmpty(context.Error);
+            }
+            if (!IsNightBusinessSessionCurrent(batch.Generation)) return;
+            if (batch.Rare)
+            {
+                var before = _rareContextReadRevision;
+                RefreshBusinessContext(manual: false, force: true);
+                rareRead = _rareContextReadRevision != before && _businessContext?.OrdersReadComplete == true
+                    && string.IsNullOrEmpty(_businessContext.Error);
+            }
+        }
+        finally
+        {
+            lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
+            _committedActionRefresh.Complete(batch, lifecycle.Generation, lifecycle.IsActive,
+                inventoryRead, normalRead, rareRead);
+            MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.Automation | LocalApiSnapshotDirtyDomain.Runtime
+                | LocalApiSnapshotDirtyDomain.RareBusiness | LocalApiSnapshotDirtyDomain.NormalBusiness,
+                "committed action facts sampled");
+        }
+    }
+
+    /// <summary>只使用刚读出的托管订单，不额外查询游戏；诊断身份按种类、代次、生命周期关联。</summary>
+    private void RecordOrderArrivals(NightBusinessContext context)
+    {
+        if (!_performanceDiagnosticsEnabled) return;
+        var timestamp = Stopwatch.GetTimestamp();
+        var generation = RuntimeNightBusinessLifecycle.Generation;
+        foreach (var order in context.Orders)
+            _frameStallDiagnostics.ObserveOrder(timestamp, generation, normal: false,
+                order.OrderLifecycleSequence, order.TraceId);
+    }
+
+    private void RecordOrderArrivals(NormalBusinessContext context)
+    {
+        if (!_performanceDiagnosticsEnabled) return;
+        var timestamp = Stopwatch.GetTimestamp();
+        var generation = RuntimeNightBusinessLifecycle.Generation;
+        foreach (var order in context.Orders)
+            _frameStallDiagnostics.ObserveOrder(timestamp, generation, normal: true,
+                order.OrderLifecycleSequence, order.TraceId);
     }
 
     /// <summary>
@@ -3692,6 +3856,7 @@ internal sealed partial class StewardOverlayController
 
     private void ClearNightBusinessControllerState(string status)
     {
+        _committedActionRefresh.Reset();
         _businessContext = new NightBusinessContext
         {
             Source = status,
@@ -3775,7 +3940,8 @@ internal sealed partial class StewardOverlayController
     /// 取得经营页可用的推荐状态。
     /// </summary>
     /// <remarks>
-    /// 若基础运行时状态暂不可读但夜间订单存在，则构造一次全可用兜底状态，保证订单推荐仍可显示候选。
+    /// 若基础运行时状态暂不可读但夜间订单存在，则构造一次目录兜底供订单展示；
+    /// 兜底没有完整库存及流行规则来源，不能借全可用 ID 恢复自动推荐许可。
     /// </remarks>
     private RecommendationState GetBusinessRecommendationState()
     {
@@ -3819,6 +3985,15 @@ internal sealed partial class StewardOverlayController
             hash = RuntimeCookerSnapshotContentSignature.Append(hash, state);
             hash = (hash * 31) + (state.PopularFoodTag?.GetHashCode() ?? 0);
             hash = (hash * 31) + (state.PopularHateFoodTag?.GetHashCode() ?? 0);
+            // 在运行态去重前纳入完整规则，避免第二个流行标签变化被旧标量签名吞掉。
+            hash = (hash * 31) + (state.PopularityTagsAvailable ? 1 : 0);
+            foreach (var tags in new[] { state.PopularFoodTags, state.PopularHateFoodTags,
+                         state.PopularBeverageTags, state.PopularHateBeverageTags })
+            {
+                var values = tags.Distinct(StringComparer.Ordinal).OrderBy(tag => tag, StringComparer.Ordinal).ToArray();
+                hash = (hash * 31) + values.Length;
+                foreach (var tag in values) hash = (hash * 31) + tag.GetHashCode();
+            }
             hash = (hash * 31) + (state.FamousShopEnabled ? 1 : 0);
             return hash.ToString("X8");
         }
@@ -3852,17 +4027,25 @@ internal sealed partial class StewardOverlayController
         if (_config == null) return;
         if (!string.IsNullOrWhiteSpace(_config.PopularFoodTagOverride.Value))
         {
-            state.PopularFoodTag = _config.PopularFoodTagOverride.Value.Trim();
+            var overrideTag = _config.PopularFoodTagOverride.Value.Trim();
+            state.PopularFoodTag = overrideTag;
+            // 手动覆盖只替换食品喜爱集合；不授予完整采集标志，也不覆盖酒水及厌恶侧。
+            state.PopularFoodTags = Array.AsReadOnly(new[] { overrideTag });
         }
 
         if (!string.IsNullOrWhiteSpace(_config.PopularHateFoodTagOverride.Value))
         {
-            state.PopularHateFoodTag = _config.PopularHateFoodTagOverride.Value.Trim();
+            var overrideTag = _config.PopularHateFoodTagOverride.Value.Trim();
+            state.PopularHateFoodTag = overrideTag;
+            state.PopularHateFoodTags = Array.AsReadOnly(new[] { overrideTag });
         }
 
         if (_config.FamousShopOverride.Value)
         {
             state.FamousShopEnabled = true;
+            // 显式名店覆盖保留旧配置含义；真实完整路径由标签集合驱动，不能只改变展示布尔值。
+            state.PopularFoodTags = Array.AsReadOnly(state.PopularFoodTags.Append("招牌")
+                .Distinct(StringComparer.Ordinal).OrderBy(tag => tag, StringComparer.Ordinal).ToArray());
         }
     }
 

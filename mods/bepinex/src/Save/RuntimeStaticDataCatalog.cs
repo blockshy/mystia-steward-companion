@@ -498,6 +498,15 @@ internal sealed class RuntimeStaticDataCatalog
             var customerBeverageTags = ReadWeightedTagNames(
                 ReadRequiredReferenceArrayMember(guest, "likeBevTag"),
                 beverageTags);
+            // 当前原生 SpecialGuest 的 GetLikeTagWeighted/HateFoodTag/HateBevTag
+            // 会根据流行反应补充标签。只读原始序列会漏掉这些评分项；此处按已核对控制流
+            // 投影托管值，其中酒水厌恶使用 if/else-if，不能把两个分支同时追加。
+            var reaction = ReadRequiredMember(guest, "Reaction");
+            var popularity = RuntimeGuestPreferenceProjection.FromResponses(
+                ReadRequiredMember(reaction, "ToPopLike"), ReadRequiredMember(reaction, "ToPopHate"));
+            positiveTags.AddRange(ReadTagNames(popularity.FoodLikes, foodTags));
+            negativeTags.AddRange(ReadTagNames(popularity.FoodHates, foodTags));
+            var beverageNegativeTags = ReadTagNames(popularity.BeverageHates, beverageTags);
             if (!positiveTags.Any(IsOrderableRareFoodTag) || customerBeverageTags.Count == 0) continue;
             if (!names.TryGetValue(id, out var name) || !IsUsableDisplayName(name))
             {
@@ -512,6 +521,7 @@ internal sealed class RuntimeStaticDataCatalog
                 PositiveTags = positiveTags,
                 NegativeTags = negativeTags,
                 BeverageTags = customerBeverageTags,
+                BeverageNegativeTags = beverageNegativeTags,
             });
         }
 

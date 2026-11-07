@@ -1,4 +1,5 @@
 using MystiaStewardCompanion.Business.Domain.Orders;
+using MystiaStewardCompanion.Business.Domain.Diagnostics;
 using System.Text.Json.Nodes;
 using MystiaStewardCompanion.Business.Domain.Recommendation;
 using MystiaStewardCompanion.Business.Domain.Support;
@@ -18,19 +19,32 @@ public static partial class NormalTargetSelector
     /// 可选缓存由调用方限定生命周期，必须与输入签名规则配套使用，不能跨会话复用旧目标。
     /// </summary>
     public static JsonObject Select(JsonObject args, OrderCandidateCache? cache = null)
+        => Select(new SelectionInput(args), cache);
+
+    /// <summary>
+    /// 订单组合根的内部只读入口。目录、运行时及订单只按引用读取，不能为了参数袋先深复制
+    /// 整个目录；公共JsonObject入口、独立输出及当前订单重绑语义保持不变。
+    /// </summary>
+    internal static JsonObject SelectOrder(OrderRecommendationInput payload, JsonObject order, OrderCandidateCache? cache = null)
+        => Select(new SelectionInput(payload, order), cache);
+
+    private static JsonObject Select(SelectionInput args, OrderCandidateCache? cache)
     {
+        using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.Selection);
         cache ??= new OrderCandidateCache(); var special = args["specialBusiness"]; var s = Obj(special);
         if (special != null && !Bool(s["challengeTypeAvailable"])) return Empty(SpecialBusinessRules.TextOr(Str(s["error"]).Trim(), "特殊经营类型暂时无法读取，自动化目标已暂停。"));
         if (!Bool(s["active"])) return Empty();
+        if (args["runtime"] is JsonObject runtime && !RecommendationEngine.IsPopularityContextAvailable(runtime))
+            return Empty(RecommendationEngine.PopularityUnavailableMessage);
         var challenge = Str(s["challengeType"]);
         if (!SpecialBusinessRules.IsRegistered(challenge)) return Empty($"{SpecialBusinessRules.TextOr(Str(s["displayName"]).Trim(), SpecialBusinessRules.TextOr(challenge, "当前特殊经营"))}尚未适配普客自动化执行目标，当前订单已暂停。");
         if (challenge == SpecialBusinessRules.WackyChallenge) return SelectWacky(args, cache);
-        if (SpecialBusinessRules.IsYuyuko(challenge)) return SelectYuyuko(args, cache);
-        if (challenge == SpecialBusinessRules.YuumaChallenge) return SelectYuuma(args, cache);
+        if (SpecialBusinessRules.IsYuyuko(challenge)) return CachedSelection(cache, args.CacheInput(), Obj(args["order"]), () => SelectYuyuko(args, cache));
+        if (challenge == SpecialBusinessRules.YuumaChallenge) return CachedSelection(cache, args.CacheInput(), Obj(args["order"]), () => SelectYuuma(args, cache));
         return Empty();
     }
     public static JsonObject Empty(string message = "") => Object(("target", null), ("message", message));
-    private static JsonObject? Context(JsonObject args)
+    private static JsonObject? Context(SelectionInput args)
     { if (args["runtime"] is not JsonObject runtime) return null; var data = Obj(args["data"]); var sets = RuntimeRecommendationSupport.BuildRuntimeSets(runtime, data); return sets == null ? null : RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, Obj(args["preferences"]), data); }
     private static JsonObject? Recipe(JsonObject o, JsonObject data) => Objects(data["recipes"]).LastOrDefault(x => Num(x["id"]) == Num(o["foodId"]));
     private static JsonObject? Beverage(JsonObject o, JsonObject data) => Objects(data["beverages"]).FirstOrDefault(x => Num(x["id"]) == Num(o["beverageId"]));
@@ -48,16 +62,32 @@ public static partial class NormalTargetSelector
         ("id", id), ("name", name), ("description", ""), ("dlc", 0), ("places", Array(allPlaces ? AllPlaces : System.Array.Empty<string>())), ("price", new JsonArray(0, 0)), ("enduranceLimit", 1),
         ("positiveTags", Array(food)), ("negativeTags", Array(negative)), ("beverageTags", Array(beverage)), ("collection", false), ("evaluation", new JsonObject()), ("spellCards", Object(("positive", new JsonArray()), ("negative", new JsonArray()))));
     public static JsonObject? ExactCustomer(JsonObject data, double id)
-    { var p = Objects(data["rareCustomerProfiles"]).FirstOrDefault(x => Num(x["id"]) == id); return p == null ? null : Customer(Num(p["id"]), Str(p["name"]), Strings(p["positiveTags"]), Strings(p["negativeTags"]), Strings(p["beverageTags"]), false); }
+    {
+        var profile = Objects(data["rareCustomerProfiles"]).FirstOrDefault(x => Num(x["id"]) == id);
+        return profile == null ? null : CopyBeverageNegativeTags(Customer(Num(profile["id"]), Str(profile["name"]),
+            Strings(profile["positiveTags"]), Strings(profile["negativeTags"]), Strings(profile["beverageTags"]), false), profile);
+    }
     private static JsonObject SyntheticCustomer(JsonObject o, JsonObject data, bool preferRare, JsonNode? fallback)
     {
         var role = Str(o["specialBusinessRole"]).Trim(); var allowRare = role.Length > 0 && role != "wacky-target-order";
         var rare = allowRare && o["guestId"] != null ? Objects(data["rareCustomers"]).FirstOrDefault(x => Num(x["id"]) == Num(o["guestId"])) : null;
-        if (preferRare && rare != null) return rare;
+        // 直接采用完整稀客画像时也交付独立 JSON；特殊需求不得通过修改结果反向污染运行时目录。
+        if (preferRare && rare != null) return Obj(Clone(rare));
         var normal = o["guestId"] == null ? null : Objects(data["normalCustomers"]).FirstOrDefault(x => Num(x["id"]) == Num(o["guestId"]));
-        return Customer(Num(o["guestId"], -1), SpecialBusinessRules.TextOr(Str(o["guestName"]), "普客"),
+        return CopyBeverageNegativeTags(Customer(Num(o["guestId"], -1), SpecialBusinessRules.TextOr(Str(o["guestName"]), "普客"),
             SpecialBusinessRules.NormalizeTags(Strings(o["foodPreferenceTags"]).Concat(Strings(normal?["positiveTags"])).Concat(Strings(rare?["positiveTags"])).Concat(Strings(fallback))),
-            Strings(rare?["negativeTags"]), SpecialBusinessRules.NormalizeTags(Strings(o["beveragePreferenceTags"]).Concat(Strings(normal?["beverageTags"])).Concat(Strings(rare?["beverageTags"]))));
+            Strings(rare?["negativeTags"]), SpecialBusinessRules.NormalizeTags(Strings(o["beveragePreferenceTags"]).Concat(Strings(normal?["beverageTags"])).Concat(Strings(rare?["beverageTags"])))), rare);
+    }
+
+    /// <summary>
+    /// 画像重建必须保留独立的酒水厌恶来源。只在源字段存在时复制，保持旧无字段输入的完整
+    /// JSON 形状；显式空数组/空值原样保留，且结果不能共享输入或其他需求的可变 JSON 节点。
+    /// </summary>
+    private static JsonObject CopyBeverageNegativeTags(JsonObject customer, JsonObject? source)
+    {
+        if (source?.ContainsKey("beverageNegativeTags") == true)
+            customer["beverageNegativeTags"] = Clone(source["beverageNegativeTags"]);
+        return customer;
     }
     /// <summary>
     /// 各取排序后的有限候选进行组合比较，控制特殊经营计算量；结果不是无限候选空间的全局最优证明。
@@ -83,4 +113,29 @@ public static partial class NormalTargetSelector
     private static JsonObject ExactData(JsonObject data, JsonObject recipe, JsonObject beverage)
     { var exact = Obj(Clone(data)); exact["recipes"] = Array(new[] { recipe }); exact["beverages"] = Array(new[] { beverage }); return exact; }
     private static JsonObject WithoutExtras(JsonObject context) { var value = Obj(Clone(context)); value["maxExtraIngredients"] = 0; return value; }
+
+    /// <summary>
+    /// 不可写的内部参数视图，不设置JsonNode.Parent、不缓存输入节点、不跨出本次同步选择。
+    /// 非怪诞旧分支仍按完整参数建立缓存键；公共调用保留未知字段，订单入口生成旧字段顺序。
+    /// </summary>
+    private readonly struct SelectionInput
+    {
+        private readonly JsonObject? _source;
+        private readonly OrderRecommendationInput? _payload;
+        private readonly JsonObject? _order;
+        private readonly JsonNode? _rejected;
+        internal SelectionInput(JsonObject source) { _source = source; _payload = null; _order = null; _rejected = source["rejectedRecipeKeys"]; }
+        internal SelectionInput(OrderRecommendationInput payload, JsonObject order)
+        { _source = null; _payload = payload; _order = order; _rejected = payload["specialBusinessRejectedRecipeKeys"] ?? new JsonArray(); }
+        internal JsonNode? this[string field] => _order == null ? _source![field] : field switch
+        {
+            "order" => _order,
+            "rejectedRecipeKeys" => _rejected,
+            _ => _payload![field],
+        };
+        internal JsonObject CacheInput() => _order == null ? _source! : Object(("order", _order),
+            ("specialBusiness", this["specialBusiness"]), ("runtime", this["runtime"]),
+            ("preferences", this["preferences"]), ("data", this["data"]), ("dataSignature", this["dataSignature"]),
+            ("rejectedRecipeKeys", this["rejectedRecipeKeys"] ?? new JsonArray()));
+    }
 }

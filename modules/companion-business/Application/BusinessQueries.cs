@@ -74,6 +74,14 @@ public static class BusinessQueries
         return targets;
     }
 
+    /// <summary>
+    /// 宿主已物化并冻结输入时使用的同步只读入口，避免每次经营观察都复制完整目录/运行时树。
+    /// 返回视图只能在当前同步编码和求解段内使用；旧BuildOrderPayload继续返回独立可变值树。
+    /// </summary>
+    public static OrderRecommendationInput BuildOrderInput(JsonObject snapshot, JsonObject data, JsonObject preferences,
+        JsonObject favorites, JsonObject customRecipes, JsonArray rejectedRecipeKeys)
+        => new(snapshot, data, preferences, favorites, customRecipes, rejectedRecipeKeys);
+
     public static JsonObject BuildOrderPayload(JsonObject snapshot, JsonObject data, JsonObject preferences,
         JsonObject favorites, JsonObject customRecipes, JsonArray rejectedRecipeKeys)
     {
@@ -120,8 +128,8 @@ public static class BusinessQueries
         if (sets == null) return null;
         return Object(("sets", sets),
             ("rareContext", RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(Obj(runtime), sets, preferences, data)),
-            ("normalContext", Object(("popularFoodTag", runtime?["popularFoodTag"]),
-                ("popularHateFoodTag", runtime?["popularHateFoodTag"]), ("famousShopEnabled", runtime?["famousShopEnabled"]))));
+            ("normalContext", RecommendationEngine.CopyPopularityContext(Obj(runtime), Object(("popularFoodTag", runtime?["popularFoodTag"]),
+                ("popularHateFoodTag", runtime?["popularHateFoodTag"]), ("famousShopEnabled", runtime?["famousShopEnabled"])))));
     }
 
     /// <summary>生成页面纯展示投影；所有高成本配对和排序都位于完整输入缓存内。</summary>
@@ -137,6 +145,7 @@ public static class BusinessQueries
                 ("disabledIngredientIds", sets["unavailableIngredientIds"]), ("popularFoodTag", runtime?["popularFoodTag"]),
                 ("popularHateFoodTag", runtime?["popularHateFoodTag"]), ("famousShopEnabled", runtime?["famousShopEnabled"]),
                 ("tagPriorityRules", data["tagPriorityRules"]));
+            RecommendationEngine.CopyPopularityContext(Obj(runtime), context);
             var options = Object(("data", data), ("place", query["selectedPlace"]), ("context", context));
             return Object(("kind", kind), ("recipes", Array(RecommendationEngine.BuildNormalFoodRecommendations(options).Take(8))),
                 ("beverages", Array(RecommendationEngine.BuildNormalBeverageRecommendations(options).Take(8))));

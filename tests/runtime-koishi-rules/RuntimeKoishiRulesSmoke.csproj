@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <!-- 直接链接生产读取器。受控集合只模拟783公开形状，不加载Unity或创建IL2CPP对象。 -->
+  <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeKoishiRuleReader.cs" Link="RuntimeKoishiRuleReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeConcreteCollectionReader.cs" Link="RuntimeConcreteCollectionReader.cs" />
+  </ItemGroup>
+</Project>

@@ -28,7 +28,7 @@ function reset(){
   assert.equal(path.dirname(root),path.join(repository,'temp'));
   assert.match(path.basename(root),/^package-manifest-test-/u);
   rmSync(root,{recursive:true,force:true});
-  for(const name of [...requiredFiles,'companion/data/empty.asset']){
+  for(const name of [...requiredFiles,'companion/data/empty.asset','worker/System.Text.Json.dll']){
     mkdirSync(path.dirname(path.join(root,name)),{recursive:true});
     writeFileSync(path.join(root,name),name.endsWith('empty.asset')?'':'人工组件:'+name);
   }
@@ -50,6 +50,10 @@ reject('重复JSON字段',()=>{const file=path.join(root,manifestName);writeFile
 reject('大小写重复',()=>edit(m=>{m.files[1]={...m.files[0],path:m.files[0].path.toUpperCase()};}));
 reject('额外DLL',()=>writeFileSync(path.join(root,'extra.dll'),'bad'));
 reject('额外资源',()=>writeFileSync(path.join(root,'companion/data/extra'),'bad'));
+reject('未声明worker依赖',()=>writeFileSync(path.join(root,'worker/unlisted.dll'),'bad'));
+for(const prefix of ['worker','worker/runtime']) {
+  reset();assert.throws(()=>validatePackage(root,{allowPreserved:true,preservePaths:[prefix]}));checks++;
+}
 reject('错误协议',()=>edit(m=>{m.clientProtocolVersion=1;}));
 reject('非整数大小',()=>edit(m=>{m.files[0].size=0.5;}));
 reject('附加字段',()=>edit(m=>{m.extra=true;}));

@@ -7,6 +7,26 @@ using UnityEngine;
 namespace MystiaStewardCompanion.Ui;
 
 /// <summary>
+/// 资源准备只消费控制器已经确认的托管场景事实。先观察一次真实就绪场景，下一次正常
+/// Update才允许准备自有字体，避免在场景切换回调中增加Unity工作；未知/加载场景不放行。
+/// Main是游戏已使用的精确主菜单场景名，可覆盖不经过经营准备页的直接特殊挑战入口。
+/// </summary>
+internal sealed class GameFocusResourcePreparationGate
+{
+    private string _readyScene = "";
+    internal bool Observe(string scene, bool enabled, bool runtimeLoaded, bool prepReady)
+    {
+        var ready = enabled && !string.IsNullOrEmpty(scene) && (prepReady || string.Equals(scene, "Main", StringComparison.Ordinal)
+            || runtimeLoaded && string.Equals(scene, "Day", StringComparison.Ordinal));
+        if (!ready) { Reset(); return false; }
+        if (string.Equals(_readyScene, scene, StringComparison.Ordinal)) return true;
+        _readyScene = scene;
+        return false;
+    }
+    internal void Reset() => _readyScene = "";
+}
+
+/// <summary>
 /// 游戏内的Flutter专注卡片展示层。只消费已冻结的身份、文字、颜色及图片键，不计算候选、不读游戏对象。
 /// 全部节点为Mod自有，永远不创建GraphicRaycaster、不读Input、不更改暂停/焦点/选中对象。
 /// 图像解码、节点布局和销毁均在Unity主线程进行；图像后台读取由独立有界缓存承载。
@@ -17,6 +37,15 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private readonly RuntimeGameFocusImageCache _images;
     private readonly List<CardVisual> _cards = new();
     private readonly List<ImageVisual> _borders = new();
+    // 仅缓存本渲染器独占组件最后成功写入的纯值。采用CLR引用相等，避免Unity重载相等运算
+    // 解引用原生对象；随整棵自有视图销毁清空，不把旧场景对象或失败写入当作有效状态。
+    private readonly Dictionary<object, (int Rgb, float Alpha)> _writtenColors = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<RectTransform, RectState> _writtenRects = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, long> _rowObservedTicks = new(StringComparer.Ordinal);
+    private long _renderTicks, _completedContent, _readyTotalFrames, _readyMaximumFrames, _cancelledContent;
+    // 由控制器只在五秒诊断窗口读取；这里是本实例累计值，不是每窗口新增数量。
+    // ready表示正文/样式完成并可见，图片允许暂用占位；不把等待延迟冒充CPU执行scope。
+    internal string PresentationDiagnostics => $"scope=overlay-lifetime; completed={_completedContent}; totalFrames={_readyTotalFrames}; maxFrames={_readyMaximumFrames}; cancelled={_cancelledContent}; unit=Update-ticks; ready=visible-content-with-image-placeholders";
     private GameFocusOverlaySettings _settings = new();
     private GameFocusOverlayFrame _frame = GameFocusOverlayFrame.Hidden;
     private GameFocusOverlayRect _rect;
@@ -34,6 +63,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private int _screenWidth, _screenHeight;
     private float _nextRetryAt;
     private string _lastFailure = "";
+    private int _initializationStep;
 
     public RuntimeGameFocusOverlay(Func<string, string, byte[]?> readImage, Action<string>? onFailure = null)
     {
@@ -48,12 +78,36 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         var previouslyVisible = ShouldShow;
         var next = settings.Normalize();
         var contentChanged = !SameFrame(_frame, frame);
+        if (contentChanged)
+        {
+            var identities = new HashSet<string>(StringComparer.Ordinal);
+            for (var index = 0; index < Math.Min(64, frame.Rows.Count); index++)
+            {
+                var row = frame.Rows[index]; identities.Add(row.Identity);
+                if (_frame.Generation != frame.Generation || index >= _frame.Rows.Count
+                    || !SameRow(_frame.Rows[index], row)) _rowObservedTicks[row.Identity] = _renderTicks + 1;
+            }
+            foreach (var key in _rowObservedTicks.Keys.Where(key => !identities.Contains(key)).ToArray()) _rowObservedTicks.Remove(key);
+            // 分帧只允许延后新内容的创建，不能继续显示上一身份/上一方案。失效卡片在发布
+            // 当帧立即隐藏；没有变化的卡片继续显示并复用布局，避免整块面板闪烁。
+            for (var index = 0; index < _cards.Count; index++)
+                if (_frame.Generation != frame.Generation || index >= frame.Rows.Count
+                    || !SameRow(_cards[index].Row, frame.Rows[index]))
+                {
+                    var card = _cards[index]; SetVisible(card.Background.Root, false);
+                    if (card.Steps != null || card.ReadyToCount) _cancelledContent++;
+                    card.Steps?.Dispose(); card.Steps = null; card.ReadyToCount = false;
+                }
+        }
         _layoutDirty |= next != _settings || contentChanged;
         _styleDirty |= next != _settings || contentChanged;
         _settings = next; _frame = frame;
         if (!ShouldShow)
         {
-            DestroyVisuals();
+            RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Focus);
+            RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Image);
+            // 经营结束只撤回视图；字体/固定形状属于本控制器，跨经营有界复用。
+            DestroyVisuals(releaseResources: !_settings.Enabled);
             _images.Apply("", Array.Empty<string>());
         }
         else if (contentChanged || !previouslyVisible)
@@ -66,16 +120,46 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private float Scale => _settings.FontSize / 16f;
     private bool Dark => _settings.Theme == "dark";
 
-    /// <summary>稳定帧只核对屏幕尺寸和有界图片作业。无鼠标、键盘、暂停状态、标题提示或交互分支。</summary>
+    /// <summary>
+    /// 仅由真实准备场景就绪后的Unity Update调用。不开面板、不读订单；禁用时不准备资源。
+    /// 原生字体创建仍为不可中断的一次调用，预算只避免和其它重建叠加。
+    /// </summary>
+    internal void PrepareResources(GameFocusOverlaySettings settings)
+    {
+        if (_disposed || !settings.Enabled) return;
+        if (Time.unscaledTime < _nextRetryAt) return;
+        try
+        {
+            if (_initializationStep > 1 && (_font is not UnityEngine.Object liveFont || liveFont == null))
+                DestroyVisuals();
+            while (_initializationStep < 3 && RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus))
+                CreateVisualsStep();
+        }
+        catch (Exception error) { HandleVisualFailure(error); }
+    }
+
+    private void HandleVisualFailure(Exception error)
+    {
+        DestroyVisuals(); _nextRetryAt = Time.unscaledTime + 5f;
+        var reason = error.GetBaseException().Message;
+        if (_lastFailure != reason)
+        { _lastFailure = reason; _failure?.Invoke("游戏内专注显示暂不可用：" + reason); }
+    }
+
+    /// <summary>稳定帧只核对资源、屏幕尺寸和有界图片作业，不读取输入或改变焦点。</summary>
     public void Tick()
     {
+        _renderTicks++;
         if (_disposed || !ShouldShow) return;
         try
         {
-            if (_root == null)
+            if (_initializationStep > 1 && (_font is not UnityEngine.Object liveFont || liveFont == null))
+                DestroyVisuals(); // 外部销毁或原生失效必须重新建字库，不能让旧Text引用伪存活字体。
+            while (_root == null)
             {
                 if (Time.unscaledTime < _nextRetryAt) return;
-                CreateVisuals();
+                if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus)) return;
+                CreateVisualsStep();
             }
             var width = Math.Max(1, Screen.width); var height = Math.Max(1, Screen.height);
             if (_screenWidth != width || _screenHeight != height)
@@ -83,18 +167,27 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
             if (_layoutDirty)
             {
                 _rect = GameFocusOverlayGeometry.Resolve(_settings.Layout, width, height);
-                LayoutVisuals(); _layoutDirty = false;
+                using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.layout"))
+                    _layoutDirty = !LayoutVisuals();
             }
-            if (_styleDirty) { ApplyStyle(); _styleDirty = false; }
+            if (_styleDirty)
+            {
+                using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.style")) ApplyStyle();
+                _styleDirty = false;
+            }
             if (_images.Tick()) RefreshImages();
-            if (_root != null && !_root.activeSelf) _root.SetActive(true);
+            if (_root != null && !_root.activeSelf) SetVisible(_root, true);
+            foreach (var card in _cards)
+            {
+                if (!card.ReadyToCount || !card.Background.Root.activeSelf) continue;
+                var waited = Math.Max(1, _renderTicks - card.PendingSinceTick + 1);
+                _completedContent++; _readyTotalFrames += waited; _readyMaximumFrames = Math.Max(_readyMaximumFrames, waited);
+                card.ReadyToCount = false;
+            }
         }
         catch (Exception error)
         {
-            DestroyVisuals(); _nextRetryAt = Time.unscaledTime + 5f;
-            var reason = error.GetBaseException().Message;
-            if (_lastFailure != reason)
-            { _lastFailure = reason; _failure?.Invoke("游戏内专注显示暂不可用：" + reason); }
+            HandleVisualFailure(error);
         }
     }
 
@@ -108,14 +201,45 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         }
     }
 
-    private void CreateVisuals()
+    /// <summary>
+    /// 初始化分成元数据/字体/固定图形/外壳四个独立帧单元。字体原生创建本身无法中断，但不会再
+    /// 与本帧其它高亮创建及全部卡片布局叠加；只有最终外壳就绪后才可能显示内容。
+    /// </summary>
+    private void CreateVisualsStep()
     {
+        if (_initializationStep == 0)
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.members"))
+                _members ??= UiMembers.Resolve();
+            _initializationStep = 1;
+            return;
+        }
+        if (_initializationStep == 1)
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.font"))
+            {
+                _font = _members!.CreateFont.Invoke(null, new object[] { "Microsoft YaHei", 18 })
+                    ?? throw new InvalidOperationException("中文字体创建失败");
+                // 分帧初始化时，字体先于首个Text创建，普通CLR字段不构成Unity原生组件引用。
+                // 显式保护本组件自有字体，避免场景清理未使用资源时卸载它，导致后续测字宽为零、
+                // 卡片仅剩图标。保护不转移所有权：禁用、失败或销毁仍由DestroyVisuals统一释放。
+                if (_font is not UnityEngine.Object ownedFont || ownedFont == null)
+                    throw new InvalidOperationException("中文字体原生对象不可用");
+                ownedFont.hideFlags = HideFlags.HideAndDontSave;
+            }
+            _initializationStep = 2;
+            return;
+        }
+        if (_initializationStep == 2)
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.shape")) CreateShape();
+            _initializationStep = 3;
+            return;
+        }
+        using var shellScope = RuntimePerformanceDiagnostics.MeasureStage("ui.focus.shell");
         _members ??= UiMembers.Resolve();
-        _font = _members.CreateFont.Invoke(null, new object[] { "Microsoft YaHei", 18 })
-            ?? throw new InvalidOperationException("中文字体创建失败");
-        CreateShape();
         _root = CreateObject("MystiaStewardCompanion.GameFocus", null, _members.Canvas);
-        _root.SetActive(false); UnityEngine.Object.DontDestroyOnLoad(_root);
+        SetVisible(_root, false); UnityEngine.Object.DontDestroyOnLoad(_root);
         var canvas = Component(_root, _members.Canvas);
         _members.SetEnum(canvas, "renderMode", 0);
         _members.Set(canvas, "overrideSorting", true); _members.Set(canvas, "sortingOrder", 32760);
@@ -169,9 +293,9 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         _outline.hideFlags = HideFlags.HideAndDontSave;
     }
 
-    private void LayoutVisuals()
+    private bool LayoutVisuals()
     {
-        if (_panel == null || _viewport == null) return;
+        if (_panel == null || _viewport == null) return false;
         var inset = 8 * Scale;
         var width = Math.Max(1, (float)_rect.Width - 2 * inset);
         var height = Math.Max(1, (float)_rect.Height - 2 * inset);
@@ -181,29 +305,78 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         if (_emptyState != null)
         {
             // 空态与卡片共用固定正文视口，订单进出不改变外壳、边框、透明度或图标缓存代次。
-            _emptyState.Root.SetActive(count == 0);
+            SetVisible(_emptyState.Root, count == 0);
             SetFont(_emptyState, Math.Max(10, (int)Math.Round(_settings.FontSize * .8125f)));
             SetRect(_emptyState.Rect, 0, 0, width, height);
         }
-        while (_cards.Count < count) _cards.Add(CreateCard());
         var y = 0f;
-        for (var index = 0; index < _cards.Count; index++)
-        {
-            var card = _cards[index]; card.Background.Root.SetActive(index < count);
-            if (index >= count) continue;
-            card.Y = y; card.Height = LayoutCard(card, _frame.Rows[index], width);
-            y += card.Height + 8 * Scale;
-        }
-        var offset = Math.Max(0, y - 8 * Scale - height) * _settings.ScrollPercent / 100f;
+        var completed = 0;
         for (var index = 0; index < count; index++)
+        {
+            var row = _frame.Rows[index];
+            var needsLayout = index >= _cards.Count || _cards[index].Steps != null || _cards[index].LayoutWidth != width
+                || _cards[index].LayoutFontSize != _settings.FontSize || !SameRow(_cards[index].Row, row);
+            if (needsLayout)
+            {
+                // 每个步骤只创建/测量一个自有组件组；未完成的整张卡片始终隐藏。
+                // 迭代器只持有不可变展示数据和Mod自有节点，不持有原生订单/场景wrapper。
+                if (index >= _cards.Count)
+                {
+                    if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus)) break;
+                    using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.cardCreate"))
+                        _cards.Add(CreateCard());
+                }
+                var pending = _cards[index];
+                SetVisible(pending.Background.Root, false);
+                if (pending.Steps == null || !SameRow(pending.Row, row)
+                    || pending.PendingWidth != width || pending.PendingFontSize != _settings.FontSize)
+                {
+                    if (pending.Steps != null || pending.ReadyToCount) _cancelledContent++;
+                    pending.PendingSinceTick = !SameRow(pending.Row, row) && _rowObservedTicks.TryGetValue(row.Identity, out var observed)
+                        ? observed : _renderTicks;
+                    pending.ReadyToCount = false;
+                    pending.Steps?.Dispose();
+                    pending.Row = row; pending.PendingWidth = width; pending.PendingFontSize = _settings.FontSize;
+                    pending.Steps = LayoutCardSteps(pending, row, width).GetEnumerator();
+                }
+                while (pending.Steps != null && RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus))
+                {
+                    var started = System.Diagnostics.Stopwatch.GetTimestamp(); var completedSteps = 0;
+                    do
+                    {
+                        using var timing = RuntimePerformanceDiagnostics.MeasureStage("ui.focus.card");
+                        if (!pending.Steps.MoveNext())
+                        {
+                            pending.Steps.Dispose(); pending.Steps = null;
+                            pending.LayoutWidth = width; pending.LayoutFontSize = _settings.FontSize;
+                            pending.ReadyToCount = true;
+                            break;
+                        }
+                        completedSteps++;
+                    } while (RuntimeVisualWorkBudget.CanContinueBatch(started, completedSteps));
+                }
+                if (pending.Steps != null) break;
+            }
+            var card = _cards[index];
+            SetVisible(card.Background.Root, true);
+            card.Y = y;
+            y += card.Height + 8 * Scale;
+            completed++;
+        }
+        // 尚未构建的后续行没有可靠高度，暂不显示，避免借用旧行布局造成内容重叠。
+        // 下一帧重新检查最新frame；被移除的身份不会从旧待办中重新出现。
+        for (var index = completed; index < _cards.Count; index++) SetVisible(_cards[index].Background.Root, false);
+        var offset = Math.Max(0, y - 8 * Scale - height) * _settings.ScrollPercent / 100f;
+        for (var index = 0; index < completed; index++)
             SetRect(_cards[index].Background.Rect, 0, _cards[index].Y - offset, width, _cards[index].Height);
         var border = _settings.BorderWidth;
         SetRect(_borders[0].Rect, 0, 0, (float)_rect.Width, border);
         SetRect(_borders[1].Rect, 0, (float)_rect.Height - border, (float)_rect.Width, border);
         SetRect(_borders[2].Rect, 0, 0, border, (float)_rect.Height);
         SetRect(_borders[3].Rect, (float)_rect.Width - border, 0, border, (float)_rect.Height);
-        foreach (var edge in _borders) edge.Root.SetActive(border > 0);
+        foreach (var edge in _borders) SetVisible(edge.Root, border > 0);
         _styleDirty = true; RefreshImages();
+        return completed == count;
     }
 
     private CardVisual CreateCard()
@@ -216,60 +389,88 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         return new(background, heading, separator);
     }
 
-    private float LayoutCard(CardVisual visual, GameFocusOverlayRow row, float available)
+    /// <summary>卡片分为头像、徽标、标题与逐组逐标签工作；只在全部尺寸可靠后发布。</summary>
+    private IEnumerable<int> LayoutCardSteps(CardVisual visual, GameFocusOverlayRow row, float available)
     {
-        visual.Row = row;
         var padX = 8 * Scale; var padY = 10 * Scale; var gap = 5 * Scale;
-        var width = Math.Max(1, available - 2 * padX);
-        var avatarSize = 28 * Scale;
-        // 限制异常投影最多四张头像；现有常态只有明确的一张头像，不以名称推导额外人物。
+        var width = Math.Max(1, available - 2 * padX); var avatarSize = 28 * Scale;
         var avatars = Math.Max(1, Math.Min(4, row.AvatarKeys.Count));
-        while (visual.Avatars.Count < avatars) visual.Avatars.Add(CreateIcon("GuestAvatar", visual.Background.Root.transform));
-        for (var i = 0; i < visual.Avatars.Count; i++)
+        for (var i = 0; i < Math.Max(avatars, visual.Avatars.Count); i++)
         {
-            var avatar = visual.Avatars[i]; avatar.Root.SetActive(i < avatars);
-            if (i < avatars) { avatar.Key = i < row.AvatarKeys.Count ? row.AvatarKeys[i] : null; PositionIcon(avatar, padX + i * (avatarSize + gap), padY, avatarSize); }
+            var created = i >= visual.Avatars.Count;
+            if (created) visual.Avatars.Add(CreateIcon("GuestAvatar", visual.Background.Root.transform));
+            var avatar = visual.Avatars[i]; SetVisible(avatar.Root, i < avatars);
+            var key = i < row.AvatarKeys.Count ? row.AvatarKeys[i] : null;
+            if (i < avatars)
+            {
+                var changed = created || avatar.Key != key || avatar.Size != avatarSize;
+                avatar.Key = key; PositionIcon(avatar, padX + i * (avatarSize + gap), padY, avatarSize);
+                if (changed) yield return 0;
+            }
         }
-        var avatarWidth = avatars == 0 ? 0 : avatars * (avatarSize + gap);
-        var badgeCount = Math.Min(4, row.Badges.Count);
-        while (visual.Badges.Count < badgeCount) visual.Badges.Add(CreateTag(visual.Background.Root.transform));
-        var badgeWidth = 0f; var badgeHeight = 30 * Scale;
-        for (var i = 0; i < visual.Badges.Count; i++)
+        var badgeCount = Math.Min(4, row.Badges.Count); var badgeWidth = 0f; var badgeHeight = 30 * Scale;
+        for (var i = 0; i < Math.Max(badgeCount, visual.Badges.Count); i++)
         {
-            var badge = visual.Badges[i]; badge.Border.Root.SetActive(i < badgeCount);
-            if (i >= badgeCount) continue;
-            // 标题状态优先保留自然宽度，不按卡片宽度百分比压成两行；姓名使用剩余宽度省略。
-            LayoutTag(badge, row.Badges[i], width);
-            badgeWidth += badge.Width + (i == 0 ? 0 : gap); badgeHeight = Math.Max(badgeHeight, badge.Height);
+            if (i >= visual.Badges.Count) visual.Badges.Add(CreateTag(visual.Background.Root.transform));
+            var badge = visual.Badges[i]; SetVisible(badge.Border.Root, i < badgeCount);
+            if (i < badgeCount)
+            {
+                var changed = LayoutTag(badge, row.Badges[i], width);
+                badgeWidth += badge.Width + (i == 0 ? 0 : gap); badgeHeight = Math.Max(badgeHeight, badge.Height);
+                if (changed) yield return 0;
+            }
         }
-        // 标题与Flutter保持单行省略，不能因长姓名或状态占宽而挤高正文。未知头像也保留同一槽位。
-        var headingWidth = Math.Max(1, width - avatarWidth - (badgeCount == 0 ? 0 : badgeWidth + gap));
-        SetFont(visual.Heading, _settings.FontSize);
-        FitHeading(visual.Heading, row.Heading, headingWidth);
+        var headingWidth = Math.Max(1, width - avatars * (avatarSize + gap) - (badgeCount == 0 ? 0 : badgeWidth + gap));
+        var headingChanged = visual.HeadingSource != row.Heading || visual.HeadingWidth != headingWidth
+            || visual.Heading.FontSize != _settings.FontSize;
+        if (headingChanged)
+        {
+            SetFont(visual.Heading, _settings.FontSize); FitHeading(visual.Heading, row.Heading, headingWidth);
+            visual.HeadingSource = row.Heading; visual.HeadingWidth = headingWidth;
+        }
         var headingHeight = _settings.FontSize * 1.45f;
         var headerHeight = Math.Max(Math.Max(avatarSize, badgeHeight), headingHeight);
-        SetRect(visual.Heading.Rect, padX + avatarWidth, padY + Math.Max(0, (headerHeight - headingHeight) / 2), headingWidth, headingHeight);
+        SetRect(visual.Heading.Rect, padX + avatars * (avatarSize + gap), padY + Math.Max(0, (headerHeight - headingHeight) / 2), headingWidth, headingHeight);
         var badgeX = padX + width - badgeWidth;
         for (var i = 0; i < badgeCount; i++)
         {
-            var badge = visual.Badges[i];
-            SetRect(badge.Border.Rect, badgeX, padY + (headerHeight - badge.Height) / 2, badge.Width, badge.Height);
+            var badge = visual.Badges[i]; SetRect(badge.Border.Rect, badgeX, padY + (headerHeight - badge.Height) / 2, badge.Width, badge.Height);
             badgeX += badge.Width + gap;
         }
-        var groupCount = Math.Min(16, row.Groups.Count);
-        while (visual.Groups.Count < groupCount) visual.Groups.Add(CreateGroup(visual.Background.Root.transform));
-        var y = padY + headerHeight;
-        for (var i = 0; i < visual.Groups.Count; i++)
+        if (headingChanged) yield return 0;
+        var groupCount = Math.Min(16, row.Groups.Count); var y = padY + headerHeight;
+        for (var i = 0; i < Math.Max(groupCount, visual.Groups.Count); i++)
         {
-            var group = visual.Groups[i]; group.Root.SetActive(i < groupCount);
+            var created = i >= visual.Groups.Count;
+            if (created) visual.Groups.Add(CreateGroup(visual.Background.Root.transform));
+            var group = visual.Groups[i]; SetVisible(group.Root, i < groupCount);
+            if (created) yield return 0;
             if (i >= groupCount) continue;
-            y += gap;
-            var h = LayoutGroup(group, row.Groups[i], width);
+            var data = row.Groups[i];
+            // 高频状态变化只重做变化的单元；已完成的标签/分组可在新的不可变行中复用，
+            // 防止卡片尚未完成就因下一次观察更新从头排队而长期无法显示。
+            if (group.PreparedWidth == width && group.PreparedFontSize == _settings.FontSize
+                && group.Data != null && group.Data.Prefix == data.Prefix && group.Data.Tags.SequenceEqual(data.Tags))
+            {
+                y += gap; SetRect(group.Rect, padX, y, width, group.Height); y += group.Height;
+                continue;
+            }
+            var tagWidth = Math.Max(1, width - 24 * Scale - 8 * Scale);
+            var tags = Math.Min(32, data.Tags.Count);
+            for (var j = 0; j < Math.Max(tags, group.Tags.Count); j++)
+            {
+                if (j >= group.Tags.Count) group.Tags.Add(CreateTag(group.Root.transform));
+                var tag = group.Tags[j]; SetVisible(tag.Border.Root, j < tags);
+                if (j < tags && LayoutTag(tag, data.Tags[j], tagWidth)) yield return 0;
+            }
+            // 标签创建/真实测量已分帧完成，此处仅按冻结尺寸定位，不再次调用字体测量。
+            y += gap; var h = LayoutGroup(group, data, width, tagsPrepared: true);
             SetRect(group.Rect, padX, y, width, h); y += h;
+            group.Height = h; group.PreparedWidth = width; group.PreparedFontSize = _settings.FontSize; group.Data = data;
+            yield return 0;
         }
-        var height = y + padY;
-        SetRect(visual.Separator.Rect, padX, height - 1, width, 1);
-        return height;
+        visual.Height = y + padY;
+        SetRect(visual.Separator.Rect, padX, visual.Height - 1, width, 1);
     }
 
     private GroupVisual CreateGroup(Transform parent)
@@ -278,7 +479,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         return new(root, RectOf(root), CreateText("Prefix", root.transform, false));
     }
 
-    private float LayoutGroup(GroupVisual visual, GameFocusOverlayGroup group, float width)
+    private float LayoutGroup(GroupVisual visual, GameFocusOverlayGroup group, float width, bool tagsPrepared = false)
     {
         var prefixWidth = 24 * Scale; var prefixGap = 8 * Scale; var gap = 5 * Scale;
         var tagsWidth = Math.Max(1, width - prefixWidth - prefixGap);
@@ -289,9 +490,9 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         var x = 0f; var y = 0f; var lineHeight = 0f; var firstHeight = 30 * Scale;
         for (var i = 0; i < visual.Tags.Count; i++)
         {
-            var tag = visual.Tags[i]; tag.Border.Root.SetActive(i < count);
+            var tag = visual.Tags[i]; SetVisible(tag.Border.Root, i < count);
             if (i >= count) continue;
-            LayoutTag(tag, group.Tags[i], tagsWidth);
+            if (!tagsPrepared) LayoutTag(tag, group.Tags[i], tagsWidth);
             if (x > 0 && x + tag.Width > tagsWidth + .01f) { y += lineHeight + gap; x = 0; lineHeight = 0; }
             if (i == 0) firstHeight = tag.Height;
             SetRect(tag.Border.Rect, prefixWidth + prefixGap + x, y, tag.Width, tag.Height);
@@ -311,9 +512,10 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         return new(border, fill, CreateText("TagLabel", border.Root.transform, true), CreateIcon("TagIcon", border.Root.transform));
     }
 
-    private void LayoutTag(TagVisual visual, GameFocusOverlayTag tag, float available)
+    private bool LayoutTag(TagVisual visual, GameFocusOverlayTag tag, float available)
     {
-        visual.Tag = tag;
+        if (visual.Tag == tag && visual.PreparedWidth == available && visual.Label.FontSize == TagFontSize) return false;
+        visual.Tag = tag; visual.PreparedWidth = available;
         var padX = 8 * Scale; var padY = 5 * Scale; var iconSize = 20 * Scale; var gap = 5 * Scale;
         var hasIcon = tag.IconKey != null;
         var iconWidth = hasIcon ? iconSize + gap : 0;
@@ -326,8 +528,9 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         visual.Height = Math.Max(iconSize, textHeight) + padY * 2;
         SetRect(visual.Fill.Rect, 1, 1, Math.Max(0, visual.Width - 2), visual.Height - 2);
         SetRect(visual.Label.Rect, padX + iconWidth, padY + Math.Max(0, (iconSize - textHeight) / 2), textWidth, textHeight);
-        visual.Icon.Root.SetActive(hasIcon); visual.Icon.Key = tag.IconKey;
+        SetVisible(visual.Icon.Root, hasIcon); visual.Icon.Key = tag.IconKey;
         if (hasIcon) PositionIcon(visual.Icon, padX, padY, iconSize);
+        return true;
     }
 
     private float MeasureHeight(TextVisual text, float width)
@@ -413,8 +616,14 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private static int ParseColor(string? hex) => hex is { Length: 7 } && hex[0] == '#'
         && int.TryParse(hex[1..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var value)
             ? value : 0x929aa6;
-    private void Colorize(object graphic, int rgb, float alpha) => _members!.Set(graphic, "color",
-        new Color(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, alpha));
+    private void Colorize(object graphic, int rgb, float alpha)
+    {
+        var value = (rgb, alpha);
+        if (_writtenColors.TryGetValue(graphic, out var previous) && previous == value) return;
+        _members!.Set(graphic, "color", new Color(((rgb >> 16) & 255) / 255f,
+            ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, alpha));
+        _writtenColors[graphic] = value;
+    }
 
     private IconVisual CreateIcon(string name, Transform parent)
     {
@@ -444,8 +653,10 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     {
         if (!icon.Root.activeSelf) return;
         var texture = _images.Get(icon.Key);
+        if (texture == null) texture = null; // 原生已销毁的自有图片也必须撤成占位，不能沿用CLR包装。
+        if (icon.ImageBound && ReferenceEquals(icon.BoundTexture, texture) && icon.BoundSize == icon.Size) return;
         _members!.Set(icon.Raw, "texture", texture);
-        icon.ImageRoot.SetActive(texture != null); icon.Fallback.Root.SetActive(texture == null);
+        SetVisible(icon.ImageRoot, texture != null); SetVisible(icon.Fallback.Root, texture == null);
         // 槽位在加载前后完全相同，仅在内部等比缩放PNG，人物头像也不会被拉扁或挤动标签文字。
         var width = icon.Size; var height = icon.Size;
         if (texture != null)
@@ -454,6 +665,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
             width = texture.width * scale; height = texture.height * scale;
         }
         SetRect(icon.ImageRect, (icon.Size - width) / 2, (icon.Size - height) / 2, width, height);
+        icon.BoundTexture = texture; icon.BoundSize = icon.Size; icon.ImageBound = true;
     }
 
     private ImageVisual CreateImage(string name, Transform parent, bool rounded = false)
@@ -480,13 +692,27 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private static object Component(GameObject root, Type type) => RuntimeReflectionUtility.TryCastRuntimeObject(
         root.GetComponent(Il2CppType.From(type)), type.FullName!) ?? throw new InvalidOperationException("无法创建专注组件 " + type.FullName);
     private static RectTransform RectOf(GameObject root) => (RectTransform)Component(root, typeof(RectTransform));
-    private static void SetRect(RectTransform rect, float x, float y, float width, float height)
+    private void SetRect(RectTransform rect, float x, float y, float width, float height)
     {
-        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0, 1);
-        rect.anchoredPosition = new Vector2(x, -y); rect.sizeDelta = new Vector2(Math.Max(0, width), Math.Max(0, height));
+        var next = new RectState(x, -y, Math.Max(0, width), Math.Max(0, height));
+        var known = _writtenRects.TryGetValue(rect, out var previous);
+        if (known && previous == next) return;
+        if (!known) rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0, 1);
+        if (!known || previous.X != next.X || previous.Y != next.Y)
+            rect.anchoredPosition = new Vector2(next.X, next.Y);
+        if (!known || previous.Width != next.Width || previous.Height != next.Height)
+            rect.sizeDelta = new Vector2(next.Width, next.Height);
+        _writtenRects[rect] = next;
     }
-    private void SetFont(TextVisual text, int size) { text.FontSize = size; _members!.Set(text.Component, "fontSize", size); }
-    private void SetText(TextVisual text, string value) { if (text.Value == value) return; text.Value = value; _members!.Set(text.Component, "text", value); }
+    private readonly record struct RectState(float X, float Y, float Width, float Height);
+    private static void SetVisible(GameObject owned, bool visible)
+    { if (owned.activeSelf != visible) owned.SetActive(visible); }
+    private void SetFont(TextVisual text, int size)
+    {
+        if (text.FontSize == size) return;
+        _members!.Set(text.Component, "fontSize", size); text.FontSize = size;
+    }
+    private void SetText(TextVisual text, string value) { if (text.Value == value) return; _members!.Set(text.Component, "text", value); text.Value = value; }
 
     private static bool SameFrame(GameFocusOverlayFrame left, GameFocusOverlayFrame right)
     {
@@ -494,17 +720,34 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         if (left.Visible != right.Visible || left.Generation != right.Generation || left.MediaGeneration != right.MediaGeneration || left.Rows.Count != right.Rows.Count) return false;
         for (var i = 0; i < left.Rows.Count; i++)
         {
-            var a = left.Rows[i]; var b = right.Rows[i];
-            if (a.Identity != b.Identity || a.Heading != b.Heading || a.HighlightHex != b.HighlightHex || !a.AvatarKeys.SequenceEqual(b.AvatarKeys)
-                || !a.Badges.SequenceEqual(b.Badges) || a.Groups.Count != b.Groups.Count) return false;
-            for (var j = 0; j < a.Groups.Count; j++)
-                if (a.Groups[j].Prefix != b.Groups[j].Prefix || !a.Groups[j].Tags.SequenceEqual(b.Groups[j].Tags)) return false;
+            if (!SameRow(left.Rows[i], right.Rows[i])) return false;
         }
         return true;
     }
-    private void DestroyVisuals()
+
+    /// <summary>逐值比较不可变展示行；后台重新投影出相同内容时不依赖集合引用偶然相等。</summary>
+    private static bool SameRow(GameFocusOverlayRow? a, GameFocusOverlayRow b)
     {
-        if (_root != null) { _root.SetActive(false); UnityEngine.Object.Destroy(_root); }
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || a.Identity != b.Identity || a.Heading != b.Heading || a.HighlightHex != b.HighlightHex
+            || !a.AvatarKeys.SequenceEqual(b.AvatarKeys) || !a.Badges.SequenceEqual(b.Badges) || a.Groups.Count != b.Groups.Count) return false;
+        for (var index = 0; index < a.Groups.Count; index++)
+            if (a.Groups[index].Prefix != b.Groups[index].Prefix || !a.Groups[index].Tags.SequenceEqual(b.Groups[index].Tags)) return false;
+        return true;
+    }
+    private void DestroyVisuals(bool releaseResources = true)
+    {
+        if (_root != null) { SetVisible(_root, false); UnityEngine.Object.Destroy(_root); }
+        foreach (var card in _cards)
+        {
+            if (card.Steps != null || card.ReadyToCount) _cancelledContent++;
+            card.Steps?.Dispose();
+        }
+        _writtenRects.Clear(); _writtenColors.Clear();
+        foreach (var key in _rowObservedTicks.Keys.ToArray()) _rowObservedTicks[key] = _renderTicks;
+        _root = null; _panel = null; _viewport = null; _emptyState = null;
+        _cards.Clear(); _borders.Clear();
+        if (!releaseResources) return;
         if (_font is UnityEngine.Object font && font != null) UnityEngine.Object.Destroy(font);
         if (_shape != null) UnityEngine.Object.Destroy(_shape);
         if (_shapeTexture != null) UnityEngine.Object.Destroy(_shapeTexture);
@@ -512,6 +755,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         if (_outlineTexture != null) UnityEngine.Object.Destroy(_outlineTexture);
         _root = null; _panel = null; _viewport = null; _emptyState = null; _font = null; _shape = null; _shapeTexture = null; _outline = null; _outlineTexture = null;
         _cards.Clear(); _borders.Clear();
+        _initializationStep = 0;
     }
     public void Dispose() { if (_disposed) return; _disposed = true; DestroyVisuals(); _images.Dispose(); }
 
@@ -528,18 +772,23 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         { Root = root; Rect = rect; ImageRoot = imageRoot; ImageRect = imageRect; Raw = raw; Fallback = fallback; }
         public readonly GameObject Root, ImageRoot; public readonly RectTransform Rect, ImageRect; public readonly object Raw; public readonly TextVisual Fallback;
         public string? Key; public float Size;
+        public Texture2D? BoundTexture; public float BoundSize; public bool ImageBound;
     }
     private sealed class TagVisual
     {
         public TagVisual(ImageVisual border, ImageVisual fill, TextVisual label, IconVisual icon) { Border = border; Fill = fill; Label = label; Icon = icon; }
         public readonly ImageVisual Border, Fill; public readonly TextVisual Label; public readonly IconVisual Icon;
         public GameFocusOverlayTag? Tag; public float Width, Height;
+        public float PreparedWidth = float.NaN;
     }
     private sealed class GroupVisual
     {
         public GroupVisual(GameObject root, RectTransform rect, TextVisual prefix) { Root = root; Rect = rect; Prefix = prefix; }
         public readonly GameObject Root; public readonly RectTransform Rect; public readonly TextVisual Prefix;
         public readonly List<TagVisual> Tags = new();
+        public GameFocusOverlayGroup? Data;
+        public float PreparedWidth = float.NaN, Height;
+        public int PreparedFontSize;
     }
     private sealed class CardVisual
     {
@@ -547,6 +796,15 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         public readonly ImageVisual Background, Separator; public readonly TextVisual Heading;
         public readonly List<IconVisual> Avatars = new(); public readonly List<TagVisual> Badges = new(); public readonly List<GroupVisual> Groups = new();
         public GameFocusOverlayRow? Row; public float Y, Height;
+        public string? HeadingSource;
+        public float HeadingWidth = float.NaN;
+        public float LayoutWidth = float.NaN;
+        public int LayoutFontSize;
+        public IEnumerator<int>? Steps;
+        public float PendingWidth;
+        public int PendingFontSize;
+        public long PendingSinceTick;
+        public bool ReadyToCount;
     }
     /// <summary>缓存明确的UGUI公开属性元数据；不建立任何输入系统、游戏节点或原生业务方法的反射入口。</summary>
     private sealed class UiMembers

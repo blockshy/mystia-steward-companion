@@ -1,0 +1,21 @@
+<Project>
+  <!-- 隔离HTTP/协调器宿主也启动真实计算进程，不能以测试内直接求解掩盖生产IPC故障。
+       正式发行包另行self-contained发布；测试复用锁定环境的net6运行时，输出完全隔离。 -->
+  <PropertyGroup>
+    <WorkerTestProject>$(MSBuildThisFileDirectory)../apps/companion-worker/MystiaStewardCompanion.WorkerHost.csproj</WorkerTestProject>
+    <WorkerTestOutput>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../temp/worker-test-build/$(MSBuildProjectName)/'))</WorkerTestOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../modules/companion-worker/MystiaStewardCompanion.Worker.csproj" />
+    <ProjectReference Include="$(WorkerTestProject)" ReferenceOutputAssembly="false" GlobalPropertiesToRemove="UseAppHost;OutDir" AdditionalProperties="UseAppHost=true;OutputPath=$(WorkerTestOutput);AppendTargetFrameworkToOutputPath=false" />
+  </ItemGroup>
+  <Target Name="CopyIsolatedWorkerForTests" AfterTargets="Build">
+    <ItemGroup>
+      <WorkerTestPayload Include="$(WorkerTestOutput)/MystiaStewardCompanion.WorkerHost.exe;$(WorkerTestOutput)/MystiaStewardCompanion.WorkerHost.dll;$(WorkerTestOutput)/MystiaStewardCompanion.WorkerHost.deps.json;$(WorkerTestOutput)/MystiaStewardCompanion.WorkerHost.runtimeconfig.json;$(WorkerTestOutput)/MystiaStewardCompanion.Worker.dll;$(WorkerTestOutput)/MystiaStewardCompanion.Business.dll;$(WorkerTestOutput)/MystiaStewardCompanion.Contracts.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(WorkerTestPayload)" DestinationFolder="$(TargetDir)worker" SkipUnchangedFiles="true" />
+    <!-- 不同输出属性可能改变PE调试目录及摘要。两侧必须加载宿主最终落地的相同类库字节，
+         不能将“源码相同”当作握手一致，也不能放宽正式版本验证。 -->
+    <Copy SourceFiles="$(TargetDir)MystiaStewardCompanion.Business.dll;$(TargetDir)MystiaStewardCompanion.Contracts.dll;$(TargetDir)MystiaStewardCompanion.Worker.dll" DestinationFolder="$(TargetDir)worker" />
+  </Target>
+</Project>

@@ -6,9 +6,10 @@ namespace MystiaStewardCompanion.Save;
 /// <summary>
 /// 相邻 Update 入口与前一帧 Mod 工作的有界关联。调用方只在聚合日志开启时使用，
 /// 传入同一 Stopwatch 时基的数值、静态阶段名及托管场景/代次，不传 Unity 对象。
-/// 常态观测只更新字段和八个固定结构槽，不格式化、不写盘、不读取 GC 或系统时间。
+/// 常态观测只更新固定计数及样本槽；小间隔和到单关联也有独立容量，
+/// 不格式化、不写盘、不读取GC或系统时间，样本不等价于完整逐帧轨迹。
 /// </summary>
-internal sealed class RuntimeFrameStallDiagnostics
+internal sealed partial class RuntimeFrameStallDiagnostics
 {
     public const int MaximumSamples = 8;
     public const double WindowSeconds = 5;
@@ -17,6 +18,13 @@ internal sealed class RuntimeFrameStallDiagnostics
     public const double LongGapThresholdMs = 50;
 
     private readonly Sample[] _samples = new Sample[MaximumSamples];
+    private readonly Sample[] _moderateSamples = new Sample[4];
+    private readonly Sample[] _smallGcSamples = new Sample[4];
+    private int _moderateSampleCount, _smallGcSampleCount;
+    private long _moderateEligible, _smallGcEligible, _observedGc, _skippedGc, _gcInfoMissing, _gcInfoRetryExhausted;
+    private double _observedGcPauseMs;
+    private string _gcCapability = "not-probed";
+    private long _discardedWindows, _discardedIntervals;
     private int _sampleCount;
     private long _intervalCount;
     private long _count16;
@@ -38,13 +46,22 @@ internal sealed class RuntimeFrameStallDiagnostics
     /// </summary>
     public void Reset()
     {
+        // 停用、暂停或换场不能继续关联旧帧；保留纯数值的累计缺口，下一有效窗口说明
+        // 尚未达到五秒即被清除的观测，不在用户关闭日志后强行补写。
+        if (_hasWindow && _intervalCount > 0) { _discardedWindows++; _discardedIntervals += _intervalCount; }
         Array.Clear(_samples, 0, _samples.Length);
+        Array.Clear(_moderateSamples, 0, _moderateSamples.Length);
+        Array.Clear(_smallGcSamples, 0, _smallGcSamples.Length);
+        _moderateSampleCount = _smallGcSampleCount = 0;
+        _moderateEligible = _smallGcEligible = _observedGc = _skippedGc = _gcInfoMissing = _gcInfoRetryExhausted = 0;
+        _observedGcPauseMs = 0; _gcCapability = "not-probed";
         _sampleCount = 0;
         _intervalCount = _count16 = _count33 = _count50 = _incompleteUpdateCount = 0;
         _hasWindow = _hasFrame = false;
         _windowStartedAt = _frequency = _generation = _frameSequence = 0;
         _scene = "";
         _frame = default;
+        ResetArrivalWindow(resetIdentities: true);
     }
 
     /// <summary>
@@ -53,7 +70,7 @@ internal sealed class RuntimeFrameStallDiagnostics
     /// scene/generation/running 必须来自已有托管状态，不能为此额外遍历游戏对象。
     /// </summary>
     public void BeginFrame(long timestamp, long frequency, string scene, long generation, bool running,
-        int gc0, int gc1, int gc2)
+        int gc0, int gc1, int gc2, RuntimeGcPauseObservation gcPause = default, string gcCapability = "not-probed")
     {
         if (!running || timestamp < 0 || frequency <= 0 || string.IsNullOrWhiteSpace(scene)
             || gc0 < 0 || gc1 < 0 || gc2 < 0)
@@ -75,24 +92,42 @@ internal sealed class RuntimeFrameStallDiagnostics
             _scene = scene;
             _generation = generation;
         }
+        _gcCapability = gcCapability;
+        if (gcPause.Available)
+        {
+            _observedGc++; _skippedGc += gcPause.SkippedCollections;
+            _observedGcPauseMs += gcPause.Pause0Ms + gcPause.Pause1Ms;
+        }
+        else if (gcPause.Status is "no-new-completed-info" or "read-failed" or "unsupported") _gcInfoMissing++;
+        else if (gcPause.Status == "completion-info-retry-exhausted") { _gcInfoMissing++; _gcInfoRetryExhausted++; }
 
         if (_hasFrame)
         {
             var gapMs = (timestamp - _frame.Timestamp) * 1000d / frequency;
             _intervalCount++;
+            RecordSmallGapDistribution(gapMs);
             if (gapMs >= DistributionThresholdMs) _count16++;
             if (gapMs >= LongGapThresholdMs) _count50++;
             if (!_frame.UpdateObserved) _incompleteUpdateCount++;
-            if (gapMs >= SampleThresholdMs)
+            if (gapMs >= SampleThresholdMs) _count33++;
+            if (_frame.UpdateObserved)
             {
-                _count33++;
-                // 缺少前一帧完整 Update 时仍保留间隔分布，但不能生成伪完整关联样本。
-                // droppedCount 会包含这些未保留间隔，另报告 incompleteUpdateCount 解释缺口。
-                if (_frame.UpdateObserved)
-                    KeepSlowest(new Sample(timestamp, _frame.Sequence, gapMs, _frame.UpdateMs,
-                        _frame.LateUpdateMs, _frame.UpdateAllocatedBytes, _frame.LateUpdateAllocatedBytes,
-                        _frame.LateUpdateCalls, _frame.SlowestStage, _frame.SlowestStageMs,
-                        gc0 - _frame.Gc0, gc1 - _frame.Gc1, gc2 - _frame.Gc2));
+                // 缺少前帧完整 Update 时只计分布，不生成伪完整关联。各类固定槽互不挤占，
+                // 小幅无GC间隔也能保留；所有分类都报告省略量，不能据少量样本推导全帧归因。
+                var sample = new Sample(timestamp, _frame.Sequence, gapMs, _frame.UpdateMs,
+                    _frame.LateUpdateMs, _frame.UpdateAllocatedBytes, _frame.LateUpdateAllocatedBytes,
+                    _frame.LateUpdateCalls, _frame.SlowestStage, _frame.SlowestStageMs,
+                    gc0 - _frame.Gc0, gc1 - _frame.Gc1, gc2 - _frame.Gc2, gcPause, _frame.OrderArrival);
+                RecordArrivalSample(sample);
+                if (gapMs >= SampleThresholdMs) KeepSlowest(sample, _samples, ref _sampleCount);
+                else if (gapMs >= DistributionThresholdMs)
+                {
+                    _moderateEligible++; KeepSlowest(sample, _moderateSamples, ref _moderateSampleCount);
+                }
+                else if (sample.Gc0Delta > 0 || sample.Gc1Delta > 0 || sample.Gc2Delta > 0)
+                {
+                    _smallGcEligible++; KeepSlowest(sample, _smallGcSamples, ref _smallGcSampleCount);
+                }
             }
         }
 
@@ -104,6 +139,7 @@ internal sealed class RuntimeFrameStallDiagnostics
             Gc0 = gc0,
             Gc1 = gc1,
             Gc2 = gc2,
+            OrderArrival = RecentArrival(timestamp),
         };
     }
 
@@ -150,7 +186,7 @@ internal sealed class RuntimeFrameStallDiagnostics
     }
 
     /// <summary>
-    /// 每五秒最多格式化八条最慢入口间隔。timestamp/frequency 必须继续使用 BeginFrame
+    /// 每五秒最多格式化八条最慢入口间隔及八条中小帧代表。timestamp/frequency 必须继续使用 BeginFrame
     /// 的 Stopwatch 时基，不能混入 Unity realtime 或系统 UTC；系统时刻由外层日志头提供。
     /// drain 不清除正在测量的当前帧，以便下一入口能包含本次格式化/flush 的完整成本。
     /// </summary>
@@ -173,7 +209,7 @@ internal sealed class RuntimeFrameStallDiagnostics
         }
         // 排名已在固定数组插入时完成；只有真正到期输出时创建字符串，常态帧不分配。
         var builder = new StringBuilder();
-        builder.Append("marker: MSC-FRAME-STALL v1\nwindowSeconds: ").Append(Number(windowSeconds))
+        builder.Append("marker: MSC-FRAME-STALL v3\nwindowSeconds: ").Append(Number(windowSeconds))
             .Append("\nscene: ").Append(_scene).Append("\ngeneration: ").Append(_generation)
             .Append("\nintervalCount: ").Append(_intervalCount)
             .Append("\ngapAtLeast16_667Ms: ").Append(_count16)
@@ -181,11 +217,27 @@ internal sealed class RuntimeFrameStallDiagnostics
             .Append("\ngapAtLeast50Ms: ").Append(_count50)
             .Append("\nsampleCount: ").Append(_sampleCount)
             .Append("\ndroppedCount: ").Append(_count33 - _sampleCount)
-            .Append("\nincompleteUpdateCount: ").Append(_incompleteUpdateCount);
-        for (var index = 0; index < _sampleCount; index++)
+            .Append("\nincompleteUpdateCount: ").Append(_incompleteUpdateCount)
+            .Append("\ndiscardedPriorWindows: ").Append(_discardedWindows).Append("; intervals=").Append(_discardedIntervals)
+            .Append("\nmoderateSampleCount: ").Append(_moderateSampleCount).Append("; omitted=").Append(_moderateEligible - _moderateSampleCount)
+            .Append("\nsmallGcSampleCount: ").Append(_smallGcSampleCount).Append("; omitted=").Append(_smallGcEligible - _smallGcSampleCount)
+            .Append("\ngcPauseCapability: ").Append(_gcCapability).Append("; queryKind=Any; observedCompletedCollections=").Append(_observedGc)
+            .Append("; skippedCollectionIndices=").Append(_skippedGc).Append("; missingInfoObservations=").Append(_gcInfoMissing)
+            .Append("; completionInfoRetriesExhausted=").Append(_gcInfoRetryExhausted)
+            .Append("; observedCollectionPauseMs=").Append(Number(_observedGcPauseMs));
+        AppendArrivalReport(builder, timestamp, frequency);
+        AppendSamples(_samples, _sampleCount, "sample");
+        AppendSamples(_moderateSamples, _moderateSampleCount, "moderateSample");
+        AppendSamples(_smallGcSamples, _smallGcSampleCount, "smallGcSample");
+        for (var bucket = 0; bucket < SmallBucketCount; bucket++)
+            AppendSamples(_smallSamples, _smallSampleCounts[bucket], "smallFrameSample", bucket * SamplesPerSmallBucket);
+        AppendSamples(_arrivalSamples, _arrivalSampleCount, "arrivalFrameSample");
+        void AppendSamples(Sample[] source, int count, string label, int offset = 0)
         {
-            var sample = _samples[index];
-            builder.Append("\nsample: previousFrame=").Append(sample.PreviousFrame)
+          for (var index = 0; index < count; index++)
+          {
+            var sample = source[offset + index];
+            builder.Append('\n').Append(label).Append(": previousFrame=").Append(sample.PreviousFrame)
                 .Append("; windowOffsetMs=").Append(Number((sample.Timestamp - _windowStartedAt) * 1000d / frequency))
                 .Append("; ageMs=").Append(Number((timestamp - sample.Timestamp) * 1000d / frequency))
                 .Append("; gapMs=").Append(Number(sample.GapMs))
@@ -198,27 +250,45 @@ internal sealed class RuntimeFrameStallDiagnostics
                 .Append("; slowestStageMs=").Append(Number(sample.SlowestStageMs))
                 .Append("; gc0Delta=").Append(sample.Gc0Delta)
                 .Append("; gc1Delta=").Append(sample.Gc1Delta)
-                .Append("; gc2Delta=").Append(sample.Gc2Delta);
+                .Append("; gc2Delta=").Append(sample.Gc2Delta)
+                .Append("; gcInfoStatus=").Append(sample.GcPause.Status ?? "not-observed")
+                .Append("; gcInfoIndex=").Append(sample.GcPause.Index).Append("; gcGeneration=").Append(sample.GcPause.Generation)
+                .Append("; gcConcurrent=").Append(sample.GcPause.Concurrent).Append("; gcCompacted=").Append(sample.GcPause.Compacted)
+                .Append("; gcPauseCount=").Append(sample.GcPause.PauseCount)
+                .Append("; gcPause0Ms=").Append(Number(sample.GcPause.Pause0Ms))
+                .Append("; gcPause1Ms=").Append(Number(sample.GcPause.Pause1Ms))
+                .Append("; gcSkippedIndices=").Append(sample.GcPause.SkippedCollections);
+            if (sample.OrderArrival.Sequence > 0)
+                builder.Append("; orderObservation=").Append(sample.OrderArrival.Sequence)
+                    .Append("; orderKind=").Append(sample.OrderArrival.Normal ? "normal" : "rare")
+                    .Append("; orderLifecycle=").Append(sample.OrderArrival.Lifecycle)
+                    .Append("; orderTrace=").Append(sample.OrderArrival.TraceId)
+                    .Append("; orderObservedAgeMs=").Append(Number((sample.Timestamp - sample.OrderArrival.Timestamp) * 1000d / frequency));
+          }
         }
         builder.Append("\nscope: previous-frame Mod Update includes diagnostic flush; allocations are main-thread Mod scopes; ")
-            .Append("GC deltas are process-wide correlation, not causation; stages may overlap; not GPU/FPS measurement");
+            .Append("GC deltas are process-wide correlation, not causation; GC pauses describe latest completed collection, not this frame or this Mod exclusively; stages may overlap; not GPU/FPS measurement");
         report = builder.ToString();
         Array.Clear(_samples, 0, _samples.Length);
+        Array.Clear(_moderateSamples, 0, _moderateSamples.Length); Array.Clear(_smallGcSamples, 0, _smallGcSamples.Length);
+        _moderateSampleCount = _smallGcSampleCount = 0;
+        _moderateEligible = _smallGcEligible = _observedGc = _skippedGc = _gcInfoMissing = _gcInfoRetryExhausted = 0; _observedGcPauseMs = 0;
         _sampleCount = 0;
         _intervalCount = _count16 = _count33 = _count50 = _incompleteUpdateCount = 0;
         _windowStartedAt = timestamp;
+        ResetArrivalWindow(resetIdentities: false);
         return true;
     }
 
-    private void KeepSlowest(Sample sample)
+    private static void KeepSlowest(Sample sample, Sample[] samples, ref int count)
     {
         var insertion = 0;
-        while (insertion < _sampleCount && _samples[insertion].GapMs >= sample.GapMs) insertion++;
-        if (insertion >= MaximumSamples) return;
-        var last = Math.Min(_sampleCount, MaximumSamples - 1);
-        for (var index = last; index > insertion; index--) _samples[index] = _samples[index - 1];
-        _samples[insertion] = sample;
-        if (_sampleCount < MaximumSamples) _sampleCount++;
+        while (insertion < count && samples[insertion].GapMs >= sample.GapMs) insertion++;
+        if (insertion >= samples.Length) return;
+        var last = Math.Min(count, samples.Length - 1);
+        for (var index = last; index > insertion; index--) samples[index] = samples[index - 1];
+        samples[insertion] = sample;
+        if (count < samples.Length) count++;
     }
 
     private static string Number(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
@@ -238,9 +308,11 @@ internal sealed class RuntimeFrameStallDiagnostics
         public int LateUpdateCalls;
         public string? SlowestStage;
         public double SlowestStageMs;
+        public Arrival OrderArrival;
     }
 
     private readonly record struct Sample(long Timestamp, long PreviousFrame, double GapMs,
         double UpdateMs, double LateUpdateMs, long UpdateAllocatedBytes, long LateUpdateAllocatedBytes,
-        int LateUpdateCalls, string? SlowestStage, double SlowestStageMs, int Gc0Delta, int Gc1Delta, int Gc2Delta);
+        int LateUpdateCalls, string? SlowestStage, double SlowestStageMs, int Gc0Delta, int Gc1Delta, int Gc2Delta,
+        RuntimeGcPauseObservation GcPause, Arrival OrderArrival);
 }

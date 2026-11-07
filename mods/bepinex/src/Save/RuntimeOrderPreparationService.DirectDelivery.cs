@@ -152,6 +152,8 @@ internal static partial class RuntimeOrderPreparationService
     /// </remarks>
     private static (bool Remove, string Message, string Code) TryDeliverAutomationCookedFood(AutomationCookingJob job, object cookedFood)
     {
+        using var firstTiming = MeasureFirstAction(ref _firstCollectionGeneration, "action.first.collect");
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.collect.deliver");
         if (!TryCaptureActiveNightBusinessGeneration(out var sessionGeneration))
         {
             return StopAutomationFoodDeliveryForEndedSession(job, resolveCommit: false);
@@ -842,11 +844,17 @@ internal static partial class RuntimeOrderPreparationService
                 "血池地狱料理必须继续由专用结算事务处理，通用直送事务不会接管评价。");
         }
 
+        var cleanupWasComplete = job.FoodDeliveryCleanupCompleted || job.FoodDeliveryCleanupTerminal;
         var cleanup = TryCompleteCommittedFoodDeliveryCleanup(job);
         if (!job.FoodDeliveryCleanupCompleted && !job.FoodDeliveryCleanupTerminal)
         {
             return cleanup;
         }
+
+        // 已提交料理的清锅事务仍完整执行；只有取得持久化完成/终止事实后才让帧。
+        // 下一次 poll 重新读取评价许可与精确终态，不重送料理、不重置已经清理的厨具。
+        if (!cleanupWasComplete)
+            return (false, cleanup.Message, OrderPreparationStepCodes.CookingPending);
 
         if (!TryResolveCommittedFoodDeliveryEvaluation(job, out var evaluationMessage, out var evaluationCode))
         {
@@ -919,6 +927,7 @@ internal static partial class RuntimeOrderPreparationService
         out string message,
         out string code)
     {
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.collect.evaluate");
         message = job.FoodDeliveryEvaluationMessage;
         code = job.FoodDeliveryEvaluationCode;
         if (job.FoodDeliveryEvaluationState != AutomationFoodDeliveryEvaluationState.Pending)
@@ -1162,6 +1171,7 @@ internal static partial class RuntimeOrderPreparationService
     private static (bool Remove, string Message, string Code) TryCompleteCommittedFoodDeliveryCleanup(
         AutomationCookingJob job)
     {
+        using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.collect.cleanup");
         if (job.FoodDeliveryCleanupCompleted)
         {
             return (false, job.FoodDeliveryCleanupMessage, OrderPreparationStepCodes.CookingPending);

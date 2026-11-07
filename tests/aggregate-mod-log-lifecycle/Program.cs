@@ -20,6 +20,8 @@ try
     VerifySectionUsesOneFlush(root);
     VerifyEnabledReadDoesNotWaitForWriter(root);
     DeferredDiagnosticTests.Run(root);
+    QueuedEntryTests.Run(root);
+    FrozenFactTests.Run(root);
     VerifyProductionSourceContract();
     // 配置文件中的历史越界值也按同一 1–30 上限收敛，不能只约束表单。
     AssertEqual(1, AggregateModLogService.NormalizeMaxFileCount(0), "日志数量下界失效。");
@@ -46,6 +48,7 @@ static void VerifyRepeatedAutomationRecreatesDeletedActivePath(string root)
     var path = NewPath(root, "repeated-automation");
     AggregateModLogService.Configure(true, path, 3);
     AggregateModLogService.AppendAutomation("wait", null, "same state");
+    AggregateModLogService.FlushPending();
     var staticResetCount = RuntimeStaticDataDiagnosticFormatter.ResetCount;
     var specialResetCount = SpecialBusinessDiagnostics.ResetCount;
 
@@ -70,9 +73,11 @@ static void VerifyParentDirectoryDeletionIsRecovered(string root)
     var directory = Path.GetDirectoryName(path)!;
     AggregateModLogService.Configure(true, path, 3);
     AggregateModLogService.AppendSection("smoke", "before removal", "before");
+    AggregateModLogService.FlushPending();
 
     Directory.Delete(directory, recursive: true);
     AggregateModLogService.AppendSection("smoke", "after removal", "after");
+    AggregateModLogService.FlushPending();
 
     AssertTrue(Directory.Exists(directory), "Deleted aggregate-log parent directory was not recreated.");
     AssertContains(ReadActiveLog(path), "after removal", "Logging did not resume after recreating the parent directory.");
@@ -112,6 +117,7 @@ static void VerifyWriterFailureRetriesWithoutReplayingUnknownWrite(string root)
     var path = NewPath(root, "writer-failure");
     AggregateModLogService.Configure(true, path, 3);
     AggregateModLogService.AppendSection("smoke", "before writer failure", "before");
+    AggregateModLogService.FlushPending();
 
     var writerField = typeof(AggregateModLogService).GetField("_writer", BindingFlags.Static | BindingFlags.NonPublic)
         ?? throw new InvalidOperationException("Aggregate writer field was not found.");
@@ -222,6 +228,8 @@ static void VerifyConcurrentWritesAndExternalDeletionRemainRecoverable(string ro
         throw new InvalidOperationException("Concurrent external deletion failed.", deletionFailure);
     }
 
+    // 压力阶段允许按有界队列合同报告溢出；显式排空后发送独立哨兵验证写入恢复。
+    AggregateModLogService.FlushPending();
     AggregateModLogService.AppendSection("concurrent", "final sentinel", "sentinel-content");
 
     AssertTrue(AggregateModLogService.Enabled, "Concurrent deletion disabled aggregate logging.");
@@ -280,6 +288,7 @@ static void VerifySectionUsesOneFlush(string root)
     var lines = Enumerable.Range(0, 120).Select(index => $"字段{index}: 合成诊断值").ToArray();
     var content = string.Join("\r\n", lines) + "\r\n\r末行";
     AggregateModLogService.AppendSection("smoke", "single-flush", content);
+    AggregateModLogService.FlushPending();
     AssertEqual(1, countingStream.FlushCount, "A single diagnostic section still triggers multiple synchronous flushes.");
     var written = Encoding.UTF8.GetString(countingStream.ToArray());
     AssertContains(written, "[smoke] single-flush", "The section header was lost.");
@@ -333,7 +342,7 @@ static void VerifyEnabledReadDoesNotWaitForWriter(string root)
         AssertTrue(writeFailure == null && readFailure == null, "The synthetic writer or Enabled reader failed.");
         AssertTrue(readValue, "Enabled lost the published active state while another thread was writing.");
         AssertFalse(blockedStream.Release.IsSet, "The test released the writer before observing Enabled.");
-        AssertTrue(writing.IsAlive, "The writer was not still blocked during the nonblocking read assertion.");
+        AssertTrue(writing.Join(TimeSpan.FromSeconds(3)), "普通段落生产者仍在等待后台 Flush。");
     }
     finally
     {
@@ -357,7 +366,7 @@ static void VerifyProductionSourceContract()
     var source = reader.ReadToEnd().Replace("\r\n", "\n", StringComparison.Ordinal);
 
     AssertContains(source, "FileShare.ReadWrite | FileShare.Delete", "Active aggregate logs no longer permit intentional external deletion.");
-    AssertContains(source, "EnsureWriterLocked();\n\n                var now", "Automation repeat suppression can bypass writer health checks.");
+    AssertContains(source, "EnsureWriterLocked();\n        var now = record.CapturedAt;", "Automation repeat suppression can bypass writer health checks or replace producer time.");
     AssertContains(source, "_pendingWriterRecoveryReason = \"previous writer failed during append\"", "Failed writer retry state is not explicit.");
 }
 
@@ -369,11 +378,12 @@ static string NewPath(string root, string name)
 /// <summary>
 /// 读取仍由生产写入器持有的活动日志。Windows 的共享检查是双向的：测试读取句柄也
 /// 必须允许既有写入/删除访问；File.ReadAllText 默认只共享读取，会在这里制造共享冲突。
-/// 此处保持原来的即时内容断言，不关闭生产写入器、不重试，也不跳过日志恢复验证。
+/// 异步入口通过显式排空建立可读取边界，不关闭生产写入器、不重试未知写入，也不跳过恢复验证。
 /// 关闭后的独占打开测试仍使用 FileShare.None，继续验证生产句柄确实释放。
 /// </summary>
 static string ReadActiveLog(string path)
 {
+    AggregateModLogService.FlushPending();
     using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
     using var reader = new StreamReader(stream);
     return reader.ReadToEnd();

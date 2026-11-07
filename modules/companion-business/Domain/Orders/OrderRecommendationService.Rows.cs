@@ -12,7 +12,7 @@ public static partial class OrderRecommendationService
     /// <summary>供独立推荐页面复用订单酒水行选择，不引入另一套客户端排序。</summary>
     public static JsonArray DeriveBeverageRowsFromCandidates(JsonArray beverages, JsonArray foods, JsonObject options) => Array(DeriveRows(Objects(beverages).ToArray(), Objects(foods).ToArray(), false, options["budget"], Str(options["budgetPolicy"]), Obj(options["sortContext"]), options["sortProfile"], Num(options["limit"], double.PositiveInfinity), double.PositiveInfinity));
     /// <summary>保留原展示排序的钉选、特殊经营、归一化权重和最终稳定比较顺序。</summary>
-    private static JsonObject[] DeriveRows(JsonObject[] candidates, JsonObject[] others, bool food, JsonNode? budget, string policy, JsonObject context, JsonNode? profile, double limit, double variants)
+    private static JsonObject[] DeriveRows(JsonObject[] candidates, JsonObject[] others, bool food, JsonNode? budget, string policy, JsonObject context, JsonNode? profile, double limit, double variants, Func<JsonObject, JsonObject>? materializeFood = null)
     {
         limit = RowLimit(limit); variants = RowLimit(variants); if (limit <= 0 || variants <= 0) return System.Array.Empty<JsonObject>();
         var sort = Obj(Clone(context)); sort[food ? "pinFavoriteBeverage" : "pinFavoriteRecipe"] = false;
@@ -54,7 +54,9 @@ public static partial class OrderRecommendationService
         {
             var key = food ? RecipeKey(candidate) : Key(Field(candidate, "beverage", "id")); if (!seen.Add(key)) continue;
             var id = Field(candidate, food ? "recipe" : "beverage", "id"); counts.TryGetValue(id, out var count); if (food && count >= variants) continue; counts[id] = count + 1;
-            rows.Add(food ? FoodRow(candidate) : BeverageRow(candidate)); if (rows.Count >= limit) break;
+            // 全集合仍参与归一化和稳定排序，只有最终被保留的行才恢复完整目录正文。
+            rows.Add(food ? materializeFood == null ? FoodRow(candidate) : FoodRowCore(materializeFood(candidate), true)
+                : BeverageRow(candidate)); if (rows.Count >= limit) break;
         }
         return rows.ToArray();
     }
@@ -87,11 +89,22 @@ public static partial class OrderRecommendationService
     } : key switch { "beveragePreference" => Count(c, "matchedTags"), "profit" => Field(c, "beverage", "price"), "beverageStock" => StockRank(c), _ => 0 };
     private static double RowLimit(double value) => double.IsFinite(value) ? Math.Max(0, Math.Truncate(value)) : double.PositiveInfinity;
     /// <summary>复制展示所需的料理与自定义配方字段，使列表行不共享候选节点的 JSON 父级所有权。</summary>
-    public static JsonObject FoodRow(JsonObject food)
+    public static JsonObject FoodRow(JsonObject food) => FoodRowCore(food, false);
+
+    /// <summary>
+    /// 只有私有物化器新建的独占候选可转移字段，避免列表投影再次复制完整配方/材料。
+    /// 公共FoodRow及主方案投影仍复制输入，不能拆走原方案或调用方已有节点。
+    /// </summary>
+    private static JsonObject FoodRowCore(JsonObject food, bool owned)
     {
-        var result = Object(("recipe", food["recipe"]), ("extraIngredients", food["extraIngredients"]));
-        foreach (var key in new[] { "customRecipe", "customRecipePinned", "customRecipeSortOrder", "customRecipeScope", "customRecipeId", "extraIngredientReasonTags" }) if (food.ContainsKey(key)) result[key] = Clone(food[key]);
-        result["allTags"] = Clone(food["activeTags"]); result["cancelledTags"] = Clone(food["suppressedTags"]); result["meetsRequiredFood"] = Clone(food["meetsRequiredFood"]); result["baseCost"] = Clone(food["baseCost"]); result["extraCost"] = Clone(food["extraCost"]); return result;
+        JsonNode? Value(string key)
+        {
+            if (!owned) return Clone(food[key]);
+            var value = food[key]; food.Remove(key); return value;
+        }
+        var result = new JsonObject { ["recipe"] = Value("recipe"), ["extraIngredients"] = Value("extraIngredients") };
+        foreach (var key in new[] { "customRecipe", "customRecipePinned", "customRecipeSortOrder", "customRecipeScope", "customRecipeId", "extraIngredientReasonTags" }) if (food.ContainsKey(key)) result[key] = Value(key);
+        result["allTags"] = Value("activeTags"); result["cancelledTags"] = Value("suppressedTags"); result["meetsRequiredFood"] = Value("meetsRequiredFood"); result["baseCost"] = Value("baseCost"); result["extraCost"] = Value("extraCost"); return result;
     }
     private static JsonObject BeverageRow(JsonObject beverage) => Object(("beverage", beverage["beverage"]), ("meetsRequiredBev", beverage["meetsRequiredBeverage"]), ("matchedTags", beverage["matchedTags"]));
     /// <summary>

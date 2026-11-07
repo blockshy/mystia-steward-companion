@@ -139,7 +139,8 @@ namespace MystiaStewardCompanion.LocalApi
         internal JsonObject ProbeRead(bool legacy, out bool reused)
         {
             var frame = CaptureBusinessFrame();
-            var result = EvaluateBusinessOrders(frame, out reused, out _);
+            _ = EvaluateBusinessOrders(ref frame, out reused, out _);
+            var result = ReadWorkerFullForTest();
             if (legacy)
             {
                 var rejected = J.Arr(_businessCoordinator.Snapshot()["rejectedRecipeKeys"]);
@@ -148,6 +149,13 @@ namespace MystiaStewardCompanion.LocalApi
                 _ = payload.ToJsonString(); result = J.Obj(J.Clone(result));
             }
             return BusinessQueries.BindCurrentNormalTargets(result, frame.Snapshot);
+        }
+        /// <summary>仅测试观察完整公开结果；生产消费者不会解析大型展示正文。</summary>
+        internal JsonObject ReadWorkerFullForTest()
+        {
+            var full = JsonNode.Parse(_businessOrderDisplay.Span)!.AsObject();
+            full["normalExecutionTargets"] = J.Clone(_businessLastOrderResult?["normalExecutionTargets"]);
+            return full;
         }
         internal long LastCoordinatorTimeForReuseTest()
         {

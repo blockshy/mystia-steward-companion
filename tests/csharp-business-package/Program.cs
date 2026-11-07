@@ -19,7 +19,7 @@ void Reset()
     if (Directory.Exists(root)) Directory.Delete(root, true);
     Directory.CreateDirectory(root);
     var files = new List<object>();
-    foreach (var name in BusinessPackageManifest.Files.Concat(new[] { "companion/data/empty.asset" }))
+    foreach (var name in BusinessPackageManifest.Files.Concat(new[] { "companion/data/empty.asset", "worker/System.Text.Json.dll" }))
     {
         var target = Path.Combine(root, name.Replace('/', Path.DirectorySeparatorChar)); Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.WriteAllText(target, name.EndsWith("empty.asset") ? "" : "受控测试组件：" + name);
@@ -63,6 +63,7 @@ try
     }
     Reject("额外DLL",()=>File.WriteAllText(Path.Combine(root,"unexpected.dll"),"bad"));
     Reject("客户端多余资源",()=>File.WriteAllText(Path.Combine(root,"companion/data/extra"),"bad"));
+    Reject("未声明worker依赖",()=>File.WriteAllText(Path.Combine(root,"worker/unlisted.dll"),"bad"));
     Reject("重复字段",()=>File.WriteAllText(Path.Combine(root,"package-manifest.json"),File.ReadAllText(Path.Combine(root,"package-manifest.json")).Replace("\"schemaVersion\":1","\"schemaVersion\":1,\"schemaVersion\":1")));
     Reject("重复路径",()=>Edit(json=>json["files"]![1]=JsonNode.Parse(json["files"]![0]!.ToJsonString())));
     Reject("大小写重复",()=>Edit(json=>json["files"]![1]!["path"]=json["files"]![0]!["path"]!.GetValue<string>().ToUpperInvariant()));

@@ -1,5 +1,6 @@
 using MystiaStewardCompanion.Core;
 using MystiaStewardCompanion.LocalApi;
+using Fact = MystiaStewardCompanion.Save.AggregateModLogService.DiagnosticFact;
 
 namespace MystiaStewardCompanion.Save;
 
@@ -15,47 +16,54 @@ internal static partial class RuntimeOrderPreparationService
         string traceId,
         string orderKind)
     {
-        if (!IsWackyRequestContext(request)) return;
+        if (!AggregateModLogService.Enabled || !IsWackyRequestContext(request)) return;
 
-        RuntimeSpecialBusinessContextService.TryGetActiveSpecialFoodTargetPolicy(out var activeTargetPolicy);
-        var targetTags = activeTargetPolicy?.FoodTags ?? Array.Empty<string>();
-        SpecialBusinessDiagnostics.AppendWackySnapshot(
-            "Wacky Cooking Automation Request",
-            new[]
-            {
-                $"event: {eventName}",
-                $"orderKind: {orderKind}",
-                $"traceId: {traceId}",
-                $"orderKey: {request.OrderKey}",
-                $"desk: {(request.DeskCode >= 0 ? request.DeskCode + 1 : -1)}",
-                $"guestId: {request.GuestId?.ToString() ?? ""}",
-                $"guestName: {request.GuestName}",
-                $"specialBusinessRole: {request.SpecialBusinessRole}",
-                $"foodTag: {request.FoodTag}",
-                $"beverageTag: {request.BeverageTag}",
-                $"matchFoodId: {request.MatchFoodId}",
-                $"matchBeverageId: {request.MatchBeverageId}",
-                $"foodId: {request.FoodId}",
-                $"recipeId: {request.RecipeId}",
-                $"recipeName: {request.RecipeName}",
-                $"extraIngredientIds: {SpecialBusinessDiagnostics.FormatIds(request.ExtraIngredientIds)}",
-                $"predictedFoodTags: {SpecialBusinessDiagnostics.FormatTags(request.PredictedFoodTags)}",
-                $"requestedWackyTargetTags: {SpecialBusinessDiagnostics.FormatTags(request.SpecialTargetFoodTags)}",
-                $"beverageId: {request.BeverageId}",
-                $"beverageName: {request.BeverageName}",
-                $"executionReason: {request.ExecutionReason}",
-                $"autoTakeBeverage: {request.AutoTakeBeverage}",
-                $"autoStartCooking: {request.AutoStartCooking}",
-                $"autoCollectCooking: {request.AutoCollectCooking}",
-                $"autoDeliverFood: {request.AutoDeliverFood}",
-                $"autoCompleteOrder: {request.AutoCompleteOrder}",
-                $"koishiExecutionMode: {DescribeWackyKoishiExecutionMode(request)}",
-                $"koishiEvaluationMode: {DescribeWackyKoishiEvaluationMode(request)}",
-                $"requiresLiveController: {RequiresLiveWackyKoishiBossController(request)}",
-                $"activeTargetTags: {SpecialBusinessDiagnostics.FormatTags(targetTags)}",
-                $"activeTargetSignature: {activeTargetPolicy?.Signature ?? ""}",
-                $"specialBusinessStatus: {RuntimeSpecialBusinessContextService.Status}",
-            });
+        try
+        {
+            // 请求诊断保留原有读取时机；细分上下文/格式化/提交耗时，便于区分日志异步化后
+            // 仍可能出现的主线程读取开销。作用域只计时，不新增原生读取或逐次性能日志。
+            SpecialFoodTargetPolicy? activeTargetPolicy;
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.requestLog.context"))
+                RuntimeSpecialBusinessContextService.TryGetActiveSpecialFoodTargetPolicy(out activeTargetPolicy);
+            var targetTags = activeTargetPolicy?.FoodTags ?? Array.Empty<string>();
+            Fact[] facts;
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.requestLog.format"))
+                facts = new[]
+                {
+                    Fact.Text("event", eventName), Fact.Text("orderKind", orderKind), Fact.Text("traceId", traceId),
+                    Fact.Text("orderKey", request.OrderKey), Fact.Number("orderLifecycleSequence", request.OrderLifecycleSequence),
+                    Fact.Number("desk", request.DeskCode >= 0 ? request.DeskCode + 1 : -1),
+                    request.GuestId.HasValue ? Fact.Number("guestId", request.GuestId.Value) : Fact.Text("guestId", ""),
+                    Fact.Text("guestName", request.GuestName), Fact.Text("specialBusinessRole", request.SpecialBusinessRole),
+                    Fact.Text("foodTag", request.FoodTag), Fact.Text("beverageTag", request.BeverageTag),
+                    Fact.Number("matchFoodId", request.MatchFoodId), Fact.Number("matchBeverageId", request.MatchBeverageId),
+                    Fact.Number("foodId", request.FoodId), Fact.Number("recipeId", request.RecipeId),
+                    Fact.Text("recipeName", request.RecipeName), Fact.Ids("extraIngredientIds", request.ExtraIngredientIds),
+                    Fact.Tags("predictedFoodTags", request.PredictedFoodTags),
+                    Fact.Tags("requestedWackyTargetTags", request.SpecialTargetFoodTags),
+                    Fact.Number("beverageId", request.BeverageId), Fact.Text("beverageName", request.BeverageName),
+                    Fact.Text("executionReason", request.ExecutionReason), Fact.Flag("autoTakeBeverage", request.AutoTakeBeverage),
+                    Fact.Flag("autoStartCooking", request.AutoStartCooking), Fact.Flag("autoCollectCooking", request.AutoCollectCooking),
+                    Fact.Flag("autoDeliverFood", request.AutoDeliverFood), Fact.Flag("autoCompleteOrder", request.AutoCompleteOrder),
+                    Fact.Text("koishiExecutionMode", DescribeWackyKoishiExecutionMode(request)),
+                    Fact.Text("koishiEvaluationMode", DescribeWackyKoishiEvaluationMode(request)),
+                    Fact.Flag("requiresLiveController", RequiresLiveWackyKoishiBossController(request)),
+                    Fact.Tags("activeTargetTags", targetTags), Fact.Text("activeTargetSignature", activeTargetPolicy?.Signature),
+                    Fact.Number("businessGeneration", RuntimeNightBusinessLifecycle.Generation),
+                    Fact.Number("specialTargetRevision", request.SpecialTargetRevision),
+                    Fact.Number("automationEpoch", request.AutomationEpoch),
+                    // 进度/倒计时由专门的上下文与调度窗口记录；此处只冻结决策所依赖的身份事实，
+                    // 不重复渲染包含整份动态进度的 Status，也不把旧文本伪装成当前快照。
+                    Fact.Text("progressSource", "special-business context and automation diagnostics"),
+                };
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.requestLog.enqueue"))
+                AggregateModLogService.AppendFacts("special-business.wacky", "Wacky Cooking Automation Request", traceId + "|" + eventName, facts);
+        }
+        catch
+        {
+            // 即使上下文读取或集合冻结失败，也只报告诊断损失，不打断原生动作。
+            AggregateModLogService.RecordFactFreezeFailure();
+        }
     }
 
     private static bool IsWackyRequestContext(OrderPreparationRequest request)

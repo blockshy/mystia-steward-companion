@@ -1312,6 +1312,10 @@ static void VerifyYuumaNativeDeliveryObserverRemoved(
         "!directory.ButtonPointers.Contains(buttonPointer)",
         "The keyed throw-delivery button is no longer checked against the exact pool directory.");
 
+    // 自有克隆销毁前需要立即脱离按钮，避免 Unity 帧尾 Destroy 让同帧重新打开误读背景数。
+    // 只扣除下方逐项证明的唯一精确调用；其余全文仍禁止 SetParent，绝不放行原生对象重排。
+    // 对应行为与原生/自有对象隔离另由 tests/runtime-throw-delivery-order-highlight 执行替身门禁。
+    var passiveVisualWithoutVerifiedDetach = VerifyOwnedVisualRetirementDetach(passiveVisualSource);
     foreach (var forbiddenEntry in new[]
              {
                  "OpenThrowDeliverPanel",
@@ -1358,7 +1362,7 @@ static void VerifyYuumaNativeDeliveryObserverRemoved(
              })
     {
         AssertDoesNotContain(
-            normalizedPassiveVisual,
+            passiveVisualWithoutVerifiedDetach,
             forbiddenEntry,
             $"The passive throw-delivery visual service references forbidden active/generated/scene-scan entry '{forbiddenEntry}'.");
     }
@@ -1449,6 +1453,38 @@ static void VerifyYuumaNativeDeliveryObserverRemoved(
             Normalize(removedDiagnostic),
             $"The exact owned throw-delivery background clone restored removed diagnostics or a forbidden visual path '{removedDiagnostic}'.");
     }
+}
+
+// 例外同时绑定创建来源、对象身份、失败退出和销毁顺序；不能仅按方法名豁免任意写入。
+static string VerifyOwnedVisualRetirementDetach(string source)
+{
+    var normalized = Normalize(source);
+    var retire = Normalize(ExtractNamedMethod(source, "RetireOwnedVisual"));
+    var create = Normalize(ExtractNamedMethod(source, "TryCreateOwnedVisual"));
+    var identity = Normalize(ExtractNamedMethod(source, "TryValidateOwnedVisualIdentity"));
+    const string detach = "ownedRect.SetParent(null,false);";
+    AssertEqual(1, CountOccurrences(normalized, "SetParent("), "Only one owned-retirement detach may exist in the passive visual service.");
+    AssertEqual(1, CountOccurrences(retire, detach), "The sole detach must target the exact owned RectTransform with no replacement parent.");
+    AssertContains(create, "UnityEngine.Object.Instantiate(source.ActiveBackground.Owner,parent)", "Owned fill no longer comes from a plugin-created clone.");
+    AssertContains(create, "visual=newOwnedFillVisual(clone,rawCloneImage,finalClone.OwnerPointer,finalClone.RectPointer,finalClone.ImagePointer,",
+        "Owned retirement identity no longer belongs to the created clone.");
+    foreach (var guard in new[] { "ownerPointer!=visual.OwnerPointer", "imagePointer!=visual.ImagePointer", "imageOwnerPointer!=visual.OwnerPointer" })
+        AssertContains(identity, guard, "Owned identity validation lost its exact owner/image guard.");
+
+    // 指针不一致必须在断开前退出；保留完整条件与 return false，不仅检查关键词存在。
+    AssertContains(retire,
+        "varownedRect=visual.Owner.transform;if(!IsLiveUnityObject(ownedRect)||!RuntimeReflectionUtility.TryReadNativeObjectPointer(ownedRect,outvarrectPointer)||rectPointer!=visual.RectPointer){_visualErrors++;AbandonOwnedVisual(visual,$\"{normalizedReason};pre-detachexactRectTransformidentitychanged\");returnfalse;}" + detach,
+        "Owned detach lacks its immediate exact RectTransform guard and failure exit.");
+    var first = retire.IndexOf("TryValidateOwnedVisualIdentity(", StringComparison.Ordinal);
+    var inactive = retire.IndexOf("visual.Owner.SetActive(false)", StringComparison.Ordinal);
+    var second = retire.IndexOf("TryValidateOwnedVisualIdentity(", first + 1, StringComparison.Ordinal);
+    var detachIndex = retire.IndexOf(detach, StringComparison.Ordinal);
+    var third = retire.IndexOf("TryValidateOwnedVisualIdentity(", second + 1, StringComparison.Ordinal);
+    var destroy = retire.IndexOf("UnityEngine.Object.Destroy(visual.Owner)", StringComparison.Ordinal);
+    AssertTrue(first >= 0 && first < inactive && inactive < second && second < detachIndex
+        && detachIndex < third && third < destroy,
+        "Owned detach must remain between repeated ownership checks and before owned-object destruction.");
+    return normalized.Replace(detach, "", StringComparison.Ordinal);
 }
 
 static void VerifyYuumaTargetRevisionPipeline(
@@ -2856,7 +2892,12 @@ static void VerifyYuumaLookupPurposeAndDeliveredItemIsolation(
         normalComplete,
         "TryValidateYuumaDeliveredItemAgainstOriginalOrder(orderAutomationTarget,servedBeverage,RuntimeDeliveryItemKind.Beverage",
         "Normal completion no longer validates an existing Yuuma beverage against the original item ID.");
-    var normalJobResult = normalComplete.IndexOf("varcookingJobResult=autoDeliverFood", StringComparison.Ordinal);
+    // 计时作用域将原 var 初始化拆成显式元组声明与赋值；验证这两个精确片段后，
+    // 仍以实际赋值作为下方送达、完成、立即返回及旧字段读取顺序检查的起点。
+    AssertContains(normalComplete,
+        "(boolDelivered,boolCompletedOrder,stringStepName,stringMessage,stringCode)cookingJobResult;using(RuntimePerformanceDiagnostics.MeasureStage(\"action.normal.collect\"))cookingJobResult=autoDeliverFood",
+        "Normal cooking collection lost its exact result tuple or scoped timing assignment.");
+    var normalJobResult = normalComplete.IndexOf("cookingJobResult=autoDeliverFood", StringComparison.Ordinal);
     var normalJobDelivered = normalComplete.IndexOf(
         "if(cookingJobResult.Delivered)",
         Math.Max(0, normalJobResult),
@@ -3265,6 +3306,10 @@ static string FindRepositoryRoot()
 
 static string ExtractMethod(string source, string signature)
 {
+    // 多行元组返回值的声明在 Windows checkout 中为 CRLF；统一换行后再定位精确签名，
+    // 既保留全部声明字符约束，也避免测试偶然依赖某个生产文件已被工具转成 LF。
+    source = source.Replace("\r\n", "\n");
+    signature = signature.Replace("\r\n", "\n");
     var signatureIndex = source.IndexOf(signature, StringComparison.Ordinal);
     if (signatureIndex < 0)
     {

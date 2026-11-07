@@ -60,13 +60,21 @@ public static class SpecialBusinessRules
         {
             if (role == KoishiRole && phase3)
             {
+                if (s["wackyKoishiShieldBroken"] == null || !Bool(s["wackyKoishiRulesAvailable"])
+                    || !KoishiEvaluation.HasDamageTable(s["wackyKoishiLevelToDamage"]))
+                { r["blockingReason"] = "古明地恋本体的当前护盾、线索或等级计分映射尚未完整读取，等待本轮规则刷新。"; return r; }
                 var broken = Bool(s["wackyKoishiShieldBroken"]);
-                r["requiresBaseOrderMatch"] = broken; r["requiresHighEvaluation"] = !broken;
-                r["highEvaluationMinPreferenceMatches"] = broken ? 0 : 3;
+                r["requiresBaseOrderMatch"] = broken; r["requiresHighEvaluation"] = false;
+                r["koishiShieldRule"] = !broken;
+                // 公共筛选和轻量配对共用同一份映射；结构可读不代表每个候选等级都已覆盖。
+                r["koishiLevelToDamage"] = Clone(s["wackyKoishiLevelToDamage"]);
+                r["koishiFoodPreferenceTags"] = Clone(s["wackyKoishiFoodPreferenceTags"]);
+                r["koishiFoodHateTags"] = Clone(s["wackyKoishiFoodHateTags"]);
+                r["koishiBeveragePreferenceTags"] = Clone(s["wackyKoishiBeveragePreferenceTags"]);
                 r["preferHighFoodLevel"] = true; r["preferHighBeverageLevel"] = true; r["preferKoishiDamage"] = broken;
                 r["reason"] = broken
                     ? "怪诞料理三阶段古明地恋本体已破防，需要先满足原订单料理和酒水要求，再按破防期预计伤害优先选择。"
-                    : "怪诞料理三阶段古明地恋本体需要按场上揭示的正面/厌恶/酒水 Tag 选择高评价组合。";
+                    : "古明地恋本体护盾需要料理喜好减厌恶至少达到揭示喜好数减一，并满足全部揭示酒水 Tag。";
                 return r;
             }
             var tags = NormalizeTags(s["foodTargetTags"]); var qualified = phase2 || phase3;

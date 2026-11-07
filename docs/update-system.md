@@ -72,7 +72,7 @@ owner 的版本。ZIP 下载同时校验声明长度与 SHA-256，并在 staging
 
 ### Flutter 完整运行树与业务组件成套校验
 
-每份插件包必须同时包含主 Mod DLL、`MystiaStewardCompanion.Contracts.dll`、`MystiaStewardCompanion.Business.dll`、Windows 客户端和 updater，并附唯一 `package-manifest.json`。清单列出三个 C# DLL、独立 updater 及 `companion/` 下全部 EXE、DLL、插件和 data 资源的相对路径、字节数与 SHA-256，保留源码与工具链身份。不接受缺项、重复字段/路径、大小写冲突、额外文件、链接或混装；程序文件不得为空，合法空资源可存在。
+每份插件包必须同时包含主Mod DLL、Contracts/Business/Worker三个共享DLL、Windows客户端、updater及完整 `worker/` 自包含计算进程，并附唯一 `package-manifest.json`。清单覆盖四个根DLL以及 `companion/`、`worker/` 的全部程序、依赖和资源，记录相对路径、字节数与SHA-256及源码/工具链身份。worker与根目录的三个共享库必须逐字节一致，包内运行时固定为.NET 6.0.36/win-x64；无需用户安装SDK。不接受缺项、重复字段/路径、大小写冲突、额外文件、链接或混装；程序文件不得为空，合法空资源可存在。旧验证器不认识新增受管目录时会明确拒绝，不能通过放宽白名单绕过整包验证。
 
 PowerShell/Bash 打包入口先验证全部输入，再事务替换 dist；C# 下载服务与 Rust updater 在 staging/安装后分别核对清单。清单用于发现缺包或组件混装，外部可信来源仍由 Release manifest 的整包 SHA-256 与受限下载地址保证。业务协议版本为 1，客户端协议版本为 2；新客户端与宿主成套交付。Node、C#、Rust 验证器使用相同人工载荷矩阵验证判断一致。ZIP 在解压前检查条目上限、规范路径、链接属性和展开总量，解压期间再次限制实际写入长度。
 

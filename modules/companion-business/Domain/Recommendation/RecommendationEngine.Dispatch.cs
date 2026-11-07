@@ -13,6 +13,7 @@ public static partial class RecommendationEngine
     {
         "buildDynamicFoodTags" => BuildDynamicFoodTags(args),
         "resolveFoodTags" => ResolveFoodTags(args),
+        "resolveBeverageTags" => ResolveBeverageTags(args),
         "resolveTagPriority" => ResolveTagPriority(Arr(args["rawTags"]), Arr(args["runtimeRules"])),
         "findTagsThatCanSuppress" => FindTagsThatCanSuppress(Arr(args["activeTags"]), Arr(args["tagsToSuppress"]), Arr(args["runtimeRules"])),
         "hasForbiddenIngredientTag" => JsonValue.Create(HasForbiddenIngredientTag(Obj(args["ingredient"]), Obj(args["recipe"]))),

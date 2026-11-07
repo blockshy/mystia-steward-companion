@@ -1,6 +1,6 @@
 # 项目架构
 
-更新日期：2026-11-07
+更新日期：2026-11-08
 
 本文只描述长期稳定的组件边界和数据流。构建命令见[本地开发与构建](local-development.md)，具体运行时约束见对应专题文档。
 
@@ -11,6 +11,7 @@
 | BepInEx IL2CPP Mod | `mods/bepinex/` | 在 Unity 主线程边界读取游戏状态、维护运行时缓存、执行受控游戏动作并提供本地 API |
 | 业务协议 | `modules/companion-contracts/` | 版本化的纯值查询意图与输入边界，不依赖 Unity 或客户端框架 |
 | C# 业务类库 | `modules/companion-business/` | 纯数据推荐、特殊经营、订单与主方案、游戏 UI 目标投影和自动化编排；目标 .NET 6 / C# 10 |
+| 本机计算进程 | `apps/companion-worker/`、`modules/companion-worker/` | 同一C#引擎的推荐、缓存与完整展示编码；私有管道、版本握手和受控进程生存期 |
 | Flutter 客户端 | `apps/companion-flutter/` | Forui页面、表单、设置与焦点；提交小型查询意图，不自行计算推荐或生成执行目标 |
 | Dart 协议/会话 | `packages/companion_protocol/`、`packages/companion_client/` | 不可变协议、Dart IO HTTP、设备CAS、串行租约、来源与执行资格 |
 | 原生平台 | `packages/companion_platform/` | Pigeon 连接 Windows 窗口/托盘/焦点/DPAPI、便携目录准入及首次初始化，与 Android Keystore/耐久存储 |
@@ -27,9 +28,10 @@ Unity / IL2CPP runtime
 BepInEx providers and services
         │  immutable managed snapshots
         ▼
-C# business host ── pure business library
-        │                    │
-        │ cached results     └─ exact commands ── Unity main-thread adapter
+C# business host ── private pipes ── local C# worker
+        │                              │ pure recommendation / full UTF8
+        │ compact execution summary ◄──┘
+        │ coordinator ── exact commands ── Unity main-thread adapter
         ▼
 Loopback/LAN local API ── Dart IO HTTP ── Flutter companion
         ▲                                         │
@@ -38,7 +40,7 @@ Loopback/LAN local API ── Dart IO HTTP ── Flutter companion
 
 - Mod 是游戏运行时事实和游戏副作用的唯一所有者。前端不得通过静态表、UI 文本或计时器猜测游戏状态。
 - 网络线程只读取托管快照或把命令排入 Unity 主线程；不得直接持有或修改 IL2CPP wrapper。
-- 推荐和编排由 Mod 进程内的单一后台业务宿主执行；不另起外部业务服务器，也不在 Unity 主线程运行候选搜索。纯类库不引用 BepInEx、Unity、HTTP、React 或 Tauri。
+- Mod内的单一后台宿主保留编排器、权威和最终执行。高成本推荐、候选缓存及完整展示编码由游戏电脑上的一个受控C#子进程执行，二者引用同一业务类库；不增加监听端口。纯类库不引用BepInEx、Unity或客户端框架。
 - 客户端只能提交地区、客人、料理/酒水标签等查询意图；目录、库存、订单、收藏、自定义配方及生效配置由宿主装配。客户端不能上传自己计算的候选、执行步骤或 UI 目标。
 - 已移除原客户端订单执行与 UI 目标发布路由。服务不可用、协议不匹配或结果过期时显示等待/错误；生产不回退到旧客户端算法。
 - `/snapshot` 发布频繁变化的轻量状态；完整运行时目录由 `/runtime-data` 按内容签名缓存。详见[运行时数据 Provider](runtime-provider.md)。
@@ -62,7 +64,7 @@ Loopback/LAN local API ── Dart IO HTTP ── Flutter companion
 - 宿主计算后、发布前和动作提交前分别检查输入版本、快照与控制权；旧计算不发布为当前结果。缓存只复用完整语义输入一致的纯候选，每轮仍重新绑定订单身份、代际、执行状态与设备权威。
 - 已完成但过期的计算可在相同来源作用域内推进只读展示，保留原版本和签名，不更新执行帧或游戏辅助目标。经营列表以最新快照中的订单为全集，按唯一 trace/生命周期（普客另需 orderKey）及完整需求核验后附加方案；订单消失立即移除，新单先显示现场事实，不能等待慢方案后才更新列表。
 - 宿主私有 JSON 在唯一业务线程完成容器懒展开后永久只读；自动化与游戏辅助通过组件视图读取，避免把完整目录和方案反复装入 JSON 参数袋。公开可变 JSON 入口仍取得独立副本。自动化视图会保留到后续完成/状态读取，不能只保证调用期间不修改；新权限、时间和订单绑定仍每轮更新。
-- HTTP 发布只保存不可变 JSON 片段：完整推荐按结果引用编码一次，普客当前目标独立编码；读取时拼接并附加最新编排状态，不复制整棵结果树，也不缓存旧执行资格。线程共享前的递归物化是 .NET 6 JSON 实现的并发边界，序列化本身不能替代它。
+- 子进程按版本接收原始目录、配置、收藏和自定义配方，只有内容改变才重传；动态快照仍传递完整事实。游戏侧只解析首选完整方案、订单详情与普客目标组成的执行摘要，完整展示保留全部方案，直接以不可变UTF8片段转发HTTP。新鲜度、当前普客绑定与自动化状态由Mod逐轮重核。进程故障撤销旧epoch和命令，恢复时重新同步组件，已提交锅次仍由Mod跟踪。详见[计算进程](recommendation-worker.md)。
 - 自动化迁移不改变断线语义：客户端 lease、设备配置权威与游戏经营许可仍是执行条件。不能因为协调器在 Mod 进程内，就把失去控制权后的行为改为无人值守继续执行。
 
 ## 配置与持久化所有权

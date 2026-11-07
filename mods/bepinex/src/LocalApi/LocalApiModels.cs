@@ -13,6 +13,11 @@ internal sealed class LocalApiSnapshot
     public string NightBusinessLifecyclePhase { get; init; } = "Inactive";
     public string RuntimeNightBusinessLifecycleStatus { get; init; } = "";
     public bool NightBusinessAutomationAllowed { get; init; }
+    /// <summary>
+    /// 已提交动作引发的订单/库存事实是否已实际重新采集。短暂为 false 仅阻止新增动作，
+    /// 不撤销已提交锅次或设备租约；旧协议夹具缺少本字段时保持原有完整事实语义。
+    /// </summary>
+    public bool OrderActionFactsReady { get; init; } = true;
     public string NightBusinessAutomationBlockReason { get; init; } = "";
     public string RuntimeNightBusinessAutomationStatus { get; init; } = "";
     public string SnapshotSignature { get; set; } = "";
@@ -163,6 +168,12 @@ internal sealed class RecommendationStateSnapshot
     public string PlacedCookerStatus { get; init; } = "";
     public string? PopularFoodTag { get; init; }
     public string? PopularHateFoodTag { get; init; }
+    /// <summary>当前四类流行集合完整且来自真实状态读取；false 要阻止依赖原生评价的推荐。</summary>
+    public bool PopularityTagsAvailable { get; init; }
+    public List<string> PopularFoodTags { get; init; } = new();
+    public List<string> PopularHateFoodTags { get; init; } = new();
+    public List<string> PopularBeverageTags { get; init; } = new();
+    public List<string> PopularHateBeverageTags { get; init; } = new();
     public bool FamousShopEnabled { get; init; }
 
     public static RecommendationStateSnapshot From(RecommendationState state, bool inventoryReadReady = false)
@@ -221,6 +232,11 @@ internal sealed class RecommendationStateSnapshot
             PlacedCookerStatus = state.PlacedCookerStatus,
             PopularFoodTag = state.PopularFoodTag,
             PopularHateFoodTag = state.PopularHateFoodTag,
+            PopularityTagsAvailable = inventoryReadReady && state.PopularityTagsAvailable,
+            PopularFoodTags = inventoryReadReady && state.PopularityTagsAvailable ? state.PopularFoodTags.ToList() : new(),
+            PopularHateFoodTags = inventoryReadReady && state.PopularityTagsAvailable ? state.PopularHateFoodTags.ToList() : new(),
+            PopularBeverageTags = inventoryReadReady && state.PopularityTagsAvailable ? state.PopularBeverageTags.ToList() : new(),
+            PopularHateBeverageTags = inventoryReadReady && state.PopularityTagsAvailable ? state.PopularHateBeverageTags.ToList() : new(),
             FamousShopEnabled = state.FamousShopEnabled,
         };
     }

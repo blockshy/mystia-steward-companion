@@ -12,6 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/AutomationActionYieldPolicy.cs" Link="AutomationActionYieldPolicy.cs" />
     <Compile Include="../../mods/bepinex/src/Save/AutomationOrderConfigurationPolicy.cs" Link="AutomationOrderConfigurationPolicy.cs" />
     <Compile Include="../../mods/bepinex/src/Save/AutomationCookerStartPolicy.cs" Link="AutomationCookerStartPolicy.cs" />
     <Compile Include="../../mods/bepinex/src/Save/AutomationCookingJobLifecycle.cs" Link="AutomationCookingJobLifecycle.cs" />

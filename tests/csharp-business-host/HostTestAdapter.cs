@@ -175,6 +175,10 @@ namespace MystiaStewardCompanion.LocalApi
         {
             var request = new OrderPreparationRequest { AutomationEpoch = epoch, IsBusinessInputCurrent = current,
                 TraceId = ReadStringQuery(query, "traceId"), OrderKey = ReadStringQuery(query, "orderKey"),
+                // 持续流必须传递生产动作开关，不能让替身忽略请求而无条件执行所有动作。
+                AutoTakeBeverage = string.Equals(ReadStringQuery(query, "autoTakeBeverage"), "true", StringComparison.OrdinalIgnoreCase),
+                AutoStartCooking = string.Equals(ReadStringQuery(query, "autoStartCooking"), "true", StringComparison.OrdinalIgnoreCase),
+                OrderLifecycleSequence = ReadIntQuery(query, "orderLifecycleSequence", -1),
                 RecipeId = ReadIntQuery(query, "recipeId", -1), BeverageId = ReadIntQuery(query, "beverageId", -1) };
             return ToJson(action(request));
         }

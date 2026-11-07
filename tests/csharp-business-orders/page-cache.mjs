@@ -78,7 +78,7 @@ export async function verifyPageCache() {
         beverages: service.deriveBeverageRowsFromCandidates(drinks, foods, options) };
     };
     const cases = []; const requests = [];
-    function scenario(label, change, hit, { normal = false, different = false, prepare } = {}) {
+    function scenario(label, change, hit, { normal = false, different = false, prepare, withoutOracle = false } = {}) {
       const original = structuredClone(basis);
       // data.status 属于仍完整保留的目录值，用实际键隔离场景，不能用已经排除的原始签名假隔离。
       original.data.status = `page-cache-${label}`;
@@ -88,7 +88,7 @@ export async function verifyPageCache() {
       const start = requests.length;
       for (const [args, cached] of [[original, false], [original, true], [changed, false], [changed, true]])
         requests.push({ operation: cached ? 'page-cached' : 'page', args });
-      cases.push({ label, start, hit, different, expected: [clean(oracle(original)), clean(oracle(changed))] });
+      cases.push({ label, start, hit, different, expected: withoutOracle ? null : [clean(oracle(original)), clean(oracle(changed))] });
     }
 
     for (const normal of [false, true]) {
@@ -107,6 +107,15 @@ export async function verifyPageCache() {
       }, true, { normal });
       scenario(`${prefix}-popular`, (_, runtime) => { runtime.popularFoodTag = '鲜'; }, false, { normal, different: true });
       scenario(`${prefix}-popular-hate`, (_, runtime) => { runtime.popularHateFoodTag = '素'; }, false, { normal, different: true });
+      for (const field of ['popularFoodTags', 'popularHateFoodTags', 'popularBeverageTags', 'popularHateBeverageTags']) {
+        scenario(`${prefix}-full-${field}`, (_, runtime) => { runtime[field] = [field.includes('Beverage') ? '水果' : '鲜']; }, false,
+          { normal, different: true, withoutOracle: true, prepare: value => {
+            Object.assign(value.snapshot.recommendationState, { popularityTagsAvailable: true,
+              popularFoodTags: [], popularHateFoodTags: [], popularBeverageTags: [], popularHateBeverageTags: [] });
+            // 稀客酒水行仅展示命中标签；明确喜欢两个流行标记，保证其动态变化可见。
+            value.data.rareCustomers[0].beverageTags.push('流行喜爱', '流行厌恶');
+          } });
+      }
       scenario(`${prefix}-famous-shop`, (_, runtime) => { runtime.famousShopEnabled = true; }, false, { normal });
       scenario(`${prefix}-available-recipes`, (_, runtime) => { runtime.availableRecipeIds = [11]; }, false, { normal, different: true });
       scenario(`${prefix}-available-beverages`, (_, runtime) => { runtime.availableBeverageIds = [22]; }, false, { normal, different: true });
@@ -178,8 +187,10 @@ export async function verifyPageCache() {
       const [plain, cold, changedPlain, changedCached] = responses.slice(test.start, test.start + 4);
       assert.deepStrictEqual(cold.result, plain.result, `${test.label}: 冷缓存完整结果`);
       assert.deepStrictEqual(changedCached.result, changedPlain.result, `${test.label}: 变化后完整结果`);
-      assert.deepStrictEqual(plain.result, test.expected[0], `${test.label}: 首次冻结TS对照`);
-      assert.deepStrictEqual(changedPlain.result, test.expected[1], `${test.label}: 变化后冻结TS对照`);
+      if (test.expected) {
+        assert.deepStrictEqual(plain.result, test.expected[0], `${test.label}: 首次冻结TS对照`);
+        assert.deepStrictEqual(changedPlain.result, test.expected[1], `${test.label}: 变化后冻结TS对照`);
+      }
       assert.ok(cold.cacheMisses > plain.cacheMisses, `${test.label}: 首次必须真正计算`);
       if (test.hit) {
         assert.equal(changedCached.cacheMisses, cold.cacheMisses, `${test.label}: 无关观察不得新增未命中`);
@@ -205,6 +216,6 @@ export async function verifyPageCache() {
       assert.equal(response.cacheBytes, initial.cacheBytes, `continuous-${index}: 缓存正文大小应稳定`);
       assert.ok(response.cacheEntries <= 32 && response.cacheBytes <= 32 * 1024 * 1024);
     }
-    console.log(`PASS page cache runtime closure: ${cases.length} temporal scenarios, ${cases.length * 2} complete uncached comparisons, ${cases.length * 2 + 48} frozen TS comparisons, 48 stable-slot observations; input ownership checked by host.`);
+    console.log(`PASS page cache runtime closure: ${cases.length} temporal scenarios, ${cases.length * 2} complete uncached comparisons, ${cases.filter(test => test.expected).length * 2 + 48} frozen TS comparisons, 48 stable-slot observations; input ownership checked by host.`);
   } finally { await vite.close(); }
 }

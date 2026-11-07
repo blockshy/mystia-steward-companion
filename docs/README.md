@@ -19,6 +19,7 @@
 | 文档 | 唯一职责 |
 | --- | --- |
 | [项目架构](architecture.md) | 组件边界、平台边界和主要数据流 |
+| [本机推荐计算进程](recommendation-worker.md) | 进程所有权、版本传输、完整结果转发、故障撤销和验证边界 |
 | [项目事实与决策索引](repo-memory.md) | 当前稳定决策的短索引，以及各决策的权威文档入口 |
 | [开发约定](development-conventions.md) | 跨模块命名、编码、失败策略、变更与文档维护规则 |
 | [Mod 开发入口](../mods/bepinex/README.dev.md) | BepInEx 子项目地图、最短上手步骤和专题导航 |

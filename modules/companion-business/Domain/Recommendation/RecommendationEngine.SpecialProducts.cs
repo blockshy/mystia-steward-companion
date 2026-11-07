@@ -13,6 +13,7 @@ public static partial class RecommendationEngine
     /// </summary>
     public static JsonArray BuildDarkCuisineCandidates(JsonObject data, JsonObject demand, JsonObject context)
     {
+        if (!IsPopularityContextAvailable(context)) return new JsonArray();
         var products = Objects(data["specialProducts"])
             .Where(p => Integer(p["id"]) && Num(p["id"]) == -1 && Str(p["productKind"]) == "dark-cuisine")
             .Take(2).ToArray();

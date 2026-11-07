@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../modules/companion-business/MystiaStewardCompanion.Business.csproj" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeKoishiRuleState.cs" Link="RuntimeKoishiRuleState.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeKoishiRuleReader.cs" Link="RuntimeKoishiRuleReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeConcreteCollectionReader.cs" Link="RuntimeConcreteCollectionReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeGuestPreferenceProjection.cs" Link="RuntimeGuestPreferenceProjection.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimePopularityTagReader.cs" Link="RuntimePopularityTagReader.cs" />
+  </ItemGroup>
+</Project>

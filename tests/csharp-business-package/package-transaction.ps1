@@ -2,7 +2,7 @@
 <#
 将真实打包入口复制到仓库 temp 内的人工布局，注入固定的源身份元数据，验证全树打包和
 旧 dist 保护。载荷只是文本占位，不调用 exe、不读取游戏或正式编译目录。
-仅本夹具用文件存在门禁替代真实 PE/VS 检查；该检查由 windows-runtime-audit 和真实包证据独立覆盖。
+仅本夹具用文件存在门禁替代真实 PE/VS/自包含运行闭包检查；原检查由对应 audit 和真实包证据覆盖。
 #>
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -12,6 +12,7 @@ $modRoot = Join-Path $fixture 'mods/bepinex'
 $output = Join-Path $modRoot 'bin/Release'
 $runner = Join-Path $fixture 'apps/companion-flutter/build/windows/x64/runner/Release'
 $updater = Join-Path $fixture 'native/updater/target/release/mystia-steward-companion-updater.exe'
+$worker = Join-Path $fixture 'apps/companion-worker/bin/Release/publish/win-x64'
 function Write-Fixture([string]$Path, [string]$Content) {
     if (-not [IO.Path]::GetFullPath($Path).StartsWith($fixture + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw '拒绝写入夹具外。' }
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
@@ -38,6 +39,20 @@ for(const name of ['msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','THIRD
   if(!existsSync(path.join(process.argv[3],name)))process.exit(1);
 }
 '@
+# 这里只替换载荷格式检查，不替换生产的清单、打包或事务。真实Worker闭包由独立专项覆盖。
+$workerStub = @"
+import { readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { workerRequiredFiles } from '$module';
+const [,directory,plugin]=process.argv.slice(2);
+for(const name of workerRequiredFiles)if(statSync(path.join(directory,name)).size===0)throw new Error('empty worker payload');
+if(plugin)for(const name of ['MystiaStewardCompanion.Worker.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Contracts.dll'])
+  if(!readFileSync(path.join(directory,name)).equals(readFileSync(path.join(plugin,name))))throw new Error('mixed worker assembly');
+"@
+Write-Fixture (Join-Path $fixture 'scripts/worker-runtime.mjs') $workerStub
+$workerFiles = @(& node --input-type=module -e "import {workerRequiredFiles} from '$module'; console.log(JSON.stringify(workerRequiredFiles));" | ConvertFrom-Json)
+if ($LASTEXITCODE -ne 0) { throw '读取Worker必需清单失败。' }
+foreach ($name in @($workerFiles) + @('System.Text.Json.dll')) { Write-Fixture (Join-Path $worker $name) "fixture-$name" }
 foreach ($name in @('mystia-steward-companion.exe','flutter_windows.dll','test_plugin.dll','data/icudtl.dat','data/flutter_assets/example.txt','data/flutter_assets/assets/help-content.json','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','THIRD-PARTY-NOTICES.txt','data/app.so','data/flutter_assets/AssetManifest.bin','data/flutter_assets/FontManifest.json','data/flutter_assets/NOTICES.Z')) { Write-Fixture (Join-Path $runner $name) "fixture-$name" }
 Write-Fixture $updater 'fixture-updater'
 Write-Fixture (Join-Path $output 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod'
@@ -45,7 +60,21 @@ $previous = Join-Path $modRoot 'dist/previous.txt'; Write-Fixture $previous 'pre
 $rejected = $false
 try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
 if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw '缺少业务 DLL 时未保留原 dist。' }
-foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll')) { Write-Fixture (Join-Path $output $name) "fixture-$name" }
+foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) { Write-Fixture (Join-Path $output $name) "fixture-$name" }
+# 自包含目录逐项遗漏/空文件，都必须在替换旧包之前失败。
+foreach ($name in $workerFiles) {
+    Remove-Item -LiteralPath (Join-Path $worker $name)
+    $rejected = $false
+    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw "缺少Worker $name 时未保留原 dist。" }
+    Write-Fixture (Join-Path $worker $name) ''
+    $rejected = $false
+    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw "空Worker $name 时未保留原 dist。" }
+    Write-Fixture (Join-Path $worker $name) "fixture-$name"
+}
+# 模拟同源码不同构建目录造成PE摘要不同。最终包须以Mod三库为准，原publish保持原字节。
+Write-Fixture (Join-Path $worker 'MystiaStewardCompanion.Business.dll') 'same-source-different-outputpath-build'
 # CRT、启动数据及许可逐一在清单生成前遗漏时均应拒绝，并保留原 dist。
 foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','data/app.so','data/icudtl.dat','data/flutter_assets/AssetManifest.bin','data/flutter_assets/FontManifest.json','data/flutter_assets/NOTICES.Z','THIRD-PARTY-NOTICES.txt')) {
     Remove-Item -LiteralPath (Join-Path $runner $name)
@@ -100,7 +129,13 @@ foreach ($name in @('client-data', 'data/Client-Data', 'preferences.json', 'wind
 if (Test-Path -LiteralPath $previous) { throw '旧 dist 未成套替换。' }
 $package = Join-Path $modRoot 'dist/mystia-steward-companion'
 $manifest = Get-Content -LiteralPath (Join-Path $package 'package-manifest.json') -Raw | ConvertFrom-Json
-if ($manifest.files.Count -ne 18) { throw '完整清单遗漏插件、运行库、许可或资源。' }
+$expectedFiles = 19 + $workerFiles.Count + 1 # 原18项 + 根Worker库 + 完整Worker树（含非关键依赖）。
+if ($manifest.files.Count -ne $expectedFiles) { throw '完整清单遗漏插件、运行库、许可或资源。' }
+if (-not (Test-Path -LiteralPath (Join-Path $package 'worker/System.Text.Json.dll'))) { throw '只复制关键清单，遗漏完整Worker闭包。' }
+foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) {
+    if ((Get-FileHash -LiteralPath (Join-Path $package $name)).Hash -cne (Get-FileHash -LiteralPath (Join-Path $package "worker/$name")).Hash) { throw '最终包根与Worker共享库不同字节。' }
+}
+if ([IO.File]::ReadAllText((Join-Path $worker 'MystiaStewardCompanion.Business.dll')) -cne 'same-source-different-outputpath-build') { throw '打包改写了原Worker publish输入。' }
 foreach ($entry in $manifest.files) {
     if ((Get-FileHash -LiteralPath (Join-Path $package $entry.path)).Hash.ToLowerInvariant() -cne $entry.sha256) { throw "SHA-256错误：$($entry.path)" }
 }
@@ -108,7 +143,7 @@ foreach ($archiveName in @('mystia-steward-companion-bepinex.zip','mystia-stewar
     $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $modRoot "dist/$archiveName"))
     try {
         $entries = @($zip.Entries | Where-Object Name)
-        $expectedCount = if ($archiveName -like '*bepinex.zip') { 19 } else { 15 }
+        $expectedCount = if ($archiveName -like '*bepinex.zip') { $expectedFiles + 1 } else { 15 }
         if ($entries.Count -ne $expectedCount) { throw "ZIP载荷集合错误：$archiveName" }
         if ($archiveName -like '*windows-x64.zip' -and @($entries | Where-Object { -not $_.FullName.StartsWith('mystia-steward-companion-windows-x64/', [StringComparison]::Ordinal) }).Count) {
             throw '独立 ZIP 缺少唯一产品目录。'
@@ -116,4 +151,4 @@ foreach ($archiveName in @('mystia-steward-companion-bepinex.zip','mystia-stewar
     } finally { $zip.Dispose() }
 }
 if (@(Get-ChildItem -LiteralPath $modRoot -Directory | Where-Object Name -Match '^dist\.(staging|backup)-').Count) { throw '打包事务残留。' }
-Write-Output "PASS：关键载荷遗漏/零长度、退役图片、运行数据及便携文件污染均拒绝并保留输入/旧dist；18文件Mod清单与唯一目录便携ZIP逐字节对应。证据：$fixture"
+Write-Output "PASS：关键载荷遗漏/零长度与输入污染均拒绝并保留输入/旧dist；最终Worker共享库同字节且源publish未改；$expectedFiles 文件Mod清单与唯一目录便携ZIP逐字节对应。证据：$fixture"

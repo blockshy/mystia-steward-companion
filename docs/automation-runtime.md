@@ -24,6 +24,8 @@
 
 直接送达料理或酒水的配置必须同时允许完成订单；无效组合在前端归一化、请求解析和 C# 副作用入口三处拒绝，不保留旧配置语义。
 
+业务帧还绑定本次计算进程epoch。子进程退出、超时或协议错误立即原子撤销epoch并唤醒宿主，尚未提交的命令失效；已开始的锅次仍由Mod保留跟踪，不因计算进程重启重复开锅、送酒或评价。具体边界见[计算进程](recommendation-worker.md)。
+
 ## 教学经营门禁
 
 `RuntimeNightBusinessAutomationGate` 只在 Unity 主线程读取精确 `MonoSingleton<NightSceneDirector>.Instance.IsInTutorial`：
@@ -70,6 +72,10 @@
 `stage`、`reasonCode`、`jobId` 与 `retryAfterMs` 是状态机输入；前端不得解析中文消息推断行为。`waiting` 和 `interrupted` 不清零已有阶段失败次数，只有真实进展才重置相应停滞状态。
 
 稀客参与准入的三种暂态读取/同步原因返回`waiting/participation`，只适用于确定尚未进入游戏动作的拒绝。编排器保留原阶段、已制作/送达事实、料理任务与重试/回退预算，释放本次未执行计划的预约，至少等待500ms后依据当前完整投影重新计划，不立即执行旧续接。只有精确原因且没有任何成功动作、任务创建或人工屏障证据时采用此路径；其他`blocked`不转为等待。完整性检查继续禁止未知状态写入，真实手动暂停也不会自动解除。具体原因见[稀客调度](rare-order-participation.md)。
+
+宿主自动化在本次送酒已完整确认、尚未提交开锅且专用分支允许时，可返回 `waiting/cooking-start`、`reasonCode=beverage-committed-yield`。回执必须同时明确 `ok=true`、`servedBeverage=true`、`prepared=false`、`servedFood=false`、`completedOrder=false`，含本次成功且非跳过的 `beverage-delivered` 步骤，没有任务句柄或失败。协调器保存送酒事实并释放尚未使用的预约，不把该回执认作已开锅，不接续旧 payload。当前完整订单快照确认同一生命周期酒水已送达后，才解除该组普通800/1500ms节流，由当前推荐、库存、权限和厨具身份重新生成请求；等待项不占用并发名额。未知、重复、过期作用域或不确定提交不享有该快速重规划路径。
+
+分帧边界位于完整事务之间。第一笔扣料至 `SetCook`、QTE、计时启动、原生回调、回调后锅次核验及任务登记仍连续在主线程执行；送料理的 InAir 设置、桌面显示、清除与最终 setter 确认也不能中途让出。已确认清锅后的评价可在后续 poll 中重新核验许可与订单身份。Unity 对象和旧库存结论不作为跨帧执行凭据；失败与不确定性继续走原有屏障，不自动补扣或重开。
 
 两项恢复上限在普客与稀客表单中共享同一配置值，但按每笔订单分别计数：
 

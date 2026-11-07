@@ -13,10 +13,14 @@ internal static class RuntimeCookerAlphaMask
     private const int MaximumSourceEdge = 2048;
     private const int MaximumCropEdge = 256;
     private const int MaximumEntries = 16;
+    // 显式写出旧版16条×256²×RGBA32的理论最大值；不能用更小总量让原本合法的活跃
+    // 遮罩降级为原图。此上限没有扩大条目数、裁剪尺寸或原图范围，只约束新增的闲置驻留。
+    private const int MaximumRetainedBytes = MaximumEntries * MaximumCropEdge * MaximumCropEdge * 4;
     private const string TextureName = "MystiaStewardCompanion.CookerAlphaMask";
     private static readonly Dictionary<MaskKey, MaskEntry> Entries = new();
     private static readonly Dictionary<MaskKey, string> Failures = new();
     private static long _failureSession = long.MinValue;
+    private static long _accessSequence;
 
     /// <summary>
     /// 渲染增强入口：同一经营会话中的失败图集区域只尝试一次，后续直接返回诊断供调用者保留原图显示。
@@ -34,6 +38,7 @@ internal static class RuntimeCookerAlphaMask
         var session = RuntimeNightBusinessLifecycle.Snapshot.Generation;
         if (_failureSession != session)
         {
+            ReleaseUnused();
             Failures.Clear();
             _failureSession = session;
         }
@@ -51,7 +56,7 @@ internal static class RuntimeCookerAlphaMask
         }
         try
         {
-            lease = AcquireCore(source, key);
+            lease = AcquireCore(source, key, retainWhenUnused: true);
             return true;
         }
         catch (Exception exception)
@@ -96,27 +101,41 @@ internal static class RuntimeCookerAlphaMask
         if (left < 0 || bottom < 0 || right > width || top > height
             || cropWidth is < 1 or > MaximumCropEdge || cropHeight is < 1 or > MaximumCropEdge)
             throw new InvalidOperationException("cooker alpha mask crop exceeds bounded dimensions");
-        return new MaskKey(source.Pointer, width, height, left, bottom, cropWidth, cropHeight);
+        return new MaskKey(source.Pointer, source.GetInstanceID(), RuntimeNightBusinessLifecycle.Snapshot.Generation,
+            width, height, left, bottom, cropWidth, cropHeight);
     }
 
-    private static Lease AcquireCore(Texture2D source, MaskKey key)
+    private static Lease AcquireCore(Texture2D source, MaskKey key, bool retainWhenUnused = false)
     {
         if (Entries.TryGetValue(key, out var cached))
         {
             if (cached.Texture != null)
             {
                 cached.References = checked(cached.References + 1);
+                cached.RetainWhenUnused |= retainWhenUnused;
+                cached.LastAccess = ++_accessSequence;
                 return new Lease(cached);
             }
             // 旧租约按条目对象身份释放，不会误删在相同键下重新生成的新缓存。
             Entries.Remove(key);
         }
-        if (Entries.Count >= MaximumEntries)
+        var requiredBytes = checked(key.Width * key.Height * 4);
+        // 只淘汰无人使用的自有遮罩。活跃租约不可被容量压力撤销；容量不足时沿用调用方的
+        // 原纹理安全回退。临时零目标留下的资源最多16条/4MiB，不随订单数量无界增长。
+        while (Entries.Count >= MaximumEntries || Entries.Values.Sum(entry => entry.Bytes) + requiredBytes > MaximumRetainedBytes)
+        {
+            MaskEntry? oldest = null;
+            foreach (var entry in Entries.Values)
+                if (entry.References == 0 && (oldest == null || entry.LastAccess < oldest.LastAccess)) oldest = entry;
+            if (oldest == null) break;
+            RemoveUnused(oldest);
+        }
+        if (Entries.Count >= MaximumEntries || Entries.Values.Sum(entry => entry.Bytes) + requiredBytes > MaximumRetainedBytes)
             throw new InvalidOperationException("cooker alpha mask cache capacity exceeded; " + Describe(key));
         var texture = CreateMask(source, key);
         try
         {
-            var entry = new MaskEntry(key, texture);
+            var entry = new MaskEntry(key, texture) { RetainWhenUnused = retainWhenUnused, LastAccess = ++_accessSequence };
             var lease = new Lease(entry);
             Entries.Add(key, entry);
             return lease;
@@ -129,12 +148,33 @@ internal static class RuntimeCookerAlphaMask
     }
 
     /// <summary>
+    /// 经营暂停、退出、代次变更时由主线程释放闲置自有纹理。仍被活跃视觉持有的条目只取消
+    /// 闲置保留资格，等最后租约归还后销毁；不会误释放游戏图集或其它视觉仍用的纹理。
+    /// </summary>
+    internal static void ReleaseUnused()
+    {
+        EnsureMainThread();
+        foreach (var entry in Entries.Values.ToArray())
+        {
+            entry.RetainWhenUnused = false;
+            if (entry.References == 0) RemoveUnused(entry);
+        }
+    }
+
+    private static void RemoveUnused(MaskEntry entry)
+    {
+        if (Entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry)) Entries.Remove(entry.Key);
+        if (entry.Texture != null) UnityEngine.Object.Destroy(entry.Texture);
+    }
+
+    /// <summary>
     /// 将精确图集 UV 矩形显式绘制到同尺寸的小型浮点目标，不复制或读回完整图集。
     /// Sprites/Default 在透明目标上的预乘混合保留源 alpha；本方法只取 alpha，RGB 统一写白，
     /// 因而无需反预乘 RGB 或推测颜色空间，也不手工猜测 D3D 纹理翻转。
     /// </summary>
     private static Texture2D CreateMask(Texture2D source, MaskKey key)
     {
+        using var totalScope = RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.mask.total");
         Material? material = null;
         RenderTexture? target = null;
         Texture2D? readback = null;
@@ -147,60 +187,65 @@ internal static class RuntimeCookerAlphaMask
         var stage = "shader";
         try
         {
-            var shader = Shader.Find("Sprites/Default");
-            if (shader == null || !shader.isSupported
-                || !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat))
-                throw new InvalidOperationException("explicit sprite extraction is unsupported");
-            stage = "material";
-            material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
-            material.SetColor("_Color", Color.white);
-            material.SetColor("_RendererColor", Color.white);
-            material.SetVector("_Flip", new Vector4(1, 1, 1, 1));
-            material.mainTexture = source;
-            stage = "render-target";
-            target = RenderTexture.GetTemporary(key.Width, key.Height, 0,
-                RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear);
-            if (target == null) throw new InvalidOperationException("render target unavailable");
-            target.filterMode = FilterMode.Point;
-            target.wrapMode = TextureWrapMode.Clamp;
-            RenderTexture.active = target;
-            GL.sRGBWrite = false;
-            stage = "clear";
-            GL.Clear(true, true, Color.clear);
-            stage = "push-matrix";
-            GL.PushMatrix();
-            matrixPushed = true;
-            stage = "pixel-matrix";
-            GL.LoadPixelMatrix(0, key.Width, 0, key.Height);
-            stage = "set-pass";
-            if (!material.SetPass(0)) throw new InvalidOperationException("sprite material pass unavailable");
-            stage = "begin";
-            GL.Begin(GL.TRIANGLES);
-            drawing = true;
-            stage = "draw";
-            GL.Color(Color.white);
-            var left = key.Left / (float)key.SourceWidth;
-            var right = (key.Left + key.Width) / (float)key.SourceWidth;
-            var bottom = key.Bottom / (float)key.SourceHeight;
-            var top = (key.Bottom + key.Height) / (float)key.SourceHeight;
-            // 与现有图片提取器相同，屏幕坐标和 ReadPixels 均从左下角起算。
-            // 两个三角形恰好覆盖裁剪矩形，精灵的透明轮廓仍来自采样 alpha，最终世界网格保持原形状。
-            Emit(0, 0, left, bottom);
-            Emit(key.Width, 0, right, bottom);
-            Emit(key.Width, key.Height, right, top);
-            Emit(0, 0, left, bottom);
-            Emit(key.Width, key.Height, right, top);
-            Emit(0, key.Height, left, top);
-            stage = "end";
-            GL.End();
-            drawing = false;
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.mask.draw"))
+            {
+                var shader = Shader.Find("Sprites/Default");
+                if (shader == null || !shader.isSupported
+                    || !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat))
+                    throw new InvalidOperationException("explicit sprite extraction is unsupported");
+                stage = "material";
+                material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                material.SetColor("_Color", Color.white);
+                material.SetColor("_RendererColor", Color.white);
+                material.SetVector("_Flip", new Vector4(1, 1, 1, 1));
+                material.mainTexture = source;
+                stage = "render-target";
+                target = RenderTexture.GetTemporary(key.Width, key.Height, 0,
+                    RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear);
+                if (target == null) throw new InvalidOperationException("render target unavailable");
+                target.filterMode = FilterMode.Point;
+                target.wrapMode = TextureWrapMode.Clamp;
+                RenderTexture.active = target;
+                GL.sRGBWrite = false;
+                stage = "clear";
+                GL.Clear(true, true, Color.clear);
+                stage = "push-matrix";
+                GL.PushMatrix();
+                matrixPushed = true;
+                stage = "pixel-matrix";
+                GL.LoadPixelMatrix(0, key.Width, 0, key.Height);
+                stage = "set-pass";
+                if (!material.SetPass(0)) throw new InvalidOperationException("sprite material pass unavailable");
+                stage = "begin";
+                GL.Begin(GL.TRIANGLES);
+                drawing = true;
+                stage = "draw";
+                GL.Color(Color.white);
+                var left = key.Left / (float)key.SourceWidth;
+                var right = (key.Left + key.Width) / (float)key.SourceWidth;
+                var bottom = key.Bottom / (float)key.SourceHeight;
+                var top = (key.Bottom + key.Height) / (float)key.SourceHeight;
+                // 与现有图片提取器相同，屏幕坐标和 ReadPixels 均从左下角起算。
+                // 两个三角形恰好覆盖裁剪矩形，精灵的透明轮廓仍来自采样 alpha，最终世界网格保持原形状。
+                Emit(0, 0, left, bottom);
+                Emit(key.Width, 0, right, bottom);
+                Emit(key.Width, key.Height, right, top);
+                Emit(0, 0, left, bottom);
+                Emit(key.Width, key.Height, right, top);
+                Emit(0, key.Height, left, top);
+                stage = "end";
+                GL.End();
+                drawing = false;
+            }
             stage = "readback-create";
             readback = new Texture2D(key.Width, key.Height, TextureFormat.RGBAFloat, false, true)
                 { hideFlags = HideFlags.HideAndDontSave };
             stage = "read-pixels";
-            readback.ReadPixels(new Rect(0, 0, key.Width, key.Height), 0, 0, false);
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.mask.readback"))
+                readback.ReadPixels(new Rect(0, 0, key.Width, key.Height), 0, 0, false);
             stage = "get-pixels";
-            var samples = readback.GetPixels();
+            Il2CppStructArray<Color> samples;
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.mask.pixels")) samples = readback.GetPixels();
             if (samples.Length != key.Width * key.Height)
                 throw new InvalidOperationException("pixel count mismatch");
             var pixels = new Il2CppStructArray<Color32>(samples.Length);
@@ -224,8 +269,11 @@ internal static class RuntimeCookerAlphaMask
                 wrapMode = TextureWrapMode.Clamp
             };
             stage = "mask-upload";
-            mask.SetPixels32(pixels);
-            mask.Apply(false, true);
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.mask.upload"))
+            {
+                mask.SetPixels32(pixels);
+                mask.Apply(false, true);
+            }
         }
         catch (Exception exception) { failure = DescribeFailure(stage, key, exception); }
         finally
@@ -279,7 +327,8 @@ internal static class RuntimeCookerAlphaMask
     private static bool Finite(Vector2 value) => float.IsFinite(value.x) && float.IsFinite(value.y);
 
     /// <summary>
-    /// 租约只代表一个使用方；可重复释放，最后一个使用方释放时立即回收自有遮罩。
+    /// 租约只代表一个使用方；可重复释放。直接申请在最后归还时回收；会话缓存申请可在
+    /// 无使用方时保留自有遮罩，受条目/字节上限、会话身份和显式生命周期释放共同约束。
     /// 原纹理身份与裁剪参数按值保存，绝不将游戏图集包装跨帧保存在缓存中。
     /// </summary>
     internal sealed class Lease : IDisposable
@@ -333,6 +382,8 @@ internal static class RuntimeCookerAlphaMask
             _entry = null;
             entry.References--;
             if (entry.References != 0) return;
+            if (entry.RetainWhenUnused && entry.Key.Session == RuntimeNightBusinessLifecycle.Snapshot.Generation
+                && entry.Texture != null) return;
             if (Entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
                 Entries.Remove(entry.Key);
             if (entry.Texture != null) UnityEngine.Object.Destroy(entry.Texture);
@@ -340,7 +391,7 @@ internal static class RuntimeCookerAlphaMask
     }
 
     /// <summary>纹理尺寸计入键，避免同一指针资产在原位重建为不同尺寸时错误复用 UV 映射。</summary>
-    internal readonly record struct MaskKey(nint SourcePointer, int SourceWidth, int SourceHeight,
+    internal readonly record struct MaskKey(nint SourcePointer, int SourceInstanceId, long Session, int SourceWidth, int SourceHeight,
         int Left, int Bottom, int Width, int Height);
 
     /// <summary>只持有 Mod 自有纹理。引用计数由主线程上的租约获取与释放成对维护。</summary>
@@ -355,5 +406,8 @@ internal static class RuntimeCookerAlphaMask
         internal MaskKey Key { get; }
         internal Texture2D Texture { get; }
         internal int References { get; set; } = 1;
+        internal bool RetainWhenUnused { get; set; }
+        internal long LastAccess { get; set; }
+        internal int Bytes => checked(Key.Width * Key.Height * 4);
     }
 }

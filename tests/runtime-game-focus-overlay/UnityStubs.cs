@@ -35,15 +35,36 @@ namespace UnityEngine
     internal static class Probe
     {
         public static int Writes, Created, Destroyed, InputReads, Decoded, TextureCreated;
+        public static int ColorWrites, ImageBindings;
         public static int MainThread = Environment.CurrentManagedThreadId;
         public static readonly List<GameObject> Objects = new();
+        public static readonly List<Font> Fonts = new();
         public static bool RejectFont;
-        public static void Reset() { Writes = Created = Destroyed = InputReads = Decoded = TextureCreated = 0; Objects.Clear(); RejectFont = false; }
+        public static void Reset() { Writes = Created = Destroyed = InputReads = Decoded = TextureCreated = 0; Objects.Clear(); Fonts.Clear(); RejectFont = false; }
         public static void MainOnly() { if (Environment.CurrentManagedThreadId != MainThread) throw new InvalidOperationException("后台访问Unity"); }
+        /// <summary>
+        /// 仅模拟原生资源卸载的可达性边界：普通CLR字段不是Unity组件引用；尚无Text使用且
+        /// 未声明DontUnloadUnusedAsset的动态字体可以被卸载。显式调用，不能拿此替身推断实机已卸载哪一项。
+        /// </summary>
+        public static void UnloadUnusedFonts()
+        {
+            MainOnly();
+            foreach (var font in Fonts.Where(font => !font.Destroyed))
+                if ((font.hideFlags & HideFlags.DontUnloadUnusedAsset) == 0
+                    && !Objects.Any(node => node.Exists && ReferenceEquals(node.Maybe<UnityEngine.UI.Text>()?.font, font)))
+                    Object.Destroy(font);
+        }
     }
     public class Object
     {
         public bool Destroyed;
+        // Unity原生对象销毁后仍可能有CLR包装；== null必须模拟原生存活判断，而非引用比较。
+        public static bool operator ==(Object? left, Object? right) => ReferenceEquals(left, null)
+            ? ReferenceEquals(right, null) || right.Destroyed
+            : ReferenceEquals(right, null) ? left.Destroyed : ReferenceEquals(left, right);
+        public static bool operator !=(Object? left, Object? right) => !(left == right);
+        public override bool Equals(object? other) => ReferenceEquals(this, other);
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
         public HideFlags hideFlags;
         public static void Destroy(Object target) { Probe.MainOnly(); target.Destroyed = true; Probe.Destroyed++; }
         public static void DontDestroyOnLoad(Object target) { }
@@ -87,6 +108,7 @@ namespace UnityEngine
         public T Get<T>() where T : Component => (T)_components[typeof(T)];
         public T? Maybe<T>() where T : Component => _components.TryGetValue(typeof(T), out var component) ? (T)component : null;
         public bool Active => activeSelf && !Destroyed && (transform.Parent == null || transform.Parent.gameObject.Active);
+        public bool Exists => !Destroyed && (transform.Parent == null || transform.Parent.gameObject.Exists);
     }
     public readonly record struct Vector2(float x, float y);
     public readonly record struct Vector3(float x, float y, float z);
@@ -94,7 +116,8 @@ namespace UnityEngine
     public readonly record struct Rect(float x, float y, float width, float height);
     public readonly record struct Color(float r, float g, float b, float a);
     public readonly record struct Color32(byte r, byte g, byte b, byte a);
-    public enum HideFlags { HideAndDontSave }
+    [Flags]
+    public enum HideFlags { None = 0, DontUnloadUnusedAsset = 32, HideAndDontSave = 61 }
     public enum FilterMode { Point, Bilinear }
     public enum TextureWrapMode { Clamp }
     public enum TextureFormat { RGBA32 }
@@ -150,7 +173,12 @@ namespace UnityEngine
     }
     public sealed class Font : Object
     {
-        public static Font? CreateDynamicFontFromOSFont(string family, int size) => Probe.RejectFont ? null : new();
+        public static Font? CreateDynamicFontFromOSFont(string family, int size)
+        {
+            Probe.MainOnly();
+            if (Probe.RejectFont) return null;
+            var font = new Font(); Probe.Fonts.Add(font); return font;
+        }
     }
     public enum TextAnchor { UpperLeft = 0, MiddleCenter = 4 }
     public enum FontStyle { Normal, Bold }
@@ -172,15 +200,15 @@ namespace UnityEngine.UI
         public UnityEngine.Sprite? sprite { get; set; }
         private UnityEngine.Color _color;
         private bool _raycast;
-        public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; } }
+        public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; UnityEngine.Probe.ColorWrites++; } }
         public bool raycastTarget { get => _raycast; set { _raycast = value; UnityEngine.Probe.Writes++; } }
     }
     public sealed class RawImage : UnityEngine.Component
     {
         private UnityEngine.Color _color;
         private UnityEngine.Texture? _texture;
-        public UnityEngine.Texture? texture { get => _texture; set { _texture = value; UnityEngine.Probe.Writes++; } }
-        public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; } }
+        public UnityEngine.Texture? texture { get => _texture; set { _texture = value; UnityEngine.Probe.Writes++; UnityEngine.Probe.ImageBindings++; } }
+        public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; UnityEngine.Probe.ColorWrites++; } }
         public bool raycastTarget { get; set; }
     }
     public sealed class Text : UnityEngine.Component
@@ -190,7 +218,7 @@ namespace UnityEngine.UI
         private UnityEngine.Color _color;
         public string text { get => _text; set { _text = value; UnityEngine.Probe.Writes++; } }
         public int fontSize { get => _fontSize; set { _fontSize = value; UnityEngine.Probe.Writes++; } }
-        public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; } }
+        public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; UnityEngine.Probe.ColorWrites++; } }
         public bool supportRichText { get; set; }
         public bool raycastTarget { get; set; }
         public float lineSpacing { get; set; }
@@ -199,11 +227,17 @@ namespace UnityEngine.UI
         public UnityEngine.FontStyle fontStyle { get; set; }
         public UnityEngine.HorizontalWrapMode horizontalOverflow { get; set; }
         public UnityEngine.VerticalWrapMode verticalOverflow { get; set; }
-        public float preferredWidth => _text.Split('\n').Max(line => line.Sum(c => c > 127 ? fontSize : fontSize * .55f));
+        public int WidthReads;
+        public int HeightReads;
+        // 无有效字体时UGUI无法生成字形；旧替身忽略font仍返回字宽，掩盖了“有文字数据却画不出”的回归。
+        public bool HasRenderableFont => font != null && !font.Destroyed;
+        public float preferredWidth { get { WidthReads++; return !HasRenderableFont ? 0 : _text.Split('\n').Max(line => line.Sum(c => c > 127 ? fontSize : fontSize * .55f)); } }
         public float preferredHeight
         {
             get
             {
+                HeightReads++;
+                if (!HasRenderableFont) return 0;
                 var width = gameObject.Get<UnityEngine.RectTransform>().sizeDelta.x;
                 return Math.Max(1, _text.Split('\n').Sum(line => (int)Math.Ceiling(line.Length * fontSize / Math.Max(1, width)))) * fontSize * 1.3f;
             }

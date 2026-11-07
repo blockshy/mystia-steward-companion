@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 私有计算进程的传输边界只引用 .NET 基础库，不持有业务树、Unity 或 HTTP 对象。 -->
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MystiaStewardCompanion.Worker</AssemblyName>
+    <RootNamespace>MystiaStewardCompanion.Worker</RootNamespace>
+  </PropertyGroup>
+</Project>

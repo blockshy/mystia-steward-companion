@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../WorkerHost.props" />
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net6.0</TargetFramework>
@@ -11,6 +12,7 @@
   <ItemGroup>
     <ProjectReference Include="../../modules/companion-business/MystiaStewardCompanion.Business.csproj" />
     <Compile Include="../../mods/bepinex/src/LocalApi/LocalApiServer.Business.cs" Link="Production/LocalApiServer.Business.cs" />
+    <Compile Include="../../mods/bepinex/src/LocalApi/LocalApiServer.Worker.cs" Link="Production/LocalApiServer.Worker.cs" />
     <Compile Include="../../mods/bepinex/src/LocalApi/LocalApiServer.PageQueries.cs" Link="Production/LocalApiServer.PageQueries.cs" />
     <Compile Include="../../mods/bepinex/src/LocalApi/BusinessLoopDiagnostics.cs" Link="Production/BusinessLoopDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/LocalApi/LocalApiServer.UiTargetParsing.cs" Link="Production/LocalApiServer.UiTargetParsing.cs" />

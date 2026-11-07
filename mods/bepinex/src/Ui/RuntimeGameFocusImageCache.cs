@@ -66,6 +66,9 @@ internal sealed class RuntimeGameFocusImageCache : IDisposable
         {
             var pending = _pending[index];
             if (!pending.Task.IsCompleted) continue;
+            // 已完成的后台字节只在当前代次校验后由主线程解码。与节点/高亮创建共享帧预算，
+            // 避免一张首图又叠加到首次卡片和厨具资源的冷创建上；保留的只有托管Task与字节。
+            if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Image)) break;
             _pending.RemoveAt(index);
             byte[]? bytes = null;
             try { bytes = pending.Task.GetAwaiter().GetResult(); }
@@ -102,6 +105,7 @@ internal sealed class RuntimeGameFocusImageCache : IDisposable
 
     private Texture2D Decode(byte[] bytes)
     {
+        using var decodeScope = RuntimePerformanceDiagnostics.MeasureStage("ui.focus.imageDecode");
         // 二次检查只是解码边界保护；摘要/目录身份由GameMediaService读取入口统一验证。
         if (bytes.Length is < 45 or > 256 * 1024 || bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71
             || bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10

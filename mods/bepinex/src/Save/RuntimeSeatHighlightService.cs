@@ -43,6 +43,10 @@ internal static class RuntimeSeatHighlightService
     private static string _suspendReason = "night business inactive";
     private static readonly Dictionary<int, ActiveSeatVisual> ActiveVisuals = new();
     private static readonly Dictionary<int, float> NextAttemptAt = new();
+    // 仅保存Mod自有、尚未显示的构造产物和纯值源身份，绝不跨帧保存桌位/模板wrapper。
+    private static readonly Dictionary<int, PendingSeatVisual> PendingVisuals = new();
+    // 非主线程/场景撤离只转移自有资源引用，绝不保存原生桌位或模板；销毁必须回到主线程。
+    private static readonly List<OwnedSeatResources> PendingRelease = new();
     private static long _destroyErrors;
     private static string _status = "disabled";
     private static long _bindingLogBusinessGeneration;
@@ -92,7 +96,15 @@ internal static class RuntimeSeatHighlightService
         var desired = Volatile.Read(ref _desiredTargetSet);
         lock (VisualRoot)
         {
-            if (_suspended) return;
+            if (Environment.CurrentManagedThreadId == lifecycle.ThreadId)
+            {
+                DrainPendingReleaseLocked();
+            }
+            if (_suspended)
+            {
+                RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Seat);
+                return;
+            }
             if (Environment.CurrentManagedThreadId != lifecycle.ThreadId)
             {
                 _status = "waiting for Unity main thread";
@@ -111,6 +123,7 @@ internal static class RuntimeSeatHighlightService
                 && claims.Count > 0;
             if (!desiredEnabled)
             {
+                RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Seat);
                 DestroyAllActiveVisualsLocked();
                 _status = HasSeatHighlightTargets(desired)
                     ? lifecycle.IsActive
@@ -167,6 +180,10 @@ internal static class RuntimeSeatHighlightService
                     continue;
                 }
 
+                // 旧座位与失效身份已在上方无条件撤回；仅新建自有视觉参与帧预算。
+                // 未获准时不设置失败重试时间，下帧仍从当前目标和原生桌位重新绑定。
+                if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Seat)) continue;
+                using var createScope = RuntimePerformanceDiagnostics.MeasureStage("ui.seat.create");
                 BeginBindingLogTargetLocked(claim);
                 if (!TryCreateActiveVisualLocked(desired, claim, out var failure))
                 {
@@ -238,7 +255,8 @@ internal static class RuntimeSeatHighlightService
     }
 
     /// <summary>
-    /// Drops destroyed IL2CPP wrappers without dereferencing their Unity objects.
+    /// 不解引用场景中的 Unity 对象，仅将自有资源移入主线程释放队列。
+    /// 已销毁资源由后续存活检查跳过；尚存的防卸载资产仍须显式释放。
     /// </summary>
     public static void Abandon(string reason)
     {
@@ -286,6 +304,11 @@ internal static class RuntimeSeatHighlightService
         Texture2D? fillTexture = null;
         Sprite? fillSprite = null;
         Material? fillMaterial = null;
+        PendingVisuals.Remove(target.DeskCode, out var pending);
+        var sourceVertexCount = pending?.SourceVertexCount ?? 0;
+        var sourceTriangleIndexCount = pending?.SourceTriangleIndexCount ?? 0;
+        selectionClone = pending?.SelectionClone; fillObject = pending?.FillObject;
+        fillSprite = pending?.Sprite; fillTexture = pending?.Texture;
         try
         {
             var tileManagerType = RuntimeReflectionUtility.FindType(TileManagerTypeName);
@@ -458,12 +481,49 @@ internal static class RuntimeSeatHighlightService
                 return false;
             }
 
-            selectionClone = UnityEngine.Object.Instantiate(selectionSourceObject);
+            // 每次恢复都重新解析当前桌位与模板；指针和Unity实例ID共同防止地址复用。
+            if (tile is not UnityEngine.Object tileObject
+                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(tileObject, out var tilePointer)
+                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(tileSprite, out var spritePointer)
+                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(selectionSourceObject, out var templatePointer))
+            { failure = "seat source identity unavailable"; return false; }
+            var identity = new SeatSourceIdentity(target.SessionGeneration, tilePointer, tileObject.GetInstanceID(),
+                spritePointer, tileSprite.GetInstanceID(), templatePointer, selectionSourceObject.GetInstanceID());
+            if (pending != null && pending.Identity != identity)
+            {
+                // 原生来源改变，丢弃上一帧自有中间产物；finally销毁，不把旧图形绑定到新桌位。
+                failure = "";
+                _status = "waiting: seat source changed during staged creation";
+                return true; // 正常来源换代由下一帧重新准备，不应用失败重试退避。
+            }
+            bool KeepPending()
+            {
+                PendingVisuals[target.DeskCode] = new PendingSeatVisual(identity, target.Claims,
+                    selectionClone, fillObject, fillSprite, fillTexture, sourceVertexCount, sourceTriangleIndexCount);
+                // 分帧持有的仅为自有节点；未完成绑定时两层根都隐藏，不能显示模板残影。
+                if (selectionClone != null) selectionClone.SetActive(false);
+                if (fillObject != null) fillObject.SetActive(false);
+                selectionClone = null; fillObject = null; fillSprite = null; fillTexture = null;
+                return true;
+            }
+            if (selectionClone == null)
+            {
+                using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.clone"))
+                    selectionClone = UnityEngine.Object.Instantiate(selectionSourceObject);
+                if (selectionClone != null)
+                {
+                    selectionClone.name = "MystiaStewardCompanion.TargetDeskFill";
+                    selectionClone.SetActive(false);
+                }
+                if (selectionClone != null && RuntimeVisualWorkBudget.IsFrameBudgetActive)
+                { failure = ""; return KeepPending(); }
+            }
             if (selectionClone == null || !IsLiveUnityObject(selectionClone))
             {
                 failure = "failed to clone the game selection visual";
                 return false;
             }
+
 
             selectionClone.name = "MystiaStewardCompanion.TargetDeskFill";
             selectionClone.SetActive(true);
@@ -511,7 +571,7 @@ internal static class RuntimeSeatHighlightService
             outlineRenderer.enabled = false;
             regionalRenderer.enabled = false;
 
-            fillObject = CreateOwnedSpriteRendererGameObject(OwnedFillObjectName);
+            fillObject ??= CreateOwnedSpriteRendererGameObject(OwnedFillObjectName);
             if (fillObject == null || !IsLiveUnityObject(fillObject))
             {
                 failure = "failed to create the Mod-owned standard SpriteRenderer object";
@@ -585,16 +645,15 @@ internal static class RuntimeSeatHighlightService
             fillRenderer.drawMode = regionalRenderer.drawMode;
             fillRenderer.flipX = regionalRenderer.flipX;
             fillRenderer.flipY = regionalRenderer.flipY;
-            if (!TryCreateOwnedWhiteSprite(
-                    tileSprite,
-                    out fillSprite,
-                    out fillTexture,
-                    out var sourceVertexCount,
-                    out var sourceTriangleIndexCount,
-                    out failure))
+            if (fillSprite == null)
             {
-                return false;
+                using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.prepareSprite"))
+                    if (!TryCreateOwnedWhiteSprite(tileSprite, out fillSprite, out fillTexture,
+                        out sourceVertexCount, out sourceTriangleIndexCount, out failure)) return false;
+                if (RuntimeVisualWorkBudget.IsFrameBudgetActive) { failure = ""; return KeepPending(); }
             }
+            if (fillSprite == null || fillTexture == null || !IsLiveUnityObject(fillSprite) || !IsLiveUnityObject(fillTexture))
+            { failure = "staged owned seat resources are unavailable"; return false; }
             fillRenderer.sprite = fillSprite;
             fillRenderer.color = RuntimeTargetHighlightStyle.BuildSeatFillColor(
                 target.Claims,
@@ -905,6 +964,9 @@ internal static class RuntimeSeatHighlightService
                 return false;
             }
             candidateTexture.name = OwnedFillTextureName;
+            // 分帧构造时尚无 SpriteRenderer 持有这张纹理；CLR 引用不阻止 Unity 资源卸载。
+            // 仅保护本服务刚创建的资产，所有成功、失败和生命周期出口仍显式 Destroy。
+            candidateTexture.hideFlags = HideFlags.HideAndDontSave;
 
             Il2CppStructArray<Color32> whitePixels;
             using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.pixelFill"))
@@ -948,6 +1010,8 @@ internal static class RuntimeSeatHighlightService
                     return false;
                 }
                 candidateSprite.name = OwnedFillSpriteName;
+                // 精灵也会独立跨帧等待绑定，不能只保护它引用的纹理。
+                candidateSprite.hideFlags = HideFlags.HideAndDontSave;
                 candidateSprite.OverrideGeometry(destinationVertices, sourceTriangles);
             }
 
@@ -1748,6 +1812,15 @@ internal static class RuntimeSeatHighlightService
             active.Claims = claim.Claims;
         }
 
+        foreach (var pair in PendingVisuals.ToArray())
+        {
+            if (pair.Value.Identity.Session != targetSet.SessionGeneration
+                || !claims.TryGetValue(pair.Key, out var pendingClaim) || pendingClaim.Claims != pair.Value.Claims)
+            {
+                PendingVisuals.Remove(pair.Key);
+                DestroyPendingVisual(pair.Value);
+            }
+        }
         foreach (var deskCode in NextAttemptAt.Keys.ToList())
         {
             if (!claims.ContainsKey(deskCode)) NextAttemptAt.Remove(deskCode);
@@ -1823,17 +1896,53 @@ internal static class RuntimeSeatHighlightService
 
     private static void AbandonActiveVisualLocked(int deskCode)
     {
-        ActiveVisuals.Remove(deskCode);
+        if (ActiveVisuals.Remove(deskCode, out var active)) QueueActiveReleaseLocked(active);
     }
 
     private static void DestroyAllActiveVisualsLocked()
     {
+        // 控制器销毁后可能再无 Tick；主线程 Suspend/Resume/Dispose 同样承担排空责任。
+        DrainPendingReleaseLocked();
+        foreach (var pending in PendingVisuals.Values) DestroyPendingVisual(pending);
+        PendingVisuals.Clear();
         foreach (var deskCode in ActiveVisuals.Keys.ToList()) DestroyActiveVisualLocked(deskCode);
     }
 
     private static void AbandonAllActiveVisualsLocked()
     {
+        // 原生场景释放期间只读取托管记录，不解引用 wrapper。防卸载资产即使已绑定过，
+        // 也不能随活动字典 Clear 丢弃所有权；下一主线程 Tick 或生命周期清理统一释放。
+        foreach (var pending in PendingVisuals.Values)
+        {
+            PendingRelease.Add(new OwnedSeatResources(pending.SelectionClone, pending.FillObject,
+                pending.Sprite, pending.Texture, null));
+        }
+        PendingVisuals.Clear();
+        foreach (var active in ActiveVisuals.Values) QueueActiveReleaseLocked(active);
         ActiveVisuals.Clear();
+    }
+
+    private static void QueueActiveReleaseLocked(ActiveSeatVisual active)
+    {
+        PendingRelease.Add(new OwnedSeatResources(active.SelectionClone, active.FillObject,
+            active.FillSprite, active.FillTexture, active.FillMaterial));
+    }
+
+    /// <summary>
+    /// 仅由已经核验 Unity 主线程的入口调用。队列中只含本服务自有对象；每个销毁步骤
+    /// 单独容错，场景已销毁的节点不会阻止仍存活的白精灵、纹理和独占材质被释放。
+    /// </summary>
+    private static void DrainPendingReleaseLocked()
+    {
+        foreach (var owned in PendingRelease)
+        {
+            if (owned.FillObject != null) SafeDestroyGameObject(owned.FillObject);
+            if (owned.SelectionClone != null) SafeDestroyGameObject(owned.SelectionClone);
+            if (owned.Sprite != null) SafeDestroySprite(owned.Sprite);
+            if (owned.Material != null) SafeDestroyMaterial(owned.Material);
+            if (owned.Texture != null) SafeDestroyTexture(owned.Texture);
+        }
+        PendingRelease.Clear();
     }
 
     private static bool Approximately(Vector3 left, Vector3 right)
@@ -1904,6 +2013,21 @@ internal static class RuntimeSeatHighlightService
         var normalized = string.IsNullOrWhiteSpace(value) ? "unknown error" : value.Trim();
         return normalized.Length <= 180 ? normalized : normalized[..180] + "...";
     }
+
+    private static void DestroyPendingVisual(PendingSeatVisual pending)
+    {
+        if (pending.SelectionClone != null) SafeDestroyGameObject(pending.SelectionClone);
+        if (pending.FillObject != null) SafeDestroyGameObject(pending.FillObject);
+        if (pending.Sprite != null) SafeDestroySprite(pending.Sprite);
+        if (pending.Texture != null) SafeDestroyTexture(pending.Texture);
+    }
+
+    private readonly record struct SeatSourceIdentity(long Session, nint Tile, int TileInstance,
+        nint Sprite, int SpriteInstance, nint Template, int TemplateInstance);
+    private sealed record PendingSeatVisual(SeatSourceIdentity Identity, RuntimeUiTargetKinds Claims,
+        GameObject? SelectionClone, GameObject? FillObject, Sprite? Sprite, Texture2D? Texture, int SourceVertexCount, int SourceTriangleIndexCount);
+    private sealed record OwnedSeatResources(GameObject? SelectionClone, GameObject? FillObject,
+        Sprite? Sprite, Texture2D? Texture, Material? Material);
 
     private sealed class ActiveSeatVisual
     {
