@@ -47,7 +47,6 @@ assert.match(sources.publish, /Assert-MystiaOfficialTarget/u);
 assert.match(sources.publish, /origin\/main moved or does not match the locked release commit/u);
 assert.match(sources.publish, /Release already exists and will not be overwritten/u);
 assert.match(sources.publish, /Git tag already exists and will not be reused or overwritten/u);
-assert.match(sources.publish, /Prepared update manifest hashes or sizes do not match the release payload/u);
 assert.doesNotMatch(sources.publish, /\$Clobber|SkipVersionCheck|AndroidApkPath/u);
 assert.doesNotMatch(sources.publish, /release",\s*"create"|release",\s*"edit"|delete-asset|--clobber/u);
 assert.doesNotMatch(sources.publish, /release",\s*"upload"/u);
@@ -256,31 +255,9 @@ assert.ok(
 assert.match(sources.publish, /Release builds require a clean tracked and untracked worktree/u);
 
 const preparedMetadata = extractPowerShellFunction(sources.publish, 'Assert-MystiaPreparedMetadata');
-assert.match(preparedMetadata, /\[AllowEmptyCollection\(\)\]\[object\[\]\]\$RemoteReleases/u);
-assert.match(preparedMetadata, /\[string\]\$ExpectedTargetSha/u);
-assert.match(preparedMetadata, /\$Manifest\.targetCommitSha -cne \$ExpectedTargetSha/u);
-assert.match(preparedMetadata, /ConvertFrom-Json -DateKind String/u);
-assert.match(preparedMetadata, /Get-MystiaJsonPositiveInt64[\s\S]*Update manifest schemaVersion/u);
-assert.match(preparedMetadata, /\$Catalog\.releases -isnot \[System\.Array\]/u);
-assert.match(preparedMetadata, /Assert-MystiaCatalogEntryShape -Entry \$Entry/u);
-assert.match(preparedMetadata, /\$Manifest\.version -isnot \[string\]/u);
-assert.match(preparedMetadata, /\$RemoteHistory\.Count -ne \$CatalogHistory\.Count/u);
-assert.match(preparedMetadata, /Published Release history changed after update-catalog\.json was prepared/u);
-for (const historyField of [
-  /\$Entry\.version -cne \$ReleaseTag\.Substring\(1\)/u,
-  /\$Entry\.title -cne \$ExpectedTitle/u,
-  /\$Entry\.channel -cne \$ExpectedChannel/u,
-  /\$Entry\.publishedAtUtc -cne \$ExpectedPublishedAt/u,
-  /\$Entry\.releaseUrl -cne/u,
-  /\$Entry\.notesMarkdown -cne \[string\]\$Release\.body/u,
-]) {
-  assert.match(preparedMetadata, historyField);
-}
-assert.equal(
-  [...sources.publish.matchAll(/-RemoteReleases \$RemoteReleases/gu)].length,
-  3,
-  'Prepared release history must be revalidated twice before mutation and once immediately before publication.',
-);
+// 成套包的来源提交及完整摘要在每次发布复核时必须一致。
+assert.match(preparedMetadata, /Assert-MystiaPreparedChecksums/u);
+assert.match(preparedMetadata, /Assert-MystiaWindowsPackagePair[\s\S]*?-ExpectedVersion \$Version -ExpectedCommit \$ExpectedTargetSha/u);
 assert.match(sources.publish, /mystia-release-upload-\$\(\[Guid\]::NewGuid\(\)\.ToString\('N'\)\)/u);
 assert.match(sources.publish, /Copy-Item -LiteralPath \$SourcePath -Destination \(Join-Path \$UploadRoot \$AssetName\)/u);
 assert.match(sources.publish, /-ExpectedAssetNames \(\[string\[\]\]@\(\)\)/u);
@@ -292,7 +269,6 @@ const publicationTransaction = extractPowerShellFunction(
 assert.match(publicationTransaction, /\[ValidateRange\(1, 30\)\]\[int\]\$ReadMaxAttempts = 20/u);
 assert.match(publicationTransaction, /\$DraftReleaseId = Get-MystiaJsonPositiveInt64/u);
 assert.match(publicationTransaction, /\$DraftUploadUrl = \[string\]\$CreatedDraft\.upload_url/u);
-assert.match(publicationTransaction, /Get-MystiaRepositoryReleases -Gh \$Gh/u);
 assert.match(publicationTransaction, /Assert-MystiaPreparedMetadata/u);
 assert.match(publicationTransaction, /Assert-MystiaOfficialTarget -Gh \$Gh/u);
 assert.match(publicationTransaction, /Assert-MystiaImmutableReleasesEnabled -Gh \$Gh/u);
@@ -335,26 +311,15 @@ assert.doesNotMatch(
   'The publish entry point must not duplicate remote transaction orchestration outside its single function.',
 );
 
-assert.match(sources.prepare, /generate-update-catalog\.mjs/u);
 assert.match(sources.prepare, /\[switch\]\$RequireAndroid/u);
 assert.match(sources.prepare, /Official releases require exactly the arm64-v8a and armeabi-v7a APK assets/u);
-assert.match(sources.prepare, /catalogSha256/u);
-assert.match(sources.prepare, /catalogSize/u);
-assert.match(sources.prepare, /targetCommitSha = \$TargetCommitSha/u);
-// 远端发现清单统一取 schema 2；生成与两处发布前校验不得分别回退旧版常量。
-assert.match(sources.releaseCommon, /\$script:MystiaUpdateManifestSchemaVersion = 2/u);
-assert.match(sources.prepare, /schemaVersion = \$script:MystiaUpdateManifestSchemaVersion/u);
-for (const source of [sources.prepare, sources.publish]) {
-  assert.match(source, /\$ManifestSchemaVersion -ne \$script:MystiaUpdateManifestSchemaVersion/u);
-  assert.match(source, /\$CatalogSchemaVersion -ne 1/u);
-}
+assert.doesNotMatch(sources.prepare, /update-catalog\.json|update-manifest\.json/u);
 assert.match(sources.prepare, /Assert-MystiaPreparedChecksums/u);
 assert.match(sources.prepare, /\.release-metadata-\$\(\[Guid\]::NewGuid\(\)\.ToString\('N'\)\)/u);
 assert.match(sources.prepare, /Commit-MystiaPreparedMetadata/u);
 assert.match(sources.prepare, /rollback was incomplete/u);
 assert.match(sources.prepare, /Pending release metadata transaction requires manual inspection/u);
 assert.match(sources.prepare, /check-build-toolchain\.mjs"\),\s*"release-tools"/u);
-assert.match(sources.prepare, /api --paginate --slurp "repos\/\$Repo\/releases\?per_page=100"/u);
 assert.match(sources.releaseCommon, /SHA256SUMS\.txt/u);
 assert.match(sources.releaseCommon, /TargetCommitSha must be a full lowercase 40-character Git commit SHA/u);
 assert.match(sources.releaseCommon, /\$Tag -cnotmatch/u);
@@ -363,11 +328,10 @@ assert.match(sources.releaseCommon, /mystia-steward-companion-android-arm64-v8a\
 assert.match(sources.releaseCommon, /mystia-steward-companion-android-armeabi-v7a\.apk/u);
 assert.match(sources.releaseCommon, /MystiaReleaseAssetContentTypes/u);
 assert.match(sources.releaseCommon, /\[System\.StringComparer\]::Ordinal/u);
-assert.match(sources.releaseCommon, /MystiaReleaseAssetContentTypes\.Count -ne 7/u);
+assert.match(sources.releaseCommon, /MystiaReleaseAssetContentTypes\.Count -ne 5/u);
 for (const canonicalContentType of [
   'application/zip',
   'application/vnd.android.package-archive',
-  'application/json',
   'text/plain; charset=utf-8',
 ]) {
   assert.ok(

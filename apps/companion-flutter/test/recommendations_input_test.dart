@@ -18,6 +18,7 @@ class _QueryRecordingModel extends RichPreviewWorkbenchModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     queries.add({
       'kind': kind,
@@ -31,6 +32,7 @@ class _QueryRecordingModel extends RichPreviewWorkbenchModel {
       customerId: customerId,
       foodTag: foodTag,
       beverageTag: beverageTag,
+      includeDisplayPlans: includeDisplayPlans,
     );
   }
 }
@@ -39,7 +41,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WidgetController.hitTestWarningShouldBeFatal = true;
 
-  testWidgets('推荐切换收藏与自定义子页后选项和筛选仍可见，重新查询条件一致', (tester) async {
+  testWidgets('推荐切换自定义子页后选项和筛选仍可见，重新查询条件一致', (tester) async {
     final model = _QueryRecordingModel();
     addTearDown(model.dispose);
     tester.view.devicePixelRatio = 1;
@@ -83,6 +85,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    // 单品参考保持原有名称、详情与自定义往返工作流，首次进入稀客则显示成对方案。
+    await tester.tap(find.text('料理参考'));
+    await tester.pumpAndSettle();
     await tester.enterText(input('筛选料理名称'), '味噌');
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pumpAndSettle();
@@ -93,8 +98,8 @@ void main() {
       'beverageTag': '清爽',
     });
 
-    // 收藏页移除条件栏，自定义页还移除料理/酒水导航，覆盖两种输入子树重建路径。
-    for (final title in ['收藏', '自定义配方', '稀客']) {
+    // 自定义页移除料理与酒水条件栏，切回稀客必须恢复查询条件。
+    for (final title in ['自定义配方', '稀客']) {
       await tester.tap(find.text(title));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
@@ -124,31 +129,21 @@ void main() {
       tester.widget<DenseListDetail>(find.byType(DenseListDetail)).items,
       hasLength(8),
     );
-    // 收藏扩展为名称/标签/食材/编号检索后仍保留客人名称；自定义仍是跨客人的管理
-    // 列表。使用各页当前提示定位真实输入框，不把旧提示文案当作控件已消失。
-    for (final title in ['收藏', '自定义配方']) {
-      await tester.tap(find.text(title));
-      await tester.pumpAndSettle();
-      final searchInput = input(
-        title == '收藏' ? '筛选名称 / 标签 / 食材 / ID' : '筛选料理 / 稀客',
-      );
-      expect(searchInput, findsOneWidget);
-      await tester.enterText(searchInput, '雾雨魔理沙');
-      await tester.pumpAndSettle();
-      final source =
-          model.resources[title == '收藏' ? '/favorites' : '/custom-recipes'];
-      final matched = records(source?['recipes'])
-          .where((item) => label(item['customerName'], '').contains('雾雨魔理沙'));
-      // 自定义模式计数的是外层主体，组内配方绑定不再占用多条客人行。
-      final expected = title == '收藏'
-          ? matched.length
-          : matched.map((item) => item['customerId']).toSet().length;
-      expect(expected, greaterThan(0));
-      expect(
-        tester.widget<DenseListDetail>(find.byType(DenseListDetail)).items,
-        hasLength(expected),
-      );
-    }
+    // 自定义模式按客人分组，跨客人检索应统计外层主体数量。
+    await tester.tap(find.text('自定义配方'));
+    await tester.pumpAndSettle();
+    final searchInput = input('筛选料理 / 稀客');
+    await tester.enterText(searchInput, '雾雨魔理沙');
+    await tester.pumpAndSettle();
+    final expected = records(model.resources['/custom-recipes']?['recipes'])
+        .where((item) => label(item['customerName'], '').contains('雾雨魔理沙'))
+        .map((item) => item['customerId'])
+        .toSet();
+    expect(expected, isNotEmpty);
+    expect(
+      tester.widget<DenseListDetail>(find.byType(DenseListDetail)).items,
+      hasLength(expected.length),
+    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

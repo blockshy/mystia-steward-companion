@@ -32,8 +32,7 @@ internal sealed partial class LocalApiServer
     /// 初始化期间保留设备注册/同步、连接恢复、日志和更新管理；业务写入与 lease 必须等待整代就绪。
     /// 重读本身不要求 ready，否则初始化失败后无法恢复。队列写入还在实际执行前复核同一判断。
     /// </summary>
-    private static bool RequiresGameMediaReady(string path) => path.StartsWith("/favorites/", StringComparison.Ordinal)
-        || path.StartsWith("/custom-recipes/", StringComparison.Ordinal)
+    private static bool RequiresGameMediaReady(string path) => path.StartsWith("/custom-recipes/", StringComparison.Ordinal)
         || path.StartsWith("/inventory/", StringComparison.Ordinal)
         || path.StartsWith("/orders/", StringComparison.Ordinal)
         || path.StartsWith("/rare-guests/invite", StringComparison.Ordinal)

@@ -36,18 +36,16 @@ public sealed class AutomationInputView
     internal JsonObject Snapshot { get; }
     internal JsonObject Preferences { get; }
     internal JsonObject Data { get; }
-    internal JsonObject Favorites { get; }
     internal JsonObject Authority { get; }
     internal AutomationResultView Recommendations { get; }
     internal AutomationResultView NormalExecutionTargets { get; }
 
-    private AutomationInputView(JsonObject snapshot, JsonObject preferences, JsonObject data, JsonObject favorites,
+    private AutomationInputView(JsonObject snapshot, JsonObject preferences, JsonObject data,
         JsonObject authority, AutomationResultView recommendations, AutomationResultView normalExecutionTargets)
     {
         Snapshot = snapshot;
         Preferences = preferences;
         Data = data;
-        Favorites = favorites;
         Authority = authority;
         Recommendations = recommendations;
         NormalExecutionTargets = normalExecutionTargets;
@@ -58,15 +56,14 @@ public sealed class AutomationInputView
     /// 组件非空，不把“冻结”误写成一次权限验证。权限、代次、租约、订单身份仍由每次 Advance 检查。
     /// </summary>
     public static AutomationInputView FromFrozenComponents(JsonObject snapshot, JsonObject preferences,
-        JsonObject data, JsonObject favorites, JsonObject authority, AutomationResultView recommendations,
+        JsonObject data, JsonObject authority, AutomationResultView recommendations,
         AutomationResultView normalExecutionTargets)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(preferences);
         ArgumentNullException.ThrowIfNull(data);
-        ArgumentNullException.ThrowIfNull(favorites);
         ArgumentNullException.ThrowIfNull(authority);
-        return new(snapshot, preferences, data, favorites, authority, recommendations, normalExecutionTargets);
+        return new(snapshot, preferences, data, authority, recommendations, normalExecutionTargets);
     }
 
     /// <summary>
@@ -74,7 +71,7 @@ public sealed class AutomationInputView
     /// 缺失或类型不符的对象仍按旧接口转为空对象，后续准入规则继续拒绝不完整输入。
     /// </summary>
     internal static AutomationInputView FromOwnedJson(JsonObject input) => new(
-        J.Obj(input["snapshot"]), J.Obj(input["preferences"]), J.Obj(input["data"]), J.Obj(input["favorites"]),
+        J.Obj(input["snapshot"]), J.Obj(input["preferences"]), J.Obj(input["data"]),
         J.Obj(input["authority"]), AutomationResultView.FromOwnedJson(J.Obj(input["recommendations"]), "recommendations"),
         AutomationResultView.FromOwnedJson(J.Obj(input["normalExecutionTargets"]), "targets"));
 }

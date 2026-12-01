@@ -45,7 +45,6 @@ class GamepadNavigationController extends ChangeNotifier {
       'right',
       'activate',
       'back',
-      'favorite',
       'previousTab',
       'nextTab',
       'previousSubTab',

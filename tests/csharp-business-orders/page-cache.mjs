@@ -49,7 +49,7 @@ export async function verifyPageCache() {
     };
     const clean = value => JSON.parse(JSON.stringify(value));
     const oracle = value => {
-      const { query, snapshot, data, preferences: prefs, favorites, customRecipes } = value;
+      const { query, snapshot, data, preferences: prefs, customRecipes } = value;
       const runtime = snapshot.recommendationState;
       const sets = cookers.buildRuntimeSets(runtime, data);
       if (!sets || data.source !== 'runtime') return { kind: query.kind, recipes: [], beverages: [] };
@@ -73,7 +73,7 @@ export async function verifyPageCache() {
       const drinks = engine.buildRareBeverageCandidates(data, demand, context);
       const options = { variantLimitPerBase: prefs.recipeVariantLimitPerBase, limit: 8,
         budget: context.budget, budgetPolicy: context.budgetPolicy, sortProfile: prefs.recommendationSortProfile,
-        sortContext: service.buildRecommendationPlanSortContext(favorites, selected.id, query.foodTag, query.beverageTag, prefs) };
+        sortContext: {} };
       return { kind: query.kind, recipes: service.deriveRecipeRowsFromCandidates(foods, drinks, options),
         beverages: service.deriveBeverageRowsFromCandidates(drinks, foods, options) };
     };
@@ -155,13 +155,27 @@ export async function verifyPageCache() {
     }, false);
     scenario('rare-favorites', value => {
       value.favorites.beverages = [{ customerId: 31, beverageTag: '水果', beverageId: 22 }];
-    }, false, { prepare: value => { value.preferences.pinFavoriteBeverageEnabled = true; } });
+    }, true, { prepare: value => { value.preferences.pinFavoriteBeverageEnabled = true; } });
     scenario('rare-custom', value => {
       value.customRecipes.recipes = [{ id: 'page-custom', customerId: 31, customerName: customer.name,
         foodTag: '鲜', foodId: 11, recipeId: 101, recipeName: '素菜', extraIngredientIds: [2, 3],
         enabled: true, pinToTop: true, sortOrder: 0, createdAtUtc: '', updatedAtUtc: '' }];
     }, false, { different: true });
     scenario('missing-runtime', value => { value.snapshot.recommendationState = null; }, false, { different: true });
+
+    // 手动稀客完整方案使用显式投影，旧单品请求保持原结构。重复基础料要有两份，禁用的酒水不能
+    // 混入配对。手动选择没有桌位，合成现场里的另一桌零余额不能影响它。
+    const plans = structuredClone(basis);
+    plans.query.includeDisplayPlans = true;
+    plans.snapshot.nightBusiness = { orders: [{ guestId: customer.id, fund: 0 }] };
+    plans.snapshot.recommendationState.availableRecipeIds = [12];
+    plans.data.recipes[1].ingredientIds = [1, 1];
+    plans.data.recipes[1].ingredients = ['豆腐', '豆腐'];
+    plans.snapshot.recommendationState.ownedBeverageQty[21] = 0;
+    const scarce = structuredClone(plans);
+    scarce.snapshot.recommendationState.ownedIngredientQty[1] = 1;
+    const plansStart = requests.length;
+    for (const args of [plans, plans, scarce]) requests.push({ operation: 'page-cached', args });
 
     // 单组连续48次不同观察验证缓存不随观察数量增长，覆盖32槽共同预算被无效页面投影挤占的原故障。
     const stream = structuredClone(basis); stream.data.status = 'page-cache-observation-stream';
@@ -207,6 +221,14 @@ export async function verifyPageCache() {
         assert.equal(changedPlain.result.beverages[0].beverage.id, 22, '仅库存变化后应改选22');
       }
     }
+    const [grouped, cached, shortStock] = responses.slice(plansStart, plansStart + 3);
+    assert.ok(grouped.result.displayPlans.length > 0);
+    assert.ok(grouped.result.displayPlans.every(plan => plan.foodId === 12 &&
+      plan.beverage.id === 22 && plan.estimatedPrice === 55 && plan.variants.length > 0));
+    assert.deepEqual(grouped.result, cached.result);
+    assert.ok(cached.cacheHits > grouped.cacheHits);
+    assert.deepEqual(shortStock.result.displayPlans, [], '两份豆腐不能用同一份库存重复满足');
+    assert.equal(Object.hasOwn(responses[streamStart].result, 'displayPlans'), false);
     const initial = responses[streamStart];
     for (const [index, response] of responses.slice(streamStart).entries()) {
       assert.deepStrictEqual(response.result, streamExpected, `continuous-${index}: 完整冻结TS对照`);

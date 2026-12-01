@@ -42,7 +42,7 @@ JsonMap projectLiveServiceOrders(
 
 /// C# 发布的完整身份列表只决定显示顺序，不决定现场订单是否存在。
 /// 队列缺项、过期或尚未就绪时保留最新现场事实与原时间顺序；这种只读降级
-/// 不会授予自动化、收藏写入或高亮资格，执行侧仍独立验证严格参与许可。
+/// 不会授予自动化或高亮资格，执行侧仍独立验证严格参与许可。
 Object? _rarePresentationOrders(JsonMap snapshot) {
   final orders = _records(_map(snapshot['nightBusiness'])['orders']);
   final participation = _map(snapshot['rareGuestParticipation']);

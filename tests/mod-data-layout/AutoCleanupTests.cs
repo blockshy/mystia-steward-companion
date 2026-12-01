@@ -21,7 +21,7 @@ internal static class AutoCleanupTests
                 + "\nPort = 32555\n[Diagnostics]\nAggregateModLogPath = synthetic-old.log\n");
             File.WriteAllBytes(paths.LegacyPluginConfigPath, source);
             Directory.CreateDirectory(paths.Root);
-            File.WriteAllText(paths.FavoritesPath, "raw business bytes retained without schema conversion");
+            File.WriteAllText(paths.CustomRecipesPath, "raw business bytes retained without schema conversion");
             ModDataLayoutMigration.EnsureReady(paths, StewardPluginConfig.ValidateStoredConfiguration);
             return (paths, StewardPluginConfig.Bind(new ConfigFile(paths.PluginConfigPath, false)), source);
         }
@@ -81,7 +81,7 @@ internal static class AutoCleanupTests
             var item = Prepare();
             switch (damage)
             {
-                case "backup": File.WriteAllText(Path.Combine(Backup(item.Paths), "favorites.json"), "corrupt"); break;
+                case "backup": File.WriteAllText(Path.Combine(Backup(item.Paths), "custom-recipes.json"), "corrupt"); break;
                 case "current": File.WriteAllText(item.Paths.PluginConfigPath, "broken"); break;
                 case "receipt": File.WriteAllText(item.Paths.LegacyConfigCleanupPath, "{}"); break;
                 case "future-receipt":

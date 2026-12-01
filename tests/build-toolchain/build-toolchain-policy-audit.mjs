@@ -23,7 +23,6 @@ for(const profile of toolchain.flutterWindows.profiles) {
     assert.throws(()=>validateWindowsIdentity({...identity,[field]:'999.0.0'},toolchain.flutterWindows));
 }
 const [
-  gitAttributes,
   androidGradle,
   androidGradleWrapper,
   buildToolchainChecker,
@@ -37,7 +36,6 @@ const [
   preflightPowerShell,
   preflightBash,
 ] = await Promise.all([
-  readFile(path.join(repoRoot, '.gitattributes'), 'utf8'),
   readFile(path.join(repoRoot, 'apps/companion-flutter/android/app/build.gradle.kts'), 'utf8'),
   readFile(
     path.join(repoRoot, 'apps/companion-flutter/android/gradle/wrapper/gradle-wrapper.properties'),
@@ -55,11 +53,6 @@ const [
   readFile(path.join(repoRoot, 'mods/bepinex/tools/preflight.sh'), 'utf8'),
 ]);
 
-assert.match(
-  gitAttributes,
-  /^native\/updater\/Cargo\.toml text eol=lf$/mu,
-  'Tauri Cargo.toml must remain LF on Windows because the Tauri CLI rewrites the manifest.',
-);
 
 const policyCheck = spawnSync(
   process.execPath,

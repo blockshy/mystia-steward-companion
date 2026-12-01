@@ -11,7 +11,7 @@ dotnet tests/companion-worker/bin/Release/net6.0/CompanionWorkerSmoke.dll `
   (Get-Command dotnet).Source
 ```
 
-测试启动真实子进程，对照同一 C# 引擎的完整结果。覆盖四个静态组件初始化、目录同数量内容变化、
+测试启动真实子进程，对照同一 C# 引擎的完整结果。覆盖目录、偏好、自定义配方三个静态组件初始化、目录同数量内容变化、
 无变化组件不重传、相同结果省略完整正文、页面与订单共享进程、摘要首项与公开完整结果一致、
 输入与输出所有权、诊断开关、32项/32MiB预算，以及负长度、超限、半帧、尾随数据、重复段。
 故障子进程仅存在于测试程序集，验证错误epoch/请求/输入版本、首次空正文、EOF、超时和取消；
@@ -36,7 +36,7 @@ node tests/companion-worker/full-catalog.mjs <冻结证据目录> `
 在上述程序集后加入 `--jsonl`，后跟相同 WorkerHost.dll 与 dotnet.exe 参数。每个输入为单行 JSON：
 
 ```json
-{"operation":"orders","catalog":{},"snapshot":{},"preferences":{},"favorites":{},"customRecipes":{},"rejectedRecipeKeys":[],"reset":true,"diagnostics":true}
+{"operation":"orders","catalog":{},"snapshot":{},"preferences":{},"customRecipes":{},"rejectedRecipeKeys":[],"reset":true,"diagnostics":true}
 ```
 
 `catalog` 必须是完整原始 runtime-data 响应，由真实 worker 调用 `RuntimeDataNormalizer.Build`。

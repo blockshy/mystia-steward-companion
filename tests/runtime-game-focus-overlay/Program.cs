@@ -3,7 +3,7 @@ using MystiaStewardCompanion.Save;
 using UnityEngine;
 using UnityEngine.UI;
 
-var count = 0;
+var count = WindowInteractionChecks.Run();
 void Check(bool condition, string message) { count++; if (!condition) throw new InvalidOperationException(message); }
 void Near(double actual, double expected, string message) => Check(Math.Abs(actual - expected) < .001, message);
 void Pump(Action tick, Func<bool> done, string message)
@@ -46,7 +46,7 @@ void CheckVisibleText(string stage, int expectedFontSize, float expectedAlpha)
     }
 }
 
-// 外部归一化配置在小屏到8K之间保持界内与可逆，不再存在任何游戏内拖动命中算法。
+// 与游戏内把手共用的归一化配置在小屏到8K之间保持界内与可逆。
 var random = new Random(8126);
 foreach (var screen in new[] { (1, 1), (180, 90), (640, 360), (1280, 720), (3840, 2160), (7680, 4320) })
 for (var i = 0; i < 300; i++)
@@ -583,3 +583,83 @@ using (var identityOverlay = new RuntimeGameFocusOverlay((_, _) => null, failure
     Console.WriteLine($"FOCUS-IDENTITY reuseReorder=true; middleRemoval=true; unchangedTextMeasurements=0; unchangedTextWrites=0; maximumCards=64; checks={count}");
 }
 Check(!Active("OrderCard").Any() && Probe.Fonts.All(font => font.Destroyed), "身份卡片池退出未释放自有视觉/字体");
+
+// 实际创建最大配置的 UGUI 节点并读取矩形。宽时并列、窄时换行，调整字号后数字前缀仍应完整可见。
+RuntimeVisualWorkBudget.Reset();
+// 回执必须来自实际完成排版的卡片，预算提示与合计同行，重新测量宽度不重复上报。
+var priceReceipts = new List<(string Order, string Total, string? Warning)>();
+using (var numbered = new RuntimeGameFocusOverlay((_, _) => null, failures.Add)
+{
+    AmountPresented = (order, group) => priceReceipts.Add((order, group.Tags[^1].Text, group.Tags[^1].BudgetNotice)),
+})
+{
+    var rows = new List<GameFocusOverlayGroup> { new("点单", new[] { new GameFocusOverlayTag("点单", GameFocusOverlayTone.Request) }) };
+    for (var plan = 1; plan <= 8; plan++)
+    {
+        rows.Add(new("方案" + plan, new[] { new GameFocusOverlayTag("料理" + plan, GameFocusOverlayTone.Recipe, "food:2"),
+            new GameFocusOverlayTag("煮锅", GameFocusOverlayTone.Cooker, "cooker:1"),
+            new GameFocusOverlayTag("酒款" + plan, GameFocusOverlayTone.Beverage, "beverage:18", JoinPrevious: true),
+            new GameFocusOverlayTag("合计 125", GameFocusOverlayTone.Warning, AlignEnd: true, BudgetNotice: "超预算 30") }));
+        for (var method = 1; method <= 8; method++)
+            rows.Add(new("配方" + method, new[] { new GameFocusOverlayTag("基础", GameFocusOverlayTone.Ingredient),
+                new GameFocusOverlayTag("加料", GameFocusOverlayTone.Extra, JoinPrevious: true) }));
+    }
+    // 点单、八套方案和六十四份配方、主方案提示、八条业务阻断及当前动作限制合计 83 个字段。
+    for (var reason = 1; reason <= 9; reason++)
+        rows.Add(new("说明", new[] { new GameFocusOverlayTag("阻断原因" + reason, GameFocusOverlayTone.Warning) }));
+    rows.Add(new("说明", new[] { new GameFocusOverlayTag("末行动作限制", GameFocusOverlayTone.Warning) }));
+    var dense = frame with { Rows = new[] { Row("numbered") with { Groups = rows } } };
+    var view = settings with { FontSize = 16, Layout = new(0, 0, .95, .9) };
+    numbered.Apply(view, dense); numbered.Tick();
+    Check(priceReceipts.Count == 8 && priceReceipts.All(p => p == ("numbered", "合计 125", "超预算 30")),
+        "金额回执遗漏已完成排版的方案或混入其它订单。");
+    RectTransform RectFor(string label) => Active("TagLabel").First(node => node.Get<Text>().text == label)
+        .transform.Parent!.gameObject.Get<RectTransform>();
+    var total = RectFor("合计 125");
+    var drink = RectFor("酒款1");
+    var panel = total.gameObject.transform.Parent!.gameObject.Get<RectTransform>();
+    Check(Active("InfoGroup").Count() == 83 && Active("TagLabel").Any(node => node.Get<Text>().text == "末行动作限制") &&
+        Active("ItemPlus").Count() == 72, "最大方案和配方及末条动作限制必须可见，连接号数量准确。");
+    Near(total.anchoredPosition.y, drink.anchoredPosition.y, "宽窗口的酒水和合价未同行");
+    Near(total.anchoredPosition.x + total.sizeDelta.x,panel.sizeDelta.x,"合价未贴近方案行右边缘");
+    Check(Active("BudgetNotice").Count() == 8, "八套方案应各有同行超额提示。");
+    Check(total.anchoredPosition.x >= drink.anchoredPosition.x + drink.sizeDelta.x, "宽窗口的合价覆盖酒水。");
+    numbered.Apply(view with { FontSize = 24, Layout = new(0, 0, .01, .9) }, dense); numbered.Tick();
+    Check(priceReceipts.Count == 8, "仅缩放不应重复记录金额。");
+    Check(total.anchoredPosition.y <= drink.anchoredPosition.y - drink.sizeDelta.y, "窄窗口合价应换到下行。");
+    Near(total.anchoredPosition.x + total.sizeDelta.x,panel.sizeDelta.x,"窄版合价换行后右边缘漂移");
+    Check(Active("Prefix").All(node => node.Get<Text>().preferredWidth <= node.Get<RectTransform>().sizeDelta.x),
+        "编号字段在大字号下超出左栏。");
+    var plus = Active("ItemPlus").First();
+    Check(plus.Get<Text>().text == "+" && !plus.Get<Text>().raycastTarget, "食材连接号应是只读文本。");
+    // 固定订单、合计及标题内容不变，单独切换警告。检查前一标签、合计、下一配方和整张卡，
+    // 捕捉数字过长把金额挤下行或者警告消失后仍残留在池化节点上的回归。
+    var priceGroup = rows[1];
+    var amount = priceGroup.Tags.Last() with { Text = "合计 123456789" };
+    var recipeGroup = rows[2];
+    GameFocusOverlayFrame CostFrame(string? notice) => dense with { Rows = new[] { dense.Rows[0] with { Groups = new[] {
+        priceGroup with { Tags = priceGroup.Tags.SkipLast(1).Append(amount with { BudgetNotice = notice }).ToArray() }, recipeGroup } } } };
+    foreach (var setting in new[] { view, view with { FontSize = 24, Layout = new(0, 0, .01, .9) } })
+    {
+        numbered.Apply(setting, CostFrame(null)); numbered.Tick();
+        var amountRect = RectFor(amount.Text); var wineRect = RectFor("酒款1");
+        var nextRect = RectFor("基础").gameObject.transform.Parent!.gameObject.Get<RectTransform>();
+        var cardRect = Active("OrderCard").Single().Get<RectTransform>();
+        float[] Positions() => new[] { amountRect.anchoredPosition.x, amountRect.anchoredPosition.y, amountRect.sizeDelta.y,
+            wineRect.anchoredPosition.x, wineRect.anchoredPosition.y, nextRect.anchoredPosition.y, cardRect.sizeDelta.y };
+        var regular = Positions();
+        numbered.Apply(setting, CostFrame("超预算 123456788")); numbered.Tick();
+        Check(priceReceipts[^1] == ("numbered", amount.Text, "超预算 123456788"), "金额回执未记录正确的超额。");
+        Check(regular.SequenceEqual(Positions()), "出现超预算后原有金额/酒水/下行配方或卡片发生跳动。");
+        var warning = Active("BudgetNotice").Single();
+        Check(warning.Get<Text>().text == "超预算 123456788" && warning.Get<Text>().preferredWidth <= warning.Get<RectTransform>().sizeDelta.x + .01f,
+            "较长的超额数字未保留在一行内。");
+        numbered.Apply(setting, CostFrame(null)); numbered.Tick();
+        Check(priceReceipts[^1] == ("numbered", amount.Text, null), "提示撤回后金额回执仍带过期超额。");
+        Check(!Active("BudgetNotice").Any() && regular.SequenceEqual(Positions()), "撤回超额提示后仍显示旧警告或卡片重新折行。");
+    }
+    var single = new GameFocusOverlayGroup("配方", new[] { new GameFocusOverlayTag("鱼肉", GameFocusOverlayTone.Ingredient) });
+    numbered.Apply(view, dense with { Rows = new[] { dense.Rows[0] with { Groups = new[] { single } } } }); numbered.Tick();
+    Check(!Active("ItemPlus").Any(), "切回单食材后仍有上组遗留的连接号。");
+}
+Console.WriteLine($"PASS: numbered focus rows, group wrapping and separators; totalAssertions={count}; managed Unity stubs.");

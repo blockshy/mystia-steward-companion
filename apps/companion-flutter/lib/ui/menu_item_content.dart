@@ -26,7 +26,7 @@ class MenuItemFact {
   final String value;
 }
 
-/// 经营、推荐、收藏共用的展示数据。null材料表示未知，空列表表示服务端明确给出空值；
+/// 经营和推荐共用的展示数据。null材料表示未知，空列表表示服务端明确给出空值；
 /// 二者不能互换。标签与解释独立保存，详情只读这一部分即可避免重复整个外层卡片。
 class MenuItemView {
   const MenuItemView({
@@ -93,6 +93,9 @@ class MenuItemContent extends StatelessWidget {
     this.showName = true,
     this.showDetails = false,
     this.showExtras = true,
+    this.showRecipe = true,
+    this.recipeLayout = false,
+    this.beverageLabel = '酒水',
     this.summaryTagLimit = 4,
     super.key,
   }) : assert(summaryTagLimit == null || summaryTagLimit > 0);
@@ -100,9 +103,18 @@ class MenuItemContent extends StatelessWidget {
   final bool showName;
   final bool showDetails;
 
+  /// 单项订单用完整方案行显示制作来源与材料，后续实体栏只附加库存、标签等事实。
+  final bool showRecipe;
+
   /// 静态料理图鉴只描述基础配方，不存在本次加料决策；隐藏该行以免伪造“不加料”方案。
   /// 经营和推荐保留默认值，继续完整展示服务端实际给出的加料信息。
   final bool showExtras;
+
+  /// 经营与推荐的实际选择使用带编号的完整配方。图鉴与诊断继续分列原始事实。
+  final bool recipeLayout;
+
+  /// 酒水标题随调用场景展示，默认为独立浏览使用的类别名。
+  final String beverageLabel;
 
   /// 列表默认最多外显四项；独立图鉴详情传 null，在原位置一次展示完整标签，
   /// 避免顶部摘要和下方完整列表重复。此限制只影响排版，不裁剪原始数据或读屏内容。
@@ -117,9 +129,19 @@ class MenuItemContent extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (showName) MenuItemName(item),
-          if (item.productionRecipeName != null || item.preparedSupply)
+          if (showName)
+            if (recipeLayout)
+              MenuItemHeading(item, beverageLabel: beverageLabel)
+            else
+              MenuItemName(item),
+          if (showRecipe &&
+              (item.productionRecipeName != null || item.preparedSupply))
             MenuProductionInfo(item),
+          if (showRecipe &&
+              recipeLayout &&
+              item.kind == MenuItemKind.food &&
+              !item.preparedSupply)
+            MenuItemRecipe(item, showExtras: showExtras),
           if (item.stock != null || item.facts.isNotEmpty)
             // 与厨具、配方和加料共用前缀与换行规则；“指标”同时涵盖价格、库存和匹配数。
             MenuInfoGroup('指标', [
@@ -158,51 +180,97 @@ class MenuItemContent extends StatelessWidget {
                   ),
               ]),
             ),
-          if (item.kind == MenuItemKind.food && !item.preparedSupply) ...[
-            MenuInfoGroup('厨具', [
-              OrderTag(
-                item.cooker ?? '厨具未知',
-                kind: OrderTagKind.cooker,
-                leading: EntityImage(
-                  kind: EntityImageKind.cooker,
-                  id: item.cookerId,
-                  fallback: FLucideIcons.cookingPot,
-                ),
-              ),
-            ]),
-            MenuInfoGroup('配方', _materials(item.ingredients, false)),
-            if (showExtras) MenuInfoGroup('加料', _materials(item.extras, true)),
+          if (showRecipe &&
+              !recipeLayout &&
+              item.kind == MenuItemKind.food &&
+              !item.preparedSupply) ...[
+            MenuInfoGroup('厨具', [_cookerTag(item)]),
+            MenuInfoGroup('配方', _materialTags(item.ingredients, false)),
+            if (showExtras)
+              MenuInfoGroup('加料', _materialTags(item.extras, true)),
           ],
           if (showDetails) MenuItemDetails(item),
         ],
       ),
     ),
   );
+}
 
-  List<Widget> _materials(List<MenuIngredientView>? items, bool extra) {
-    final kind = extra ? OrderTagKind.extra : OrderTagKind.ingredient;
-    if (items == null) {
-      return [OrderTag(extra ? '加料未知' : '基础配方未知', kind: kind)];
-    }
-    if (items.isEmpty) {
-      return [OrderTag(extra ? '不加料' : '无基础材料', kind: kind)];
-    }
-    return [
-      // 不使用Set、不按名称合并：服务端的两份相同材料仍显示为两项。
-      for (final ingredient in items)
-        OrderTag(
-          ingredient.stock == null
-              ? ingredient.name
-              : '${ingredient.name} · ${ingredient.stock == '未知' || ingredient.stock == '无限' ? '库存' : '库存 '}${ingredient.stock}',
-          kind: kind,
-          leading: EntityImage(
-            kind: EntityImageKind.ingredient,
-            id: ingredient.entityId,
-            fallback: extra ? FLucideIcons.plus : FLucideIcons.leaf,
-          ),
-        ),
-    ];
+/// 项目公共料理/酒水行；厨具使用配方媒体依赖中的基础类型，缺图时保留同一尺寸的厨具图标。
+/// 独立推荐按单个实体浏览，酒水标题只标实体类别，不暗示与某个料理已建立配对。
+class MenuItemHeading extends StatelessWidget {
+  const MenuItemHeading(
+    this.item, {
+    this.style = StewardText.value,
+    this.beverageLabel = '酒水',
+    super.key,
+  });
+  final MenuItemView item;
+  final TextStyle style;
+  final String beverageLabel;
+
+  @override
+  Widget build(BuildContext context) =>
+      MenuInfoGroup(item.kind == MenuItemKind.food ? '料理' : beverageLabel, [
+        MenuItemName(item, style: style, compact: true),
+        if (item.kind == MenuItemKind.food && !item.preparedSupply)
+          _cookerTag(item),
+      ]);
+}
+
+Widget _cookerTag(MenuItemView item) => OrderTag(
+  item.cooker ?? '厨具未知',
+  kind: OrderTagKind.cooker,
+  leading: EntityImage(
+    kind: EntityImageKind.cooker,
+    id: item.cookerId,
+    fallback: FLucideIcons.cookingPot,
+  ),
+);
+
+/// 独立推荐和单项订单已经给出一份具体做法。按基础材料、加料的原顺序保留重复槽位；
+/// 空加料不会被绘制成另一项食材，未知材料仍有明确提示。
+class MenuItemRecipe extends StatelessWidget {
+  const MenuItemRecipe(this.item, {this.showExtras = true, super.key});
+  final MenuItemView item;
+  final bool showExtras;
+
+  @override
+  Widget build(BuildContext context) => MenuRecipeRow(
+    '配方',
+    base: item.ingredients,
+    extras: item.extras,
+    showExtras: showExtras,
+  );
+}
+
+List<Widget> _materialTags(
+  List<MenuIngredientView>? items,
+  bool extra, {
+  bool showStock = true,
+}) {
+  final kind = extra ? OrderTagKind.extra : OrderTagKind.ingredient;
+  if (items == null) {
+    return [OrderTag(extra ? '加料未知' : '基础配方未知', kind: kind)];
   }
+  if (items.isEmpty) {
+    return [OrderTag(extra ? '不加料' : '无基础材料', kind: kind)];
+  }
+  return [
+    // 不使用Set、不按名称合并：服务端的两份相同材料仍显示为两项。
+    for (final ingredient in items)
+      OrderTag(
+        showStock
+            ? '${ingredient.name}|${ingredient.stock ?? '未知'}'
+            : ingredient.name,
+        kind: kind,
+        leading: EntityImage(
+          kind: EntityImageKind.ingredient,
+          id: ingredient.entityId,
+          fallback: extra ? FLucideIcons.plus : FLucideIcons.leaf,
+        ),
+      ),
+  ];
 }
 
 /// 详情增量区域：只展示标签变化与服务端解释，不重复名称、厨具、材料和统计。
@@ -212,6 +280,7 @@ class MenuItemDetails extends StatelessWidget {
     this.item, {
     this.showName = false,
     this.showSummaryTags = true,
+    this.visibleSummaryCount = 0,
     super.key,
   });
   final MenuItemView item;
@@ -220,6 +289,9 @@ class MenuItemDetails extends StatelessWidget {
   /// 仅当调用方已在同一详情面板完整展示这些标签时关闭；其他增量详情仍显示全量。
   /// 生效、目标、抵消及说明各有独立语义，不能随静态标签一同隐藏。
   final bool showSummaryTags;
+
+  /// 双栏推荐的外层已经列出前几项摘要，右栏只补剩下的标签。单栏详情传零保留全量。
+  final int visibleSummaryCount;
   @override
   Widget build(BuildContext context) => Semantics(
     container: true,
@@ -230,19 +302,28 @@ class MenuItemDetails extends StatelessWidget {
         // 外层只显示四项摘要，详情必须保留全部。只有来源明确为“生效”且与
         // activeTags逐项一致时才避免重复；“匹配/静态标签”绝不能被当成生效标签。
         if (showSummaryTags &&
-            item.summaryTags.isNotEmpty &&
+            item.summaryTags.length > visibleSummaryCount &&
             !(item.summaryTagLabel == '生效' &&
                 _sameTags(item.summaryTags, item.activeTags)))
           MenuTagGroup(
             item.summaryTagLabel ?? '标签',
-            item.summaryTags,
+            item.summaryTags.skip(visibleSummaryCount).toList(growable: false),
             kind: switch (item.summaryTagLabel) {
               '匹配' => OrderTagKind.success,
               '标签' => OrderTagKind.ingredient,
               _ => OrderTagKind.request,
             },
           ),
-        if (item.activeTags.isNotEmpty) MenuTagGroup('标签', item.activeTags),
+        if (item.activeTags.isNotEmpty)
+          MenuTagGroup(
+            '标签',
+            item.summaryTagLabel == '生效' &&
+                    _sameTags(item.summaryTags, item.activeTags)
+                ? item.activeTags
+                      .skip(visibleSummaryCount)
+                      .toList(growable: false)
+                : item.activeTags,
+          ),
         if (item.targetTags.isNotEmpty)
           MenuTagGroup('目标', item.targetTags, kind: OrderTagKind.success),
         if (item.suppressedTags.isNotEmpty)
@@ -298,8 +379,14 @@ class MenuProductionInfo extends StatelessWidget {
 /// 名称与图标在外层和增量详情中共用同一行。图标按真实字体首行居中，长名称
 /// 换行时不会把图标居中到整段高度，也不靠固定top偏移补偿字号。
 class MenuItemName extends StatelessWidget {
-  const MenuItemName(this.item, {this.style = StewardText.value, super.key});
+  const MenuItemName(
+    this.item, {
+    this.style = StewardText.value,
+    this.compact = false,
+    super.key,
+  });
   final MenuItemView item;
+  final bool compact;
   // 标题所在区域继续决定原有文字级别；共用名称组件不把列表13px提升成分组15px。
   final TextStyle style;
   @override
@@ -315,6 +402,7 @@ class MenuItemName extends StatelessWidget {
           ? FLucideIcons.utensils
           : FLucideIcons.glassWater,
       style: style,
+      mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
     ),
   );
 }
@@ -389,19 +477,124 @@ class MenuMetric extends StatelessWidget {
   }
 }
 
-/// 类别前缀与标签分列，标签续行始终与首行对齐，不回到左侧前缀下方。
-/// 前缀列按两个汉字的缩放字号预留宽度；较长名称自然换行，不限制整组高度。
+/// 经营订单与推荐页的完整做法。基础材料、追加材料各自保序，只在两组都实际存在时
+/// 用一个加号分隔。制作来源和厨具在材料前面，不参与加号或材料数量的判断。
+class MenuRecipeRow extends StatelessWidget {
+  const MenuRecipeRow(
+    this.label, {
+    required this.base,
+    required this.extras,
+    this.leading = const [],
+    this.showBase = true,
+    this.showExtras = true,
+    this.showStock = true,
+    super.key,
+  });
+  final String label;
+  final List<MenuIngredientView>? base, extras;
+  final List<Widget> leading;
+  final bool showBase, showExtras, showStock;
+
+  @override
+  Widget build(BuildContext context) {
+    final showSeparator =
+        showBase &&
+        showExtras &&
+        base?.isNotEmpty == true &&
+        extras?.isNotEmpty == true;
+    final additions = showExtras && extras?.isEmpty != true
+        ? _materialTags(extras, true, showStock: showStock)
+        : const <Widget>[];
+    final cells = [
+      ...leading,
+      if (showBase && base?.isEmpty != true)
+        ..._materialTags(base, false, showStock: showStock),
+      if (showSeparator) ...[
+        // 将分隔符与第一份加料一起换行，避免上一行尾部剩下一个孤立加号。
+        StewardBaselineRow(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ExcludeSemantics(
+              child: Text(
+                '+',
+                style: StewardText.caption.copyWith(
+                  color: context.theme.colors.mutedForeground,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Flexible(child: additions.first),
+          ],
+        ),
+        ...additions.skip(1),
+      ] else
+        ...additions,
+    ];
+    return cells.isEmpty
+        ? const SizedBox.shrink()
+        : MenuInfoGroup(label, cells);
+  }
+}
+
+/// 同一配方酒水行的标题与备选项；共用行可以附带配方编号提示。
+class MenuDrinkGroup {
+  const MenuDrinkGroup(this.label, this.options);
+  final String label;
+  final List<Widget> options;
+}
+
+/// 整组按内容的实际宽度参加换行，宽屏可以在同一行排下多个编号；单组本身过宽时，
+/// 酒水标签在自己的值列内换行，标题随组移动。无须假定名称长度或按固定断点拆列。
+class MenuBeverageRows extends StatelessWidget {
+  const MenuBeverageRows(this.groups, {super.key});
+  final List<MenuDrinkGroup> groups;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: 12,
+    children: [
+      for (final group in groups)
+        if (group.options.isNotEmpty)
+          MenuInfoGroup(group.label, group.options, compact: true),
+    ],
+  );
+}
+
+/// 编号字段只占用经营与推荐的阅读区；其他界面（如执行诊断）仍使用紧凑的两字前缀。
+/// 同一作用域内的「料理」和「配方2」共享值列位置，不被不同字数的前缀推移。
+class MenuRecipeColumns extends InheritedWidget {
+  const MenuRecipeColumns({required super.child, super.key});
+
+  static double prefixWidthOf(BuildContext context) {
+    final numbered =
+        context.dependOnInheritedWidgetOfExactType<MenuRecipeColumns>() != null;
+    return MediaQuery.textScalerOf(context).scale(12) * (numbered ? 3 : 2);
+  }
+
+  @override
+  bool updateShouldNotify(MenuRecipeColumns oldWidget) => false;
+}
+
+/// 类别前缀与标签分列。编号作用域预留三字宽度，容纳「配方2」「酒水3」；
+/// 同一列的值和自然换行的标签保持对齐。酒水组可以按实际内容收窄供外层同行排列。
 class MenuInfoGroup extends StatelessWidget {
-  const MenuInfoGroup(this.name, this.children, {super.key});
+  const MenuInfoGroup(
+    this.name,
+    this.children, {
+    this.compact = false,
+    super.key,
+  });
   final String name;
   final List<Widget> children;
+  final bool compact;
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.only(top: 5),
     child: StewardBaselineRow(
+      mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
       children: [
         SizedBox(
-          width: MediaQuery.textScalerOf(context).scale(12) * 2,
+          width: MenuRecipeColumns.prefixWidthOf(context),
           // RenderWrap暴露首行实际基线，标签自己的边框与内边距自然参与对齐。
           // 不再手动补top:6；文本、指标、标签以及大字号均遵循同一条基线。
           child: Text(
@@ -412,7 +605,8 @@ class MenuInfoGroup extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 8),
-        Expanded(
+        Flexible(
+          fit: compact ? FlexFit.loose : FlexFit.tight,
           child: Wrap(
             spacing: 5,
             runSpacing: 5,

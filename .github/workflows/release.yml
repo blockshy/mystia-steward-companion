@@ -63,13 +63,6 @@ jobs:
           global-json-file: global.json
           dotnet-version: "6.0.428"
 
-      - name: Install exact Rust toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.97.1 --profile minimal
-          rustup default 1.97.1
-
       - name: Install isolated locked Corepack
         shell: bash
         run: |
@@ -181,8 +174,6 @@ jobs:
 
           const packageJson = JSON.parse(readFileSync('package.json', 'utf8'));
           const flutterPubspec = readFileSync('apps/companion-flutter/pubspec.yaml', 'utf8');
-          const cargoToml = readFileSync('native/updater/Cargo.toml', 'utf8');
-          const cargoLock = readFileSync('native/updater/Cargo.lock', 'utf8');
           const pluginSource = readFileSync(
             'mods/bepinex/src/Plugin/MystiaStewardCompanionPlugin.cs',
             'utf8',
@@ -196,15 +187,6 @@ jobs:
           const versions = new Map([
             ['package.json', packageJson.version],
             ['pubspec.yaml', requireMatch(flutterPubspec, /^version:\s*([^+\s]+)\+[1-9][0-9]*\s*$/m, 'pubspec.yaml')],
-            ['Cargo.toml', requireMatch(cargoToml, /^version = "([^"]+)"/m, 'Cargo.toml')],
-            [
-              'Cargo.lock',
-              requireMatch(
-                cargoLock,
-                /name = "mystia-steward-companion-updater"\s+version = "([^"]+)"/s,
-                'Cargo.lock',
-              ),
-            ],
             [
               'PluginVersion',
               requireMatch(
@@ -225,18 +207,18 @@ jobs:
           if (releases.some((release) => release?.tag_name === tag)) {
             throw new Error(`A GitHub Release already exists for ${tag}.`);
           }
-          const { compareUpdateVersions, parseUpdateVersion } = await import(
-            './scripts/generate-update-catalog.mjs'
+          const { compareReleaseVersions, parseReleaseVersion } = await import(
+            './scripts/release-version.mjs'
           );
-          const ownerVersion = parseUpdateVersion(tag);
+          const ownerVersion = parseReleaseVersion(tag);
           for (const release of releases) {
             if (release?.draft === true) continue;
-            const parsed = parseUpdateVersion(release?.tag_name);
+            const parsed = parseReleaseVersion(release?.tag_name);
             if (!parsed || release.tag_name !== `v${parsed.version}`) continue;
             if ((parsed.channel === 'preview') !== (release.prerelease === true)) {
               throw new Error(`Published Release channel mismatch: ${release.tag_name}.`);
             }
-            if (compareUpdateVersions(parsed, ownerVersion) >= 0) {
+            if (compareReleaseVersions(parsed, ownerVersion) >= 0) {
               throw new Error(`${tag} must be newer than ${release.tag_name}.`);
             }
           }
@@ -333,14 +315,6 @@ jobs:
         with:
           global-json-file: global.json
           dotnet-version: "6.0.428"
-
-      - name: Install exact Rust toolchain
-        shell: pwsh
-        run: |
-          rustup toolchain install 1.97.1 --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed." }
-          rustup default 1.97.1
-          if ($LASTEXITCODE -ne 0) { throw "rustup default failed." }
 
       - name: Install isolated locked Corepack
         shell: pwsh
@@ -830,8 +804,8 @@ jobs:
             'mystia-steward-companion-companion-windows-x64.zip',
             'mystia-steward-companion-android-arm64-v8a.apk',
             'mystia-steward-companion-android-armeabi-v7a.apk',
-            'update-manifest.json',
-            'update-catalog.json',
+
+
           ];
           const expectedFiles = [...subjects, checksumName].sort();
           const actualFiles = readdirSync(root, { withFileTypes: true })
@@ -864,8 +838,8 @@ jobs:
             mods/bepinex/dist/mystia-steward-companion-companion-windows-x64.zip
             mods/bepinex/dist/mystia-steward-companion-android-arm64-v8a.apk
             mods/bepinex/dist/mystia-steward-companion-android-armeabi-v7a.apk
-            mods/bepinex/dist/update-manifest.json
-            mods/bepinex/dist/update-catalog.json
+
+
             mods/bepinex/dist/SHA256SUMS.txt
 
       - name: Upload exact assembled release
@@ -877,8 +851,8 @@ jobs:
             mods/bepinex/dist/mystia-steward-companion-companion-windows-x64.zip
             mods/bepinex/dist/mystia-steward-companion-android-arm64-v8a.apk
             mods/bepinex/dist/mystia-steward-companion-android-armeabi-v7a.apk
-            mods/bepinex/dist/update-manifest.json
-            mods/bepinex/dist/update-catalog.json
+
+
             mods/bepinex/dist/SHA256SUMS.txt
           if-no-files-found: error
           include-hidden-files: false

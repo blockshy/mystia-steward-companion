@@ -24,5 +24,5 @@ internal static class Fixture
 
     internal static WorkerComponents Components() => new(Catalog().ToJsonString(),
         "{\"filterMissingCookers\":true,\"recipeVariantLimitPerBase\":3,\"recommendationExclusions\":{\"excludedIngredientIds\":[],\"excludedBeverageIds\":[]}}",
-        "{\"version\":1,\"recipes\":[],\"beverages\":[]}", "{\"version\":1,\"enabled\":false,\"recipes\":[]}");
+        "{\"version\":1,\"enabled\":false,\"recipes\":[]}");
 }

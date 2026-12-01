@@ -31,6 +31,8 @@ class IntegerSetting extends StatefulWidget {
     required this.min,
     required this.max,
     required this.onSave,
+    this.onDraftChanged,
+    this.expandTrackOnNarrowWidth = false,
     this.unit = '',
     this.continuous = false,
     this.resetKey,
@@ -39,6 +41,14 @@ class IntegerSetting extends StatefulWidget {
   final String title, unit;
   final int value, min, max;
   final Future<void> Function(int)? onSave;
+
+  /// 对话框先暂存每次拖动/按键的最新整数，确保马上点击确认也能取到最终值。
+  /// 仅用于内存草稿；磁盘与网络提交继续由 onSave 的释放或防抖时机触发。
+  final ValueChanged<int>? onDraftChanged;
+
+  /// 紧凑设置框在可用宽度不足时把滑轨独占一行，标题和数值保留在同一行。
+  /// 普通宽屏和既有设置继续使用右侧控制列，字号改变后按当前实际宽度重新判断。
+  final bool expandTrackOnNarrowWidth;
   final bool continuous;
   final Object? resetKey;
   @override
@@ -95,6 +105,7 @@ class _IntegerSettingState extends State<IntegerSetting> {
     if (widget.onSave == null) return;
     final next = _fromFraction(value.max);
     if (next == _draft) return;
+    widget.onDraftChanged?.call(next);
     setState(() {
       _draft = next;
       _dirty = true;
@@ -176,53 +187,80 @@ class _IntegerSettingState extends State<IntegerSetting> {
         : null,
     child: Padding(
       padding: StewardDensity.settingPadding,
-      child: SettingControlRow(
-        title: widget.title,
-        control: Column(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Text(
-              '$_draft${widget.unit}',
-              key: const ValueKey('integer-setting-value'),
-              style: StewardText.value,
-            ),
-            Listener(
-              onPointerDown: (_) {
-                _pointer = _pointerInteraction = true;
-                if (!widget.continuous) _timer?.cancel();
-              },
-              onPointerUp: (_) => _pointer = false,
-              onPointerCancel: (_) {
-                _pointer = _pointerInteraction = false;
-                _timer?.cancel();
-                if (!_saving)
-                  setState(() {
-                    _dirty = false;
-                    _draft = widget.value;
-                  });
-              },
-              child: FSlider(
-                key: const ValueKey('integer-setting-slider'),
-                enabled: widget.onSave != null,
-                // 当前值已常驻在上方，禁用重复的浮动气泡；忙碌时控件可立即禁用，
-                // 无需在 Forui 提示层动画尚未完成时移除浮层，键盘与读屏数值仍保留。
-                tooltipControls: const FSliderTooltipControls.disabled(),
-                control: FSliderControl.liftedContinuous(
-                  value: FSliderValue(max: _fraction),
-                  stepPercentage: 1 / (widget.max - widget.min),
-                  onChange: _change,
-                ),
-                onEnd: _end,
-                trackHitRegionCrossExtent: 32,
-                semanticValueFormatterCallback: (value) =>
-                    '${widget.title} ${_fromFraction(value)}${widget.unit}',
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final value = Text(
+            '$_draft${widget.unit}',
+            key: const ValueKey('integer-setting-value'),
+            style: StewardText.value,
+          );
+          final track = Listener(
+            onPointerDown: (_) {
+              _pointer = _pointerInteraction = true;
+              if (!widget.continuous) _timer?.cancel();
+            },
+            onPointerUp: (_) => _pointer = false,
+            onPointerCancel: (_) {
+              _pointer = _pointerInteraction = false;
+              _timer?.cancel();
+              if (!_saving) {
+                // 被系统取消的指针手势同样撤回外层弹窗草稿，避免确认时取到已撤回的值。
+                widget.onDraftChanged?.call(widget.value);
+                setState(() {
+                  _dirty = false;
+                  _draft = widget.value;
+                });
+              }
+            },
+            child: FSlider(
+              key: const ValueKey('integer-setting-slider'),
+              enabled: widget.onSave != null,
+              // 当前值已常驻在上方，禁用重复的浮动气泡；忙碌时控件可立即禁用，
+              // 无需在 Forui 提示层动画尚未完成时移除浮层，键盘与读屏数值仍保留。
+              tooltipControls: const FSliderTooltipControls.disabled(),
+              control: FSliderControl.liftedContinuous(
+                value: FSliderValue(max: _fraction),
+                stepPercentage: 1 / (widget.max - widget.min),
+                onChange: _change,
               ),
+              onEnd: _end,
+              trackHitRegionCrossExtent: 32,
+              semanticValueFormatterCallback: (value) =>
+                  '${widget.title} ${_fromFraction(value)}${widget.unit}',
             ),
-          ],
-        ),
-        // 当前数值已经常驻在滑轨上方，不再为每个字段重复绘制范围和键盘教程。
-        // 这里只移除辅助文字：合法范围、一步一单位、读屏数值和提交节流仍由上方
-        // FSlider 的 control / semanticValueFormatterCallback 保持原有契约。
+          );
+          if (widget.expandTrackOnNarrowWidth &&
+              bounds.maxWidth < MediaQuery.textScalerOf(context).scale(292)) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.title,
+                        key: const ValueKey('setting-control-label'),
+                        style: StewardText.body,
+                      ),
+                    ),
+                    const SizedBox(width: StewardDensity.controlGap),
+                    value,
+                  ],
+                ),
+                track,
+              ],
+            );
+          }
+          return SettingControlRow(
+            title: widget.title,
+            control: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [value, track],
+            ),
+          );
+        },
       ),
     ),
   );

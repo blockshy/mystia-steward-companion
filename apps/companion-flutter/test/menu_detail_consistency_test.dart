@@ -190,10 +190,7 @@ void main() {
     expect(_tag('无酒精', OrderTagKind.request), findsNothing);
   });
 
-  for (final section in [
-    RecommendationSection.favorites,
-    RecommendationSection.custom,
-  ]) {
+  for (final section in [RecommendationSection.custom]) {
     testWidgets('$section 详情只展示一次目录标签且无虚构实时匹配', (tester) async {
       final model = _model();
       addTearDown(model.dispose);
@@ -218,7 +215,7 @@ void main() {
       expect(tester.widget<MenuTagGroup>(_group('标签')).tags, ['家常', '清淡']);
       expect(_tag('家常', OrderTagKind.ingredient), findsOneWidget);
       expect(_group('匹配'), findsNothing);
-      // 收藏/自定义只有目录静态标签；不能因前缀统一而额外制造一组生效标签。
+      // 自定义配方只有目录静态标签；不能因前缀统一而额外制造一组生效标签。
       expect(_tag('家常', OrderTagKind.request), findsNothing);
       expect(find.text('此处显示保存的选择；实时匹配与成本请在稀客页查看。'), findsOneWidget);
     });
@@ -269,7 +266,12 @@ void main() {
     expect(_tag('酒水偏好备选', OrderTagKind.warning), findsOneWidget);
     expect(find.text('保留同一个方案的料理与酒水解释'), findsOneWidget);
     expect(_tag('原样保留的合成警告', OrderTagKind.warning), findsOneWidget);
-    expect(tester.widget<MenuMetric>(find.byType(MenuMetric)).value, '54');
+    // 合价只放在外层方案标题。增量详情保留上面已核实的实体归属、理由和警告。
+    expect(find.byType(MenuMetric), findsNothing);
+    expect(find.text('合计 54'), findsNothing);
+    await tester.pumpWidget(_surface(ServicePlanContent(model, _plan)));
+    await tester.pumpAndSettle();
+    expect(find.text('合计 54'), findsOneWidget);
   });
 
   testWidgets('普通订单以细线替代基础方案标题，特殊执行和原订单身份保留', (tester) async {

@@ -18,7 +18,7 @@ public static partial class NormalTargetSelector
             var rule = SpecialBusinessRules.BuildOrderRule(s, SpecialBusinessRules.KoishiRole);
             if (Str(rule["blockingReason"]).Length > 0) return Empty(Str(rule["blockingReason"]));
             return Bool(s["wackyKoishiShieldBroken"])
-                ? WackyBroken(o, s, context, data, rule, cache) : WackyBody(o, s, context, data, rule, cache);
+                ? WackyBroken(args, o, s, context, data, rule, cache) : WackyBody(args, o, s, context, data, rule, cache);
         }
         var tags = Array(SpecialBusinessRules.NormalizeTags(s["foodTargetTags"]));
         var countdown = tags.Count > 0 ? SpecialBusinessRules.CountdownDeferral(s) : ""; if (countdown.Length > 0) return Empty(countdown);
@@ -28,7 +28,7 @@ public static partial class NormalTargetSelector
         if (SpecialBusinessRules.PhaseTwo(Str(s["phase"])))
             return Empty("怪诞第二阶段普客要求最高评价；普通精确订单基础最高为满意，当前未采集足以确认升档的后置效果，暂停自动提交。");
         if (SpecialBusinessRules.PhaseThree(Str(s["phase"])))
-            return WackyExact(o, s, context, data, Strings(args["rejectedRecipeKeys"]), cache);
+            return WackyExact(args, o, s, context, data, Strings(args["rejectedRecipeKeys"]), cache);
         var customer = SyntheticCustomer(o, data, false, null);
         var demand = Demand(customer, SpecialBusinessRules.TextOr(First(Strings(customer["positiveTags"])), First(Strings(tags))), First(Strings(customer["beverageTags"])), Object(("enforcement", tags.Count > 0 ? "require" : "none"), ("match", "any"), ("tags", tags)));
         // 第一阶段在上面的能力/阶段/倒计时门禁通过后，仅依赖目录、已解析需求、候选上下文、
@@ -38,7 +38,7 @@ public static partial class NormalTargetSelector
         var input = Object(("kind", "wacky-preference-selection"), ("data", data), ("demand", demand),
             ("context", context), ("tags", tags), ("rejectedRecipeKeys", args["rejectedRecipeKeys"]));
         OrderRecommendationService.NormalizeProjectionIngredientPressure(Obj(input["context"]));
-        return CachedSelection(cache, input, o, () => WackyPreferenceTarget(o, data, demand, context, tags,
+        return CachedSelection(cache, input, args, () => WackyPreferenceTarget(args, o, data, demand, context, tags,
             Strings(args["rejectedRecipeKeys"]), input, cache));
     }
 
@@ -46,7 +46,7 @@ public static partial class NormalTargetSelector
     /// 第一阶段原有完整候选与评分路径。缓存只避开重复求解，不改变候选上限、稳定排序、
     /// 拒绝配方过滤或至少3个有效喜好命中的原生推进条件。
     /// </summary>
-    private static JsonObject WackyPreferenceTarget(JsonObject o, JsonObject data, JsonObject demand,
+    private static JsonObject WackyPreferenceTarget(SelectionInput args, JsonObject o, JsonObject data, JsonObject demand,
         JsonObject context, JsonArray tags, string[] rejected, JsonObject selectionInput, OrderCandidateCache cache)
     {
         // 酒水数量只在酒水候选及配对排序中读取，料理的搜索、条件和稳定排序均不读取它。
@@ -57,23 +57,29 @@ public static partial class NormalTargetSelector
         {
             var eligible = Objects(cache.Food(data, demand, context)).Where(x => NoHardFailures(x));
             if (tags.Count > 0) eligible = eligible.Where(x => WackyCandidateAllowed(x, tags, rejected));
-            // 与BestPair原有料理侧完全相同的稳定排序和48项窗口，保留同分遍历先后顺序。
+            // 与配对阶段的料理侧使用相同的稳定排序和48项窗口，保留同分遍历先后顺序。
             // 缓存这些最终参与配对的值树，不为全部中间候选扩大内存或改变64/16的Beam边界。
             return Array(eligible.OrderByDescending(f => WackyFoodScore(f, tags)).Take(48));
         }));
         var beverages = Objects(cache.Beverage(data, demand, context)).Where(x => NoHardFailures(x));
-        var best = BestPair(foods, beverages, f => WackyFoodScore(f, tags), PreferenceBeverageScore, (f, b) => KoishiEvaluation.NormalPhaseOneScore(f, b) * 1e6 + (SpecialBusinessRules.MatchesTags(f["activeTags"], tags, "any") ? 20000 : 0) + WackyFoodScore(f, tags) + PreferenceBeverageScore(b));
+        var pairs = new RankedPairs(args, context, foods, beverages, f => WackyFoodScore(f, tags), PreferenceBeverageScore,
+            (f, b) => KoishiEvaluation.NormalPhaseOneScore(f, b) * 1e6 + (SpecialBusinessRules.MatchesTags(f["activeTags"], tags, "any") ? 20000 : 0) + WackyFoodScore(f, tags) + PreferenceBeverageScore(b),
+            (f, b) => KoishiEvaluation.NormalPhaseOneScore(f, b) >= 3);
+        var best = pairs.Best;
         var text = string.Join("、", Strings(tags));
         if (best == null) return Empty(tags.Count > 0 ? $"当前怪诞料理目标 Tag 为 {text}，没有可制作且未被实机判定失败的普客替代料理。" : "当前没有可用于怪诞料理大赛高评价的普客替代料理/酒水组合。");
-        var matches = Count(best.Value.Food, "matchedPositiveTags") + Count(best.Value.Beverage, "matchedTags");
         if (KoishiEvaluation.NormalPhaseOneScore(best.Value.Food, best.Value.Beverage) < 3) return Empty("怪诞料理大赛第一阶段需要至少 3 个有效喜好 Tag 命中（料理不计流行喜爱），当前普客没有稳定推进组合。");
-        return Target(o, best.Value.Food, best.Value.Beverage, tags.Count > 0 ? $"怪诞目标 Tag：{text}，高评价命中 {matches} 个喜好 Tag" : $"怪诞高评价命中 {matches} 个喜好 Tag", Object(("specialTargetFoodTags", tags)));
+        return pairs.Project((food, drink) =>
+        {
+            var matches = Count(food, "matchedPositiveTags") + Count(drink, "matchedTags");
+            return Target(o, food, drink, tags.Count > 0 ? $"怪诞目标 Tag：{text}，高评价命中 {matches} 个喜好 Tag" : $"怪诞高评价命中 {matches} 个喜好 Tag", Object(("specialTargetFoodTags", tags)));
+        });
     }
     /// <summary>
     /// 未破防本体只使用场上已揭示的偏好；缺少料理或酒水正面标签时停止选择。
     /// 忽略单个必需标签条件后，使用原生料理净喜好阈值和全部酒水标签要求。
     /// </summary>
-    private static JsonObject WackyBody(JsonObject o, JsonObject s, JsonObject context, JsonObject data, JsonObject rule, OrderCandidateCache cache)
+    private static JsonObject WackyBody(SelectionInput args, JsonObject o, JsonObject s, JsonObject context, JsonObject data, JsonObject rule, OrderCandidateCache cache)
     {
         var foodsTags = SpecialBusinessRules.NormalizeTags(s["wackyKoishiFoodPreferenceTags"]); var hates = SpecialBusinessRules.NormalizeTags(s["wackyKoishiFoodHateTags"]); var beverageTags = SpecialBusinessRules.NormalizeTags(s["wackyKoishiBeveragePreferenceTags"]);
         if (foodsTags.Length == 0 || beverageTags.Length == 0) return Empty($"怪诞料理三阶段古明地恋本体需要先读取场上揭示的正面料理 Tag 和酒水 Tag，暂不自动提交，避免继续触发差评。\n已读取：正面料理 {(foodsTags.Length > 0 ? string.Join("、", foodsTags) : "无")}；厌恶料理 {(hates.Length > 0 ? string.Join("、", hates) : "无")}；酒水 {(beverageTags.Length > 0 ? string.Join("、", beverageTags) : "无")}。");
@@ -83,7 +89,7 @@ public static partial class NormalTargetSelector
         var input = Object(("kind", "wacky-shield-selection"), ("data", data), ("context", context),
             ("demand", demand), ("rule", rule));
         OrderRecommendationService.NormalizeProjectionIngredientPressure(Obj(input["context"]));
-        return CachedSelection(cache, input, o, () =>
+        return CachedSelection(cache, input, args, () =>
         {
         double FoodScore(JsonObject f) => Count(f, "matchedPositiveTags") * 4000 - Count(f, "matchedNegativeTags") * 20000 + Number(f, "recipe", "level") * 120 + Number(f, "recipe", "price") + Count(f, "extraIngredients") * 40 - Num(f["resourcePressure"]);
         double BeverageScore(JsonObject b) => Count(b, "matchedTags") * 3500 + Number(b, "beverage", "level") * 100 + Number(b, "beverage", "price") + Stock(b, 20);
@@ -94,13 +100,16 @@ public static partial class NormalTargetSelector
             .Where(x => NoHardFailures(x, "food.required-tag") && Count(x, "matchedPositiveTags") - Count(x, "matchedNegativeTags") >= foodsTags.Length - 1)
             .OrderByDescending(FoodScore).Take(48))));
         var beverages = Objects(cache.Beverage(data, demand, context)).Where(x => NoHardFailures(x, "beverage.required-tag") && beverageTags.All(Strings(x["activeTags"]).Contains));
-        var best = BestPair(foods, beverages, FoodScore, BeverageScore, (f, b) => Count(f, "matchedPositiveTags") * 6000 + Count(b, "matchedTags") * 5000 + FoodScore(f) + BeverageScore(b));
+        var pairs = new RankedPairs(args, context, foods, beverages, FoodScore, BeverageScore,
+            (f, b) => Count(f, "matchedPositiveTags") * 6000 + Count(b, "matchedTags") * 5000 + FoodScore(f) + BeverageScore(b),
+            (f, b) => KoishiEvaluation.IsShieldPair(f, b, rule));
+        var best = pairs.Best;
         if (best == null || !KoishiEvaluation.IsShieldPair(best.Value.Food, best.Value.Beverage, rule)) return Empty($"古明地恋本体当前没有满足料理净喜好及全部酒水线索的合法破盾组合。");
-        return Target(o, best.Value.Food, best.Value.Beverage, $"古明地恋本体：料理净喜好达到揭示阈值，酒水完整覆盖 {string.Join("、", beverageTags)}。");
+        return pairs.Project((food, drink) => Target(o, food, drink, $"古明地恋本体：料理净喜好达到揭示阈值，酒水完整覆盖 {string.Join("、", beverageTags)}。"));
         });
     }
     /// <summary>破防后固定原料理与酒水，只在可用加料组合间按剩余预算、目标分数和提交次数排序。</summary>
-    private static JsonObject WackyBroken(JsonObject o, JsonObject s, JsonObject context, JsonObject data, JsonObject rule, OrderCandidateCache cache)
+    private static JsonObject WackyBroken(SelectionInput args, JsonObject o, JsonObject s, JsonObject context, JsonObject data, JsonObject rule, OrderCandidateCache cache)
     {
         var recipe = Recipe(o, data); if (recipe == null) return Empty($"怪诞料理三阶段古明地恋本体已破防，但无法找到原订单料理 {FoodLabel(o)} 的配方数据。");
         var drink = Beverage(o, data); if (drink == null) return Empty($"怪诞料理三阶段古明地恋本体已破防，但无法找到原订单酒水 {BeverageLabel(o)} 的数据。");
@@ -113,17 +122,19 @@ public static partial class NormalTargetSelector
             ("demand", demand), ("rule", rule), ("planning", planning),
             ("foodId", recipe["id"]), ("beverageId", drink["id"]));
         OrderRecommendationService.NormalizeProjectionIngredientPressure(Obj(input["context"]));
-        return CachedSelection(cache, input, o, () =>
+        return CachedSelection(cache, input, args, () =>
         {
         var exact = MatchingOrderData(data, Num(recipe["id"]), Num(drink["id"]));
         var foods = Objects(cache.Food(exact, demand, context)).Where(x => NoHardFailures(x, "food.required-tag") && Number(x, "recipe", "id") == Num(recipe["id"]));
         var beverages = Objects(cache.Beverage(exact, demand, context)).Where(x => NoHardFailures(x, "beverage.required-tag") && Number(x, "beverage", "id") == Num(drink["id"]));
-        var best = BestPair(foods, beverages, f => Count(f, "matchedPositiveTags") * 10000 + Number(f, "recipe", "level") * 500 - Num(f["resourcePressure"]), b => Count(b, "matchedTags") * 10000 + Number(b, "beverage", "level") * 500 - Number(b, "beverage", "price") + Stock(b, 20), (f, b) => KoishiEvaluation.PairScore(f, b, planning));
+        // 未知等级映射的 PairScore 为负无穷；展示堆统一排除这种无资格值，原主选仍走下方原生校验。
+        var pairs = new RankedPairs(args, context, foods, beverages, f => Count(f, "matchedPositiveTags") * 10000 + Number(f, "recipe", "level") * 500 - Num(f["resourcePressure"]), b => Count(b, "matchedTags") * 10000 + Number(b, "beverage", "level") * 500 - Number(b, "beverage", "price") + Stock(b, 20), (f, b) => KoishiEvaluation.PairScore(f, b, planning));
+        var best = pairs.Best;
         if (best == null || !KoishiEvaluation.EvaluatePair(best.Value.Food, best.Value.Beverage, planning).Known) return Empty($"古明地恋本体已破防，但当前映射未覆盖原订单等级或没有合法制作方案。");
-        return Target(o, best.Value.Food, best.Value.Beverage, $"古明地恋破防：保持原订单 {Str(recipe["name"])} / {Str(drink["name"])}，按预算内总分规划，料理 Lv.{Key(Number(best.Value.Food, "recipe", "level"))} / 酒水 Lv.{Key(Number(best.Value.Beverage, "beverage", "level"))}{KoishiEvaluation.BudgetReason(best.Value.Food, best.Value.Beverage, planning)}");
+        return pairs.Project((food, beverage) => Target(o, food, beverage, $"古明地恋破防：保持原订单 {Str(recipe["name"])} / {Str(drink["name"])}，按预算内总分规划，料理 Lv.{Key(Number(food, "recipe", "level"))} / 酒水 Lv.{Key(Number(beverage, "beverage", "level"))}{KoishiEvaluation.BudgetReason(food, beverage, planning)}"));
         });
     }
-    private static JsonObject WackyExact(JsonObject o, JsonObject s, JsonObject context, JsonObject data, string[] rejected, OrderCandidateCache cache)
+    private static JsonObject WackyExact(SelectionInput args, JsonObject o, JsonObject s, JsonObject context, JsonObject data, string[] rejected, OrderCandidateCache cache)
     {
         var tags = Array(SpecialBusinessRules.NormalizeTags(s["foodTargetTags"])); var recipe = Recipe(o, data); if (recipe == null) return Empty($"怪诞料理大赛无法找到原订单料理 {FoodLabel(o)} 的配方数据。");
         var drink = Beverage(o, data); if (drink == null) return Empty($"怪诞料理大赛无法找到原订单酒水 {BeverageLabel(o)} 的数据。");
@@ -133,7 +144,7 @@ public static partial class NormalTargetSelector
             ("demand", demand), ("originalRecipe", recipe), ("originalBeverage", drink),
             ("tags", tags), ("rejectedRecipeKeys", Array(rejected)));
         OrderRecommendationService.NormalizeProjectionIngredientPressure(Obj(input["context"]));
-        return CachedSelection(cache, input, o, () =>
+        return CachedSelection(cache, input, args, () =>
         {
         // 原逻辑在生成全目录后才按ID过滤。每个配方的Beam独立、最终全局排序无截断，
         // 因而可在搜索前剔除必定被过滤的其他ID，同时完整保留重复ID配方/酒水的原顺序。
@@ -145,12 +156,11 @@ public static partial class NormalTargetSelector
         double Evaluation(JsonObject f, JsonObject? b) => NativeEvaluation.EvaluateNormalOrder(true, true, true,
             Strings(recipe["positiveTags"]), Strings(f["activeTags"]), Strings(customer["positiveTags"]));
         double FoodScore(JsonObject f, bool target) => (target && SpecialBusinessRules.MatchesTags(f["activeTags"], tags, "any") ? 10000 : 0) + Evaluation(f, null) * 1000 + Number(f, "recipe", "level") * 40 + Number(f, "recipe", "price") - Num(f["resourcePressure"]);
-        var best = BestPair(foods, beverages, f => FoodScore(f, true), PreferenceBeverageScore, (f, b) => Evaluation(f, b) * 2000 + FoodScore(f, false) + PreferenceBeverageScore(b));
+        var pairs = new RankedPairs(args, context, foods, beverages, f => FoodScore(f, true), PreferenceBeverageScore, (f, b) => Evaluation(f, b) * 2000 + FoodScore(f, false) + PreferenceBeverageScore(b));
         var text = string.Join("、", Strings(tags));
-        if (best == null) return Empty($"怪诞料理大赛需要按原订单制作 {Str(recipe["name"])} / {Str(drink["name"])}{(tags.Count > 0 ? $"并满足当前怪诞 Tag {text}" : "")}，当前没有安全的高评价加料方案。");
-        var matches = Count(best.Value.Food, "matchedPositiveTags") + Count(best.Value.Beverage, "matchedTags");
+        if (pairs.Best == null) return Empty($"怪诞料理大赛需要按原订单制作 {Str(recipe["name"])} / {Str(drink["name"])}{(tags.Count > 0 ? $"并满足当前怪诞 Tag {text}" : "")}，当前没有安全的高评价加料方案。");
         if (tags.Count == 0) return Empty("怪诞第三阶段随从目标 Tag 尚未完整读取，暂停自动提交。");
-        return Target(o, best.Value.Food, best.Value.Beverage, $"怪诞第三阶段随从：保持原订单，基础评价至少普通，满足目标 Tag {text} 后由挑战回调改判最高评价。", Object(("specialTargetFoodTags", tags)));
+        return pairs.Project((food, beverage) => Target(o, food, beverage, $"怪诞第三阶段随从：保持原订单，基础评价至少普通，满足目标 Tag {text} 后由挑战回调改判最高评价。", Object(("specialTargetFoodTags", tags))));
         });
     }
 

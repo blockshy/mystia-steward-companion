@@ -300,7 +300,7 @@ void main() {
     expect(view.cookerId, 1);
     expect(view.ingredients!.map((item) => item.entityId), [10, 10]);
     expect(view.ingredients!.map((item) => item.name), ['香菇', '香菇']);
-    expect(view.ingredients!.every((item) => item.stock == null), isTrue);
+    expect(view.ingredients!.every((item) => item.stock == '未知'), isTrue);
     expect(view.stock, isNull);
     expect(view.activeTags, isEmpty);
     expect(view.suppressedTags, isEmpty);

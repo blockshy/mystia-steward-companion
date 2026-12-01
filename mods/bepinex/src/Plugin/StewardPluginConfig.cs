@@ -8,7 +8,7 @@ using UnityEngine;
 namespace MystiaStewardCompanion.Plugin;
 
 /// <summary>
-/// Mod 的 BepInEx 配置封装，集中暴露热键、运行时读取、本地 API、伴随窗口、诊断和自动更新设置。
+/// Mod 的 BepInEx 配置封装，集中暴露热键、运行时读取、本地 API、伴随窗口和诊断设置。
 /// </summary>
 /// <remarks>
 /// 该类型只负责绑定和保存 <see cref="ConfigEntry{T}"/>，不直接读取游戏运行时对象。调用方应在需要时读取
@@ -67,10 +67,6 @@ public sealed class StewardPluginConfig
     public ConfigEntry<bool> EnableAggregateModLog { get; private init; } = null!;
     public ConfigEntry<string> AggregateModLogPath { get; private init; } = null!;
     public ConfigEntry<int> AggregateModLogMaxFileCount { get; private init; } = null!;
-    public ConfigEntry<bool> UpdatesEnabled { get; private init; } = null!;
-    public ConfigEntry<bool> UpdatesAutoCheck { get; private init; } = null!;
-    public ConfigEntry<int> UpdatesCheckIntervalHours { get; private init; } = null!;
-    public ConfigEntry<bool> UpdatesIncludePrerelease { get; private init; } = null!;
     public ConfigEntry<string> PopularFoodTagOverride { get; private init; } = null!;
     public ConfigEntry<string> PopularHateFoodTagOverride { get; private init; } = null!;
     public ConfigEntry<bool> FamousShopOverride { get; private init; } = null!;
@@ -115,10 +111,6 @@ public sealed class StewardPluginConfig
                 EnableAggregateModLog = config.Bind("Diagnostics", "EnableAggregateModLog", false, "Write a troubleshooting aggregate log that captures all BepInEx log sources while enabled."),
                 AggregateModLogPath = config.Bind("Diagnostics", "AggregateModLogPath", "", "Aggregate log location is managed under BepInEx/config/MystiaStewardCompanion; legacy custom paths are reset without deleting old files."),
                 AggregateModLogMaxFileCount = config.Bind("Diagnostics", "AggregateModLogMaxFileCount", AggregateModLogService.DefaultMaxFileCount, "Aggregate log files to keep: 1–30, including the active file. Default 30 keeps about 300 MB because each file rotates at 10 MB."),
-                UpdatesEnabled = config.Bind("Updates", "Enabled", true, "Allow the plugin to check GitHub Releases for mystia-steward-companion updates."),
-                UpdatesAutoCheck = config.Bind("Updates", "AutoCheck", true, "Check for updates automatically when the local API starts."),
-                UpdatesCheckIntervalHours = config.Bind("Updates", "CheckIntervalHours", 24, "Minimum hours between automatic update checks."),
-                UpdatesIncludePrerelease = config.Bind("Updates", "IncludePrerelease", false, "Include GitHub prerelease versions when checking for updates."),
                 PopularFoodTagOverride = config.Bind("Overrides", "PopularFoodTag", "", "Optional popular liked food tag override. Empty uses live runtime data."),
                 PopularHateFoodTagOverride = config.Bind("Overrides", "PopularHateFoodTag", "", "Optional popular hated food tag override. Empty uses live runtime data."),
                 FamousShopOverride = config.Bind("Overrides", "FamousShop", false, "Force famous shop effect on in addition to live runtime data."),
@@ -211,9 +203,9 @@ public sealed class StewardPluginConfig
                 "Hotkeys/ToggleKey" or "Hotkeys/ControllerToggleKey" => typeof(KeyCode),
                 "Runtime/AutoRefreshRuntime" or "LocalApi/Enabled" or "LocalApi/AllowLanConnections"
                     or "Companion/AutoLaunch" or "Ui/SetConsoleUtf8" or "Diagnostics/ShowBepInExConsoleOnStartup"
-                    or "Diagnostics/EnableAggregateModLog" or "Updates/Enabled" or "Updates/AutoCheck"
-                    or "Updates/IncludePrerelease" or "Overrides/FamousShop" => typeof(bool),
-                "LocalApi/Port" or "Diagnostics/AggregateModLogMaxFileCount" or "Updates/CheckIntervalHours" => typeof(int),
+                    or "Diagnostics/EnableAggregateModLog"
+                    or "Overrides/FamousShop" => typeof(bool),
+                "LocalApi/Port" or "Diagnostics/AggregateModLogMaxFileCount" => typeof(int),
                 "Runtime/AutoRefreshSeconds" => typeof(float),
                 "Runtime/NonGameplaySceneKeywords" or "LocalApi/LanHost" or "LocalApi/Token"
                     or "Companion/ExecutablePath" or "Diagnostics/AggregateModLogPath"

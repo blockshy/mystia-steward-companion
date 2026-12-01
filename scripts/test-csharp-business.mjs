@@ -27,7 +27,7 @@ run('dotnet', ['tests/companion-worker/bin/Release/net6.0/CompanionWorkerSmoke.d
 const projects = [
   ['csharp-recommendations', 'CSharpRecommendations', false],
   ['csharp-business-orders', 'CSharpBusinessOrders', false],
-  // 精确 Top-K 对照完整扫描，覆盖原生评价分组剪枝、预算、稳定并列及任务/收藏首项。
+  // 精确 Top-K 对照完整扫描，覆盖原生评价分组剪枝、预算、稳定并列及任务首项。
   ['recommendation-pair-search', 'RecommendationPairSearch', true],
   ['csharp-automation', 'CSharpAutomationSmoke', true],
   ['csharp-business-host', 'CSharpBusinessHost', true],
@@ -140,11 +140,13 @@ run(process.execPath, ['tests/csharp-business-orders/order-input-view.mjs']);
 run(process.execPath, ['tests/csharp-business-orders/normal-selection-cache.mjs']);
 // 恋恋三阶段按原点单先缩小目录，语义缓存仍重绑当前身份；护盾、破盾与分身分别核验。
 run(process.execPath, ['tests/csharp-business-orders/wacky-phase-three-cache.mjs']);
+// 只读普客备选按原阶段资格有界选择；与执行专用结果、冷算和热缓存逐项对照。
+run(process.execPath, ['tests/csharp-business-orders/normal-alternatives.mjs']);
 // 连续新快照下八笔怪诞普客须实际推进；旧身份、过期帧与到期租约不得因缓存恢复许可。
 run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--wacky-backlog']);
 // 送酒确认后先发布新快照，再由宿主重新规划开锅；持续输入中八身份必须各送一次酒并完成。
 run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--wacky-backlog', '--beverage-yield']);
-// 完整候选重排之后再截取；覆盖后位任务/收藏提升与公开可变 JSON 的独立所有权。
+// 完整候选重排之后再截取；覆盖后位任务提升与公开可变 JSON 的独立所有权。
 run(process.execPath, ['tests/csharp-business-orders/plan-materialization.mjs']);
 // 人工大目录的八种需求覆盖整条命中消费链，防止只测求解缓存却遗漏编排/发布的大复制。
 run(process.execPath, ['tests/csharp-business-orders/benchmark.mjs', '--write-fixture']);

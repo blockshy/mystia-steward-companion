@@ -28,12 +28,14 @@ internal sealed class GameFocusResourcePreparationGate
 
 /// <summary>
 /// 游戏内的Flutter专注卡片展示层。只消费已冻结的身份、文字、颜色及图片键，不计算候选、不读游戏对象。
-/// 全部节点为Mod自有，永远不创建GraphicRaycaster、不读Input、不更改暂停/焦点/选中对象。
+/// 节点均由 Mod 创建；正文穿透，只有顶部移动带与边缘接收 UGUI 指针事件，不接管游戏输入或暂停状态。
 /// 图像解码、节点布局和销毁均在Unity主线程进行；图像后台读取由独立有界缓存承载。
 /// </summary>
-internal sealed class RuntimeGameFocusOverlay : IDisposable
+internal sealed partial class RuntimeGameFocusOverlay : IDisposable
 {
     private readonly Action<string>? _failure;
+    /// <summary>仅在自有卡片完成排版、对应方案的菜酒、合计或超额发生变化时发布。回调接收纯托管展示值。</summary>
+    internal Action<string, GameFocusOverlayGroup>? AmountPresented { private get; init; }
     private readonly RuntimeGameFocusImageCache _images;
     private readonly List<CardVisual> _cards = new();
     // _cards 仅拥有至多64张自有卡片；顺序映射单独保存，避免插入/删除订单时把后续
@@ -94,18 +96,23 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private string _lastFailure = "";
     private int _initializationStep;
 
-    public RuntimeGameFocusOverlay(Func<string, string, byte[]?> readImage, Action<string>? onFailure = null)
+    public RuntimeGameFocusOverlay(Func<string, string, byte[]?> readImage, Action<string>? onFailure = null,
+        Func<long, GameFocusOverlayLayout, GameFocusOverlayGeometry.Handle, Task<bool>>? saveLayout = null)
     {
         _failure = onFailure;
+        _saveLayout = saveLayout;
         _images = new(readImage, onFailure);
     }
 
     /// <summary>只在内容/外观真正改变时置脏；普通快照反复发布同一张卡片不会重新计算标签布局。</summary>
-    public void Apply(GameFocusOverlaySettings settings, GameFocusOverlayFrame frame)
+    public void Apply(GameFocusOverlaySettings settings, GameFocusOverlayFrame frame, long revision = 0)
     {
         if (_disposed) return;
         var previouslyVisible = ShouldShow;
         var next = settings.Normalize();
+        if (revision != _layoutRevision || frame.Generation != _frame.Generation || !frame.Visible || !next.Enabled)
+            ResetWindowGesture();
+        _layoutRevision = revision;
         var contentChanged = !SameFrame(_frame, frame);
         if (contentChanged)
         {
@@ -222,12 +229,16 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
             }
             var width = Math.Max(1, Screen.width); var height = Math.Max(1, Screen.height);
             if (_screenWidth != width || _screenHeight != height)
-            { _screenWidth = width; _screenHeight = height; _layoutDirty = true; }
+            { ResetWindowGesture(); _screenWidth = width; _screenHeight = height; _layoutDirty = true; }
+            TickWindowInteraction();
             if (_layoutDirty)
             {
                 _rect = GameFocusOverlayGeometry.Resolve(_settings.Layout, width, height);
                 using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.layout"))
                     _layoutDirty = !LayoutVisuals();
+                // 真实订单变化仍会按已确认宽度更新正文。手势期间仅覆盖外壳与裁剪视口，
+                // 不让每个像素的宽度变化重新排版全部订单；松开、修订确认后再排一次正文。
+                if (_previewRect is { } preview) SetWindowRect(preview);
             }
             if (_styleDirty)
             {
@@ -235,6 +246,8 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
                 _styleDirty = false;
             }
             if (_images.Tick()) RefreshImages();
+            // 首张订单的创建与布局优先于输入把手。只有正文完成后才使用剩余的本帧视觉预算。
+            if (!_layoutDirty) StepWindowChrome();
             if (_root != null && !_root.activeSelf) SetVisible(_root, true);
             foreach (var card in _cards)
             {
@@ -242,6 +255,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
                 var waited = Math.Max(1, _renderTicks - card.PendingSinceTick + 1);
                 _completedContent++; _readyTotalFrames += waited; _readyMaximumFrames = Math.Max(_readyMaximumFrames, waited);
                 card.ReadyToCount = false;
+                ReportChangedAmounts(card);
             }
         }
         catch (Exception error)
@@ -250,12 +264,38 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         }
     }
 
+    // 点单一行、八套方案及各八种做法，另留足主方案说明、八条阻断与当前动作限制。
+    // 上限仅裁剪异常输入，池仍在实际布局时按需分帧创建，不会按此容量提前创建 UGUI 节点。
+    private const int MaxCardGroups = 1 + GameFocusOverlayContent.MaximumLimit * (1 + GameFocusOverlayContent.MaximumLimit) + 10;
+
+    /// <summary>上次回执随卡片池复用，按完整订单身份区分复用前后的同价订单。库存刷新、改变窗口宽度
+    /// 或重复发布同一预算不会重复写入。只核对已布局的方案组；等待推荐的空行不会冒充已给出估价。</summary>
+    private void ReportChangedAmounts(CardVisual card)
+    {
+        if (AmountPresented == null || card.Row is not { } row) return;
+        var previous = card.LastPresentedAmounts;
+        if (ReferenceEquals(previous, row)) return;
+        card.LastPresentedAmounts = row;
+        for (var i = 0; i < Math.Min(MaxCardGroups, row.Groups.Count); i++)
+        {
+            var group = row.Groups[i];
+            // 每套方案的最后一个标签为右对齐合计，游戏内每组最多实际创建 32 个标签。
+            if (group.Tags.Count is 0 or > 32 || !group.Tags[^1].AlignEnd) continue;
+            if (previous?.Identity == row.Identity && i < previous.Groups.Count)
+            {
+                var before = previous.Groups[i];
+                if (before.Prefix == group.Prefix && before.Tags.SequenceEqual(group.Tags)) continue;
+            }
+            AmountPresented(row.Identity, group);
+        }
+    }
+
     private static IEnumerable<string> ImageKeys(GameFocusOverlayFrame frame)
     {
         foreach (var row in frame.Rows.Take(64))
         {
             foreach (var key in row.AvatarKeys.Take(4)) yield return key;
-            foreach (var tag in row.Badges.Concat(row.Groups.Take(16).SelectMany(group => group.Tags.Take(32))))
+            foreach (var tag in row.Badges.Concat(row.Groups.Take(MaxCardGroups).SelectMany(group => group.Tags.Take(32))))
                 if (tag.IconKey != null) yield return tag.IconKey;
         }
     }
@@ -298,6 +338,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         using var shellScope = RuntimePerformanceDiagnostics.MeasureStage("ui.focus.shell");
         _members ??= UiMembers.Resolve();
         _root = CreateObject("MystiaStewardCompanion.GameFocus", null, _members.Canvas);
+        _chromeStage = _saveLayout == null ? -1 : 0;
         SetVisible(_root, false); UnityEngine.Object.DontDestroyOnLoad(_root);
         var canvas = Component(_root, _members.Canvas);
         _members.SetEnum(canvas, "renderMode", 0);
@@ -357,9 +398,8 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         if (_panel == null || _viewport == null) return false;
         var inset = 8 * Scale;
         var width = Math.Max(1, (float)_rect.Width - 2 * inset);
-        var height = Math.Max(1, (float)_rect.Height - 2 * inset);
-        SetRect(_panel.Rect, (float)_rect.X, (float)_rect.Y, (float)_rect.Width, (float)_rect.Height);
-        SetRect(_viewport, inset, inset, width, height);
+        var height = Math.Max(1, (float)_rect.Height - ContentTop(inset) - inset);
+        SetWindowRect(_rect);
         var count = Math.Min(64, _frame.Rows.Count);
         // 资源失败后的重建可能没有新的Apply；映射与自有节点一起被清空，恢复时以当前
         // 不可变帧重新建立空槽，不能要求上游伪造一次内容变化才能恢复显示。
@@ -440,12 +480,6 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
             var card = _orderedCards[index]!;
             SetRect(card.Background.Rect, 0, card.Y - offset, width, card.Height);
         }
-        var border = _settings.BorderWidth;
-        SetRect(_borders[0].Rect, 0, 0, (float)_rect.Width, border);
-        SetRect(_borders[1].Rect, 0, (float)_rect.Height - border, (float)_rect.Width, border);
-        SetRect(_borders[2].Rect, 0, 0, border, (float)_rect.Height);
-        SetRect(_borders[3].Rect, (float)_rect.Width - border, 0, border, (float)_rect.Height);
-        foreach (var edge in _borders) SetVisible(edge.Root, border > 0);
         _styleDirty = true; RefreshImages();
         return completed == count;
     }
@@ -509,7 +543,10 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
             badgeX += badge.Width + gap;
         }
         if (headingChanged) yield return 0;
-        var groupCount = Math.Min(16, row.Groups.Count); var y = padY + headerHeight;
+        var groupCount = Math.Min(MaxCardGroups, row.Groups.Count);
+        var lineY = padY + headerHeight;
+        var prefixWidth = Math.Min(width, 3.1f * TagFontSize); var prefixGap = 8 * Scale;
+        var tagWidth = Math.Max(1, width - prefixWidth - prefixGap);
         for (var i = 0; i < Math.Max(groupCount, visual.Groups.Count); i++)
         {
             var created = i >= visual.Groups.Count;
@@ -520,27 +557,38 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
             var data = row.Groups[i];
             // 高频状态变化只重做变化的单元；已完成的标签/分组可在新的不可变行中复用，
             // 防止卡片尚未完成就因下一次观察更新从头排队而长期无法显示。
-            if (group.PreparedWidth == width && group.PreparedFontSize == _settings.FontSize
-                && group.Data != null && group.Data.Prefix == data.Prefix && group.Data.Tags.SequenceEqual(data.Tags))
+            if (group.PreparedWidth != width || group.PreparedFontSize != _settings.FontSize
+                || group.Data == null || group.Data.Prefix != data.Prefix || !group.Data.Tags.SequenceEqual(data.Tags))
             {
-                y += gap; SetRect(group.Rect, padX, y, width, group.Height); y += group.Height;
-                continue;
+                var tags = Math.Min(32, data.Tags.Count);
+                for (var j = 0; j < Math.Max(tags, group.Tags.Count); j++)
+                {
+                    if (j >= group.Tags.Count) group.Tags.Add(CreateTag(group.Root.transform));
+                    var tag = group.Tags[j]; SetVisible(tag.Border.Root, j < tags);
+                    var joined = j < tags && data.Tags[j].JoinPrevious;
+                    if (joined && tag.Join == null)
+                    {
+                        tag.Join = CreateText("ItemPlus", group.Root.transform, false);
+                        _members!.SetEnum(tag.Join.Component, "alignment", 4); // MiddleCenter 与右侧材料标签居中对齐。
+                    }
+                    if (tag.Join != null)
+                    {
+                        SetVisible(tag.Join.Root, joined);
+                        if (joined) { SetFont(tag.Join, TagFontSize); SetText(tag.Join, "+"); }
+                    }
+                    if (j < tags && LayoutTag(tag, data.Tags[j],
+                        data.Tags[j].AlignEnd ? width : Math.Max(1, tagWidth - (joined ? JoinWidth : 0)))) yield return 0;
+                }
+                // 每个标签只测量一次；方案行的右侧合价依据已经测量的宽度排版，无须二次测量。
+                LayoutGroup(group, data, width, prefixWidth, prefixGap);
+                group.PreparedWidth = width; group.PreparedFontSize = _settings.FontSize; group.Data = data;
+                yield return 0;
             }
-            var tagWidth = Math.Max(1, width - 24 * Scale - 8 * Scale);
-            var tags = Math.Min(32, data.Tags.Count);
-            for (var j = 0; j < Math.Max(tags, group.Tags.Count); j++)
-            {
-                if (j >= group.Tags.Count) group.Tags.Add(CreateTag(group.Root.transform));
-                var tag = group.Tags[j]; SetVisible(tag.Border.Root, j < tags);
-                if (j < tags && LayoutTag(tag, data.Tags[j], tagWidth)) yield return 0;
-            }
-            // 标签创建/真实测量已分帧完成，此处仅按冻结尺寸定位，不再次调用字体测量。
-            y += gap; var h = LayoutGroup(group, data, width, tagsPrepared: true);
-            SetRect(group.Rect, padX, y, width, h); y += h;
-            group.Height = h; group.PreparedWidth = width; group.PreparedFontSize = _settings.FontSize; group.Data = data;
-            yield return 0;
+            lineY += gap;
+            SetRect(group.Rect, padX, lineY, width, group.Height);
+            lineY += group.Height;
         }
-        visual.Height = y + padY;
+        visual.Height = lineY + padY;
         SetRect(visual.Separator.Rect, padX, visual.Height - 1, width, 1);
     }
 
@@ -550,29 +598,38 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         return new(root, RectOf(root), CreateText("Prefix", root.transform, false));
     }
 
-    private float LayoutGroup(GroupVisual visual, GameFocusOverlayGroup group, float width, bool tagsPrepared = false)
+    /// <summary>
+    /// 字段名占相同左栏，换行只发生在右侧。连接号跟随其后酒水或首份加料换行。合价在剩余空间足够时靠右，放不下时另起一行右对齐。
+    /// </summary>
+    private void LayoutGroup(GroupVisual visual, GameFocusOverlayGroup group, float width, float prefixWidth, float prefixGap)
     {
-        var prefixWidth = 24 * Scale; var prefixGap = 8 * Scale; var gap = 5 * Scale;
+        var gap = 5 * Scale;
         var tagsWidth = Math.Max(1, width - prefixWidth - prefixGap);
         SetText(visual.Prefix, group.Prefix); SetFont(visual.Prefix, TagFontSize);
         var prefixHeight = MeasureHeight(visual.Prefix, prefixWidth);
         var count = Math.Min(32, group.Tags.Count);
-        while (visual.Tags.Count < count) visual.Tags.Add(CreateTag(visual.Root.transform));
         var x = 0f; var y = 0f; var lineHeight = 0f; var firstHeight = 30 * Scale;
-        for (var i = 0; i < visual.Tags.Count; i++)
+        for (var i = 0; i < count; i++)
         {
-            var tag = visual.Tags[i]; SetVisible(tag.Border.Root, i < count);
-            if (i >= count) continue;
-            if (!tagsPrepared) LayoutTag(tag, group.Tags[i], tagsWidth);
-            if (x > 0 && x + tag.Width > tagsWidth + .01f) { y += lineHeight + gap; x = 0; lineHeight = 0; }
+            var tag = visual.Tags[i];
+            var join = group.Tags[i].JoinPrevious ? JoinWidth : 0;
+            // 金额占位仅依据合计、字号与卡片宽度；超额切换不能挤走酒水、重排配方或改变后续订单位置。
+            // 极窄窗口可在下一行借用左栏空间，不能让提示画到左侧面板外。
+            var occupied = group.Tags[i].AlignEnd ? tag.CostSlotWidth : tag.Width;
+            if (x > 0 && x + join + occupied > tagsWidth + .01f) { y += lineHeight + gap; x = 0; lineHeight = 0; }
+            else if (i == 0 && group.Tags[i].AlignEnd && occupied > tagsWidth + .01f) y += prefixHeight + gap;
+            if (group.Tags[i].AlignEnd) x = tagsWidth - tag.Width;
             if (i == 0) firstHeight = tag.Height;
-            SetRect(tag.Border.Rect, prefixWidth + prefixGap + x, y, tag.Width, tag.Height);
-            x += tag.Width + gap; lineHeight = Math.Max(lineHeight, tag.Height);
+            if (join > 0) SetRect(tag.Join!.Rect, prefixWidth + prefixGap + x, y, join, tag.Height);
+            SetRect(tag.Border.Rect, prefixWidth + prefixGap + x + join, y, tag.Width, tag.Height);
+            x += join + tag.Width;
+            x += gap; lineHeight = Math.Max(lineHeight, tag.Height);
         }
         SetRect(visual.Prefix.Rect, 0, Math.Max(0, (firstHeight - prefixHeight) / 2), prefixWidth, prefixHeight);
-        return Math.Max(prefixHeight, y + lineHeight);
+        visual.Height = Math.Max(prefixHeight, y + lineHeight);
     }
 
+    private float JoinWidth => TagFontSize + 3 * Scale;
     private int TagFontSize => Math.Max(9, (int)Math.Round(_settings.FontSize * .75f));
 
     private TagVisual CreateTag(Transform parent)
@@ -585,14 +642,45 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
 
     private bool LayoutTag(TagVisual visual, GameFocusOverlayTag tag, float available)
     {
-        if (visual.Tag == tag && visual.PreparedWidth == available && visual.Label.FontSize == TagFontSize) return false;
-        visual.Tag = tag; visual.PreparedWidth = available;
+        if (visual.Tag == tag && visual.PreparedWidth == available && visual.PreparedFontSize == TagFontSize) return false;
+        visual.Tag = tag; visual.PreparedWidth = available; visual.PreparedFontSize = TagFontSize;
         var padX = 8 * Scale; var padY = 5 * Scale; var iconSize = 20 * Scale; var gap = 5 * Scale;
         var hasIcon = tag.IconKey != null;
         var iconWidth = hasIcon ? iconSize + gap : 0;
         SetFont(visual.Label, TagFontSize); SetText(visual.Label, tag.Text);
         var preferred = Convert.ToSingle(_members!.Get(visual.Label.Component, "preferredWidth"));
         var maximum = Math.Max(1, available);
+        if (visual.Notice != null) SetVisible(visual.Notice.Root, tag.BudgetNotice != null);
+        if (tag.AlignEnd)
+        {
+            // 短金额按其实际字宽绘制边框。左侧预留常见四位超额的宽度；长金额自动多预留一段。
+            // 空提示不创建节点、也不绘制空边框。父矩形的左侧空间已包含在上面使用的换行占位内。
+            var noticeIdeal = Math.Max(TagFontSize * 6.5f, preferred + TagFontSize);
+            visual.CostSlotWidth = Math.Min(maximum, preferred + 2 * padX + gap + noticeIdeal);
+            visual.Width = Math.Min(preferred + 2 * padX, visual.CostSlotWidth * .55f);
+            var amountWidth = Math.Max(1, visual.Width - 2 * padX);
+            FitAmount(visual.Label, preferred, amountWidth);
+            var amountHeight = MeasureHeight(visual.Label, amountWidth);
+            var line = Math.Max(iconSize, Math.Max(amountHeight, TagFontSize * 1.45f));
+            visual.Height = line + padY * 2;
+            SetRect(visual.Fill.Rect, 1, 1, Math.Max(0, visual.Width - 2), visual.Height - 2);
+            SetRect(visual.Label.Rect, padX, padY + (line - amountHeight) / 2, amountWidth, amountHeight);
+            SetVisible(visual.Icon.Root, false); visual.Icon.Key = null;
+            if (tag.BudgetNotice != null)
+            {
+                if (visual.Notice == null)
+                {
+                    visual.Notice = CreateText("BudgetNotice", visual.Border.Root.transform, false);
+                    _members.SetEnum(visual.Notice.Component, "alignment", 5); // MiddleRight，紧贴固定的合计框左侧。
+                }
+                var notice = visual.Notice;
+                SetFont(notice, TagFontSize); SetText(notice, tag.BudgetNotice);
+                var noticeWidth = Math.Max(1, visual.CostSlotWidth - visual.Width - gap);
+                FitAmount(notice, Convert.ToSingle(_members.Get(notice.Component, "preferredWidth")), noticeWidth);
+                SetRect(notice.Rect, -noticeWidth - gap, padY, noticeWidth, line);
+            }
+            return true;
+        }
         visual.Width = Math.Min(maximum, Math.Max(1, preferred + padX * 2 + iconWidth));
         var textWidth = Math.Max(1, visual.Width - padX * 2 - iconWidth);
         var textHeight = MeasureHeight(visual.Label, textWidth);
@@ -602,6 +690,17 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         SetVisible(visual.Icon.Root, hasIcon); visual.Icon.Key = tag.IconKey;
         if (hasIcon) PositionIcon(visual.Icon, padX, padY, iconSize);
         return true;
+    }
+
+    /// <summary>极长数值在固定的金额槽内缩小到能容纳完整一行的字号。按 UGUI 实测字宽复核，
+    /// 防止整数字号取整与像素舍入使最后一位单独换行；字宽充足的普通金额保持原字号。</summary>
+    private void FitAmount(TextVisual text, float preferred, float width)
+    {
+        if (preferred <= width) return;
+        var size = Math.Max(1, (int)Math.Floor(TagFontSize * width / preferred));
+        SetFont(text, size);
+        while (size > 1 && Convert.ToSingle(_members!.Get(text.Component, "preferredWidth")) > width)
+            SetFont(text, --size);
     }
 
     private float MeasureHeight(TextVisual text, float width)
@@ -643,6 +742,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         var foreground = Dark ? 0xf0e9df : 0x342f29;
         var muted = Dark ? 0xc1b7a9 : 0x726859;
         var border = Dark ? 0x554b40 : 0xd8cebd;
+        foreach (var grip in _gripMarks) Colorize(grip.Component, muted, .72f * ForegroundAlpha);
         if (_emptyState != null) Colorize(_emptyState.Component, muted, ForegroundAlpha);
         foreach (var edge in _borders) Colorize(edge.Component, border, BackgroundAlpha);
         foreach (var card in _cards)
@@ -669,6 +769,8 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         Colorize(tag.Border.Component, tone, (Dark ? .33f : .23f) * ForegroundAlpha);
         Colorize(tag.Fill.Component, tone, (Dark ? .10f : .07f) * BackgroundAlpha);
         Colorize(tag.Label.Component, tone, ForegroundAlpha); StyleIcon(tag.Icon, tone);
+        if (tag.Join != null) Colorize(tag.Join.Component, Tone(GameFocusOverlayTone.Neutral), ForegroundAlpha);
+        if (tag.Notice != null) Colorize(tag.Notice.Component, Tone(GameFocusOverlayTone.Warning), ForegroundAlpha);
     }
     private void StyleIcon(IconVisual icon, int tone)
     { Colorize(icon.Raw, 0xffffff, ForegroundAlpha); Colorize(icon.Fallback.Component, tone, ForegroundAlpha); }
@@ -808,6 +910,9 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     }
     private void DestroyVisuals(bool releaseResources = true)
     {
+        if (ReferenceEquals(RuntimeFocusGamePointerGuard.Owner, this)) RuntimeFocusGamePointerGuard.Owner = null;
+        ResetWindowGesture(); _chrome = null; _chromeRect = null; _capture = null; _chromeStage = -1;
+        _handles.Clear(); _gripMarks.Clear();
         if (_root != null) { SetVisible(_root, false); UnityEngine.Object.Destroy(_root); }
         foreach (var card in _cards)
         {
@@ -849,7 +954,8 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     {
         public TagVisual(ImageVisual border, ImageVisual fill, TextVisual label, IconVisual icon) { Border = border; Fill = fill; Label = label; Icon = icon; }
         public readonly ImageVisual Border, Fill; public readonly TextVisual Label; public readonly IconVisual Icon;
-        public GameFocusOverlayTag? Tag; public float Width, Height;
+        public GameFocusOverlayTag? Tag; public TextVisual? Join, Notice; public float Width, Height, CostSlotWidth;
+        public int PreparedFontSize;
         public float PreparedWidth = float.NaN;
     }
     private sealed class GroupVisual
@@ -866,7 +972,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         public CardVisual(ImageVisual background, TextVisual heading, ImageVisual separator) { Background = background; Heading = heading; Separator = separator; }
         public readonly ImageVisual Background, Separator; public readonly TextVisual Heading;
         public readonly List<IconVisual> Avatars = new(); public readonly List<TagVisual> Badges = new(); public readonly List<GroupVisual> Groups = new();
-        public GameFocusOverlayRow? Row; public float Y, Height;
+        public GameFocusOverlayRow? Row, LastPresentedAmounts; public float Y, Height;
         public string? HeadingSource;
         public float HeadingWidth = float.NaN;
         public float LayoutWidth = float.NaN;

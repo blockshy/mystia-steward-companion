@@ -76,9 +76,12 @@ function Send-OwnedControl([string]$Action) {
         return [IO.StreamReader]::new($stream).ReadLine()
     } finally { $connection.Dispose() }
 }
+$lifetime = $null
 try {
+    # 使用独占测试进程模拟游戏生命周期，仍能验证采样完成后的正常退出。
+    $lifetime = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 3600' -WindowStyle Hidden -PassThru
     # 地址与空Token显式成对，声明本次为匿名离线启动，不能恢复任何旧连接凭据。
-    $process = Start-Process -FilePath $path -ArgumentList @("--control-port=$controlPort", "--isolation-id=$isolation", "--api=http://127.0.0.1:$apiPort", '--token=') -WorkingDirectory $output -WindowStyle Hidden -PassThru
+    $process = Start-Process -FilePath $path -ArgumentList @("--control-port=$controlPort", "--isolation-id=$isolation", "--api=http://127.0.0.1:$apiPort", '--token=', "--game-pid=$($lifetime.Id)") -WorkingDirectory $output -WindowStyle Hidden -PassThru
     $creation = $process.StartTime.ToUniversalTime().ToFileTimeUtc()
     $mainWindow = [IntPtr]::Zero
     while ($timer.Elapsed.TotalSeconds -lt 30 -and -not $process.HasExited) {
@@ -141,17 +144,8 @@ try {
         $sample | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $output 'samples.jsonl') -Encoding utf8
         $previousCpu = $cpu; $previousElapsed = $elapsed
     }
-    # 退出 ACK 的身份必须与本次创建进程一致，然后独立等待 OS 进程退出。
-    if ((Send-OwnedControl 'identity') -cne "mystia-companion-v2:ok:$($process.Id):$creation") { throw '退出前 identity 身份不匹配。' }
-    $client = [Net.Sockets.TcpClient]::new()
-    try {
-        if (-not $client.ConnectAsync('127.0.0.1', $controlPort).Wait(2000)) { throw '采样退出连接超时。' }
-        $stream = $client.GetStream(); $stream.ReadTimeout = 2000
-        $bytes = [Text.Encoding]::ASCII.GetBytes("mystia-companion-v2:exit`n")
-        $stream.Write($bytes, 0, $bytes.Length); $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
-        $reader = [IO.StreamReader]::new($stream)
-        if ($reader.ReadLine() -cne "mystia-companion-v2:ok:$($process.Id):$creation") { throw '采样退出身份不匹配。' }
-    } finally { $client.Dispose() }
+    if ((Send-OwnedControl 'identity') -cne "mystia-companion-v2:ok:$($process.Id):$creation") { throw '采样实例身份不匹配。' }
+    $lifetime.Kill(); $lifetime.WaitForExit()
     if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0) { throw '采样客户端未正常退出。' }
     $stable = @($samples | Where-Object { $_.intervalStartSeconds -ge 30 })
     if ($stable.Count -lt 2) { throw '稳定采样数量不足。' }
@@ -173,5 +167,6 @@ try {
     throw
 } finally {
     # 保留此次 Process 对象，只回收它自身；不按名称搜索/终止游戏或任何已有客户端。
+    if ($null -ne $lifetime) { if (-not $lifetime.HasExited) { $lifetime.Kill() }; $lifetime.Dispose() }
     if ($null -ne $process) { if (-not $process.HasExited) { $process.Kill() }; $process.Dispose() }
 }

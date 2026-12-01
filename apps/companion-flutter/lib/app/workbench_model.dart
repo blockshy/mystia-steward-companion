@@ -11,6 +11,37 @@ import 'package:companion_client/companion_client.dart'
 /// 页面只消费服务端投影；该别名不赋予页面解析租约或自行执行订单的权力。
 typedef DataMap = Map<String, Object?>;
 
+/// 四个展示入口各用两个独立的本机键。游戏内浮窗只镜像专注页，
+/// 因此经营列表或手动推荐的调整不会触发游戏端配置修订。
+enum PlanDisplayScope {
+  rare('serviceRare'),
+  normal('serviceNormal'),
+  focus('serviceFocus'),
+  recommendation('recommendationRare');
+
+  const PlanDisplayScope(this._prefix);
+  final String _prefix;
+
+  String preferenceKey(String level) => switch (level) {
+    'dishLimit' => '${_prefix}DishLimit',
+    'variantLimit' => '${_prefix}VariantLimit',
+    _ => throw ArgumentError.value(level, 'level', '未知的方案数量项'),
+  };
+}
+
+const serviceGroupLevels = ['dishLimit', 'variantLimit'];
+
+/// 只读取所属页面的设置。历史共用键无法表明用户原先想调整哪个页面；
+/// 新页面缺少自己的值时统一从 1 开始，另一页面和旧键都不会参与回退。
+int serviceGroupLimit(
+  DataMap preferences,
+  String level,
+  PlanDisplayScope scope,
+) {
+  final value = preferences[scope.preferenceKey(level)];
+  return value is int ? value.clamp(1, 8) : 1;
+}
+
 /// 安全读取可选的展示对象。缺失数据保持为空，不伪造业务状态或编号。
 DataMap object(Object? value) =>
     value is Map ? value.cast<String, Object?>() : const {};
@@ -34,7 +65,7 @@ String words(Object? value) =>
 /// 游戏内显示配置只有完整且合法的资源才能用于下一次修订写入。不能将缺失字段
 /// 的默认显示值误当成游戏电脑已保存的事实；布局写入必须携带完整归一化坐标。
 /// 内容映射由应用层维护，显示字段与当前客户端专注页共用默认值。
-/// 外框和收藏按钮属于客户端交互，不复制到永久鼠标穿透的游戏内只读界面。
+/// 窗口外框属于客户端交互，不复制到永久鼠标穿透的游戏内只读界面。
 const gameFocusContentPreferences = <String, String>{
   'showRare': 'serviceFocusShowRare',
   'showNormal': 'serviceFocusShowNormal',
@@ -42,6 +73,7 @@ const gameFocusContentPreferences = <String, String>{
   'showOrderTags': 'serviceFocusShowOrderTags',
   'showFood': 'serviceFocusShowFood',
   'showIngredients': 'serviceFocusShowIngredients',
+  'showStock': 'serviceFocusShowStock',
   'showExtras': 'serviceFocusShowExtras',
   'showCooker': 'serviceFocusShowCooker',
   'showBeverage': 'serviceFocusShowBeverage',
@@ -52,6 +84,8 @@ DataMap gameFocusContentFromPreferences(DataMap preferences) => {
     entry.key: preferences[entry.value] is bool
         ? preferences[entry.value]
         : entry.key != 'rareFirst',
+  for (final key in serviceGroupLevels)
+    key: serviceGroupLimit(preferences, key, PlanDisplayScope.focus),
 };
 
 /// 主题发送实际亮暗值，不能将“跟随系统”交给游戏猜测；数据读取不写入用户偏好。
@@ -79,6 +113,10 @@ bool gameFocusOverlayReadable(DataMap state) {
       settings['enabled'] is bool &&
       {'light', 'dark'}.contains(settings['theme']) &&
       gameFocusContentPreferences.keys.every((key) => content[key] is bool) &&
+      serviceGroupLevels.every((key) {
+        final value = content[key];
+        return value is int && value >= 1 && value <= 8;
+      }) &&
       integer('backgroundOpacity', 0, 100) &&
       integer('contentOpacity', 20, 100) &&
       integer('borderWidth', 0, 6) &&
@@ -155,10 +193,6 @@ String workbenchOperationName(String path) =>
       '/devices/sync': '同步主设备配置',
       '/devices/rename': '修改设备名称',
       '/devices/forget': '移除离线设备',
-      '/favorites/add-recipe': '收藏料理',
-      '/favorites/add-beverage': '收藏酒水',
-      '/favorites/remove-recipe': '取消料理收藏',
-      '/favorites/remove-beverage': '取消酒水收藏',
       '/custom-recipes/upsert': '保存自定义配方',
       '/custom-recipes/remove': '删除自定义配方',
       '/custom-recipes/settings': '切换配方模式',
@@ -170,9 +204,6 @@ String workbenchOperationName(String path) =>
       '/inventory/bulk-set': '批量修改库存',
       '/orders/rare/participation': '调整稀客调度',
       '/ui/focus-overlay': '设置游戏内专注显示',
-      '/updates/check': '检查更新',
-      '/updates/download': '下载更新',
-      '/updates/install-on-exit': '安排退出后更新',
       '/logs/config': '保存日志设置',
       '/logs/console': '切换游戏控制台',
       '/logs/open-folder': '打开日志目录',
@@ -205,13 +236,6 @@ abstract class WorkbenchModel extends ChangeNotifier {
   }
 
   Map<String, DataMap> get resources;
-
-  /// 收藏已读取的空集合与尚未确认的状态不同。生产实现另外绑定连接/写入代次；
-  /// 离线模型可用完整的两类列表显式提供已确认事实。
-  bool get favoritesConfirmed =>
-      resources['/favorites']?['recipes'] is List &&
-      resources['/favorites']?['beverages'] is List;
-  bool get canEditFavorites => canEdit && favoritesConfirmed;
 
   /// 图像资源是当前连接的只读事实；内存预览不连接宿主，可显式覆盖这些端口。
   /// 产品初始 verifying 与等待/提取共用独立门禁面板；完整验证清单后才挂载业务内容。
@@ -285,6 +309,7 @@ abstract class WorkbenchModel extends ChangeNotifier {
     WidgetsBinding.instance.platformDispatcher.platformBrightness,
   );
   bool get reduceMotion => localPreferences['reduceMotion'] == true;
+
   DataMap get runtime => object(snapshot['recommendationState']);
   DataMap get night => object(snapshot['nightBusiness']);
   DataMap get automation => object(business['automation']);
@@ -312,11 +337,6 @@ abstract class WorkbenchModel extends ChangeNotifier {
   /// 名称属于设备登记信息，与连接地址和 Token 的来源锁无关。
   Future<void> renameDevice(String name) =>
       mutate('/devices/rename', body: {'label': name.trim()});
-
-  /// 发布页必须由原生边界校验允许的 HTTPS 地址，不能将任意服务端字符串当命令执行。
-  Future<void> openReleasePage(String url) async {
-    throw UnsupportedError('当前模型不支持打开发布页。');
-  }
 
   /// 使用当前来源及凭据重试，不接受页面提供的新地址、Token 或设备名称。
   /// 默认实现供内存模型使用；生产实现同时重试尚未完成的原生初始化。
@@ -346,6 +366,7 @@ abstract class WorkbenchModel extends ChangeNotifier {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   });
   Future<void> updateProfile(DataMap changes);
 

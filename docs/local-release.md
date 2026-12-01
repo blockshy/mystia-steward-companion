@@ -57,7 +57,7 @@ workflow 每次把 token 继续限制到单仓库、单权限。创建 Release �
 | Environment | 审批时机 |
 | --- | --- |
 | `official-release-build` | 无密钥验证完成后，解锁私有 References 和 Android 签名材料前 |
-| `official-release` | 7 项资产、SHA-256 和 provenance 完成后，任何 tag/Release 写入前 |
+| `official-release` | 5 项资产、SHA-256 和 provenance 完成后，任何 tag/Release 写入前 |
 
 两者都必须配置 required reviewers，并关闭管理员绕过。只有一个维护者时可以允许发起者自审；启用 Prevent self-review 前必须先有第二位可信审批者。workflow 会读取并核对 Environment、reviewer、main-only 和 admin-bypass 状态，配置漂移时直接停止。
 
@@ -91,12 +91,10 @@ workflow 每次把 token 继续限制到单仓库、单权限。创建 Release �
 pwsh -File mods/bepinex/tools/set-version.ps1 -Version X.Y.Z -AndroidBuildNumber <递增整数>
 ```
 
-脚本同时更新以下五处。产品语义版本使用 canonical `X.Y.Z`，Flutter `pubspec.yaml` 保存 `X.Y.Z+AndroidBuildNumber`，不能把 Android 构建号删掉：
+脚本同时更新以下三处。产品语义版本使用 canonical `X.Y.Z`，Flutter `pubspec.yaml` 保存 `X.Y.Z+AndroidBuildNumber`，不能把 Android 构建号删掉：
 
 - `package.json`
 - `apps/companion-flutter/pubspec.yaml`
-- `native/updater/Cargo.toml`
-- `native/updater/Cargo.lock`
 - `mods/bepinex/src/Plugin/MystiaStewardCompanionPlugin.cs` 中的 `PluginVersion`
 
 构建号必须高于当前 `pubspec` 值，继续使用原 applicationId 与正式证书；脚本不会替调用者提交或发布版本。
@@ -115,12 +113,12 @@ Release Note 只写从上一个正式 tag 到当前版本的用户可见新增�
 
 流程顺序：
 
-1. 无 secret 的 validate job 锁定当前 `origin/main` SHA、五处版本、Release Note、tag/Release absence，并运行前端和发布策略验证。
+1. 无 secret 的 validate job 锁定当前 `origin/main` SHA、三处版本、Release Note、tag/Release absence，并运行前端和发布策略验证。
 2. 等待 `official-release-build` 审批。
 3. 单个 `windows-2022` job 顺序构建 Mod ZIP、完整 Windows 运行树 ZIP 和两个已签名 APK；桌面产物固化后先清理可再生缓存，再安装 Android 工具链。
-4. 构建 job 输出四个二进制 SHA-256；Linux 汇总 job 下载并复核，再生成 manifest、catalog、checksum 和 7 项 provenance。
+4. 构建 job 输出四个二进制 SHA-256；Linux 汇总 job 下载并复核，再生成 SHA256SUMS.txt 并为 5 项文件取得来源证明。
 5. 等待 `official-release` 审批。
-6. publish job 重新确认 main、历史、配置和资产，执行一次 create-only 远端事务。
+6. publish job 重新确认 main、标签占用、配置和资产，执行一次 create-only 远端事务。
 
 中间 artifact 保留 40 天，覆盖 workflow 最长 35 天（包含审批等待）的生命周期。只重跑失败 job 会破坏 run-attempt 绑定；失败时重新 dispatch，而不是使用 `Re-run failed jobs`。
 
@@ -130,13 +128,13 @@ Release Note 只写从上一个正式 tag 到当前版本的用户可见新增�
 
 1. 原子创建直接指向已验证 commit SHA 的轻量 tag；
 2. 创建无资产 Draft，并以 POST 响应锁定 positive numeric Release ID 与精确 `uploads.github.com` URL；
-3. 通过该 URL 串行上传 7 项资产；
+3. 通过该 URL 串行上传 5 项资产；
 4. 通过 `/releases/{id}` 核对名称、状态、MIME、精确大小和 `sha256:` digest；
-5. 再次验证发布历史、main、tag、immutable policy 和准备好的 metadata；
+5. 再次验证 main、tag、immutable policy 和待发布资产；
 6. PATCH 同一 numeric Draft ID 公开为 Latest；
 7. 以 exact tag ref、numeric ID、Latest 和 immutable 状态完成终检。
 
-远端 mutation 每项只执行一次、至少间隔 1 秒且绝不自动重试。只有 exact-ref、numeric-id 和 Latest 的明确短暂一致性状态允许有界只读等待；401/403、畸形对象、错误 identity、错误 MIME/digest 或历史漂移立即停止。分页 Release 列表只证明发布前不存在同名对象和历史未变，不用于重新发现刚创建的 Draft。
+远端 mutation 每项只执行一次、至少间隔 1 秒且绝不自动重试。只有 exact-ref、numeric-id 和 Latest 的明确短暂一致性状态允许有界只读等待；401/403、畸形对象、错误 identity、错误 MIME/digest 立即停止。分页 Release 列表用于验证发布前不存在同名对象，不用于重新发现刚创建的 Draft。
 
 ## 正式资产
 
@@ -148,13 +146,11 @@ Release 必须恰好包含：
 | `mystia-steward-companion-companion-windows-x64.zip` | `application/zip` |
 | `mystia-steward-companion-android-arm64-v8a.apk` | `application/vnd.android.package-archive` |
 | `mystia-steward-companion-android-armeabi-v7a.apk` | `application/vnd.android.package-archive` |
-| `update-manifest.json` | `application/json` |
-| `update-catalog.json` | `application/json` |
 | `SHA256SUMS.txt` | `text/plain; charset=utf-8` |
 
 资产名和 MIME 是大小写敏感的单一映射；上传请求、mutation 响应和最终 Release 共用该映射，未知名称在任何远端写入前拒绝。
 
-`SHA256SUMS.txt` 覆盖其余 6 项。`update-manifest.json` 只以 Mod ZIP 为安装权威；独立 Windows ZIP 和 APK 不参与 Mod 自动更新。`update-catalog.json` 提供累计版本说明，其读取失败不能改变 manifest 的下载与安装权威。更新协议详见[更新系统](update-system.md)。
+`SHA256SUMS.txt` 覆盖两个 Windows ZIP 和两个 Android APK。
 
 ### 独立 Windows 分发契约
 
@@ -168,7 +164,7 @@ Release 必须恰好包含：
 
 ### v1.3.1 首次升级提示
 
-首个 Flutter Release 起，正式版与预发布版的 `update-manifest.json` 必须使用 schema 2，后续不能退回 1；生成器和发布前校验共用该协议常量。catalog、package-manifest 与 release-metadata 保持各自独立的 schema。公开 v1.3.1 会因不支持新版清单而停止检查，无法显示 catalog 中的新提示，因此 Release 正文必须明确提示手动首次升级：退出游戏及旧客户端，保留 `BepInEx/config`，移出个人附加文件，只删除旧插件目录，再解压新版完整 Mod 包。用户可能跳过多个版本，后续 Release 也应保留提示或明确链接。还须说明独立 Windows 电脑使用完整客户端 ZIP 分别更新、不能只复制 EXE。不得先公开 schema 1 的 Flutter 包再替换清单。
+Release 正文说明手动替换完整 Mod 包、便携客户端和 APK 的步骤，以便跳过多个版本的玩家正确保留个人数据。
 
 Release 正文可使用以下提示；发布前人工核对它与本次包、用户说明一致。发布脚本验证清单协议和正文文件完整性，不对自然语言提示作语义判定，也不会自动改写用户提供的正文：
 
@@ -195,12 +191,7 @@ pwsh -ExecutionPolicy Bypass -File mods\bepinex\tools\publish-release.ps1 `
 
 `-SkipBuild` 只用于 CI 或明确故障诊断；调用者必须已经用完全相同的 tag、标题、Note 和 SHA 准备当前 `dist`，脚本仍会完整复核，不接受旧构建残留。
 
-测试预览更新链的客户端需要开启：
-
-```ini
-[Updates]
-IncludePrerelease = true
-```
+预览版同样由用户下载对应完整包并手动替换。
 
 ## 失败处理与终检
 
@@ -217,28 +208,28 @@ IncludePrerelease = true
 
 - `dev`、`main`、tag 和 workflow head 指向预期提交；
 - Release 不是 Draft/Prerelease，实际 immutable 且为 Latest；
-- 7 项资产名称、MIME、大小和 digest 与 checksum 完全一致；
-- provenance 覆盖 7 项资产；
-- Windows Mod 自动更新、独立完整运行树 ZIP 与两种 ABI APK 都来自本次 run；
+- 5 项资产名称、MIME、大小和 digest 与 checksum 完全一致；
+- provenance 覆盖 5 项资产；
+- Windows Mod 完整包、独立完整运行树 ZIP 与两种 ABI APK 都来自本次 run；
 - 在项目目标 Windows 10/11 x64 上完成多 DPI、准备/等待阶段取消及安装/故障回退实机验收；文件替换开始后必须完成或回滚，不能中途取消。Android 完成 LAN、Token、前后台和 Wi-Fi 重连真机验收；不能把隔离验证记作已完成实机验收。
 
 ## Flutter 构建与单一整包清单
 
-产品入口为 `apps/companion-flutter`，独立更新器为 `native/updater`。构建前显式设置 `MYSTIA_FLUTTER_SDK_ROOT`，构建 Android 时另设置锁定 JDK 的 `JAVA_HOME`；Flutter/Dart、VS/MSVC/CMake、Gradle/AGP/Kotlin/SDK/NDK 均由 `toolchain.lock.json` 校验。Windows 独立资产是完整运行树 ZIP，不能只分发一个 EXE。
+产品入口为 `apps/companion-flutter`。构建前显式设置 `MYSTIA_FLUTTER_SDK_ROOT`，构建 Android 时另设置锁定 JDK 的 `JAVA_HOME`；Flutter/Dart、VS/MSVC/CMake、Gradle/AGP/Kotlin/SDK/NDK 均由 `toolchain.lock.json` 校验。Windows 独立资产是完整运行树 ZIP，不能只分发一个 EXE。
 
-Windows 树必须包含与 EXE 同级的三个小写 VC DLL：`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`，以及 `THIRD-PARTY-NOTICES.txt`。构建从精确锁定的 VS Redist x64 目录补齐并验证签名、实际版本和 SHA-256；打包只读复核，遗漏或与来源不同即失败。独立 updater 静态链接 CRT，打包读取实际 PE 导入，拒绝仍依赖 VC DLL 的产物。详细来源与命令见[本地开发](local-development.md)，许可来源见根 [NOTICE](../NOTICE) 和微软 [2026](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)/[2022](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution) 可分发代码清单。
+Windows 树必须包含与 EXE 同级的三个小写 VC DLL：`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`，以及 `THIRD-PARTY-NOTICES.txt`。构建从精确锁定的 VS Redist x64 目录补齐并验证签名、实际版本和 SHA-256；打包只读复核，遗漏或与来源不同即失败。详细来源与命令见[本地开发](local-development.md)，许可来源见根 [NOTICE](../NOTICE) 和微软 [2026](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)/[2022](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution) 可分发代码清单。
 
-`pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <绝对SDK路径>` 依次验证参考包、格式与Pigeon生成一致性，恢复并核验测试运行库，发布固定.NET 6.0.36/win-x64自包含Worker，构建真实HTTP与子进程宿主并运行完整Flutter/Dart契约测试，最后构建Flutter Windows、updater及四个根C# DLL并事务打包。打包阶段以最终Mod共享库统一worker内的对应字节，保留完整依赖与许可文件；不裁剪或单文件发布。Android正式签名另加 `-BuildAndroidApk`；缺少现有正式密钥材料会失败，不生成debug签名替代品。
+`pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <绝对SDK路径>` 依次验证参考包、格式与Pigeon生成一致性，恢复并核验测试运行库，发布固定.NET 6.0.36/win-x64自包含Worker，构建真实HTTP与子进程宿主并运行完整Flutter/Dart契约测试，最后构建Flutter Windows 及四个根 C# DLL并事务打包。打包阶段以最终Mod共享库统一worker内的对应字节，保留完整依赖与许可文件；不裁剪或单文件发布。Android正式签名另加 `-BuildAndroidApk`；缺少现有正式密钥材料会失败，不生成debug签名替代品。
 
-公共 CI 和发布前无密钥验证显式运行 `flutter:verify-unit` 与 `flutter:contracts-unit`；`production-http` 标签测试由受保护 Windows 构建的完整验证执行，私有编译引用由 workflow 恢复，额外测试运行库由构建入口恢复。发布仍要求原有两道环境审批和七个精确资产，不因 Flutter 迁移降低来源校验。
+公共 CI 和发布前无密钥验证显式运行 `flutter:verify-unit` 与 `flutter:contracts-unit`；`production-http` 标签测试由受保护 Windows 构建的完整验证执行，私有编译引用由 workflow 恢复，额外测试运行库由构建入口恢复。发布仍要求原有两道环境审批和五个精确资产，不因 Flutter 迁移降低来源校验。
 
-Mod 包内 `package-manifest.json` 是安装器的唯一载荷清单，包含所有受管理 DLL、Flutter data 与插件、大小和 SHA-256，以及 sourceCommit、sourceDigest、toolchainSha256、businessProtocolVersion=1 和 clientProtocolVersion=2。便携标记只约束独立客户端目录，不能代替此安装清单；旧五文件清单不再作为新包格式接受。
+Mod 包内 `package-manifest.json` 是安装器的唯一载荷清单，包含所有受管理 DLL、Flutter data 与插件、大小和 SHA-256，以及 sourceCommit、sourceDigest、toolchainSha256、businessProtocolVersion=1 和 clientProtocolVersion=3。便携标记只约束独立客户端目录，不能代替此安装清单；旧五文件清单不再作为新包格式接受。
 
 版本修改统一使用上文的 `set-version.ps1`，不要分别手改版本字段。首次 Flutter APK 构建号为 1003002；新版本按当前值递增。
 
 ## Windows 工具链与运行平台核验范围
 
-Flutter 3.47 的官方部署支持 Windows 10/11；本项目实际生成 x64 runner，manifest 同样声明 Windows 10/11。没有执行 Windows 10 各功能版本或 ARM64 设备验收，因此不把 updater 历史 DPI API 的最低版本推定成整个 Flutter 客户端的已验证最低版本。参见 [Flutter 官方支持平台](https://docs.flutter.dev/reference/supported-platforms)。
+Flutter 3.47 的官方部署支持 Windows 10/11；本项目实际生成 x64 runner，manifest 同样声明 Windows 10/11。没有执行 Windows 10 各功能版本或 ARM64 设备验收，支持范围以 Flutter 官方平台说明为准。参见 [Flutter 官方支持平台](https://docs.flutter.dev/reference/supported-platforms)。
 
 CI 使用 `windows-2022` 构建主机，目标配置为根锁 `flutterWindows.profiles` 中的 `vs2022-ci`；本机可使用另一个明确锁定的配置。实际 VS、cl.exe、CMake、Windows SDK 和 VCRedist 身份仍由构建时探针逐项确认，不能以某日公开镜像清单或本机构建结果推定当前 CI 环境已经通过。
 

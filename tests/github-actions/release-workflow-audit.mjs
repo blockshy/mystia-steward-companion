@@ -550,7 +550,7 @@ requireMatch(
 );
 requireMatch(
   jobs.validate,
-  /compareUpdateVersions\(parsed, ownerVersion\) >= 0/u,
+  /compareReleaseVersions\(parsed, ownerVersion\) >= 0/u,
   'Validate must reject owner versions that are not newer than every published canonical Release.',
 );
 for (const auditCommand of [
@@ -569,8 +569,8 @@ const releaseAssets = [
   'mystia-steward-companion-companion-windows-x64.zip',
   'mystia-steward-companion-android-arm64-v8a.apk',
   'mystia-steward-companion-android-armeabi-v7a.apk',
-  'update-manifest.json',
-  'update-catalog.json',
+
+
   'SHA256SUMS.txt',
 ];
 for (const asset of releaseAssets) {
@@ -579,7 +579,7 @@ for (const asset of releaseAssets) {
 if (/gh release view|git fetch --force origin "refs\/tags\//u.test(jobs.publish)) {
   fail('Publish must not rediscover the just-published Release by tag in a later workflow step.');
 }
-requireCount(jobs.assemble, /^            mods\/bepinex\/dist\/(?:mystia|update|SHA256)/gmu, 14, 'Attestation and upload must each name seven exact assets.');
+requireCount(jobs.assemble, /^            mods\/bepinex\/dist\/(?:mystia|update|SHA256)/gmu, 10, 'Attestation and upload must each name five exact assets.');
 if (/mods\/bepinex\/dist\/\*/u.test(release)) fail('Release artifacts must not be collected with a dist wildcard.');
 
 requireCount(release, /if-no-files-found: error/gu, 4, 'Every artifact upload must fail on missing files.');

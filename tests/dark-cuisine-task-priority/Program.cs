@@ -71,6 +71,13 @@ var rows = Objects(OrderRecommendationService.Evaluate(payload)["recommendations
 Check(rows.Length == 2, "黑暗料理任务导致整个订单推荐失败。");
 Check(Num(Obj(Obj(Objects(rows[0]["executionPlans"]).First()["food"])["recipe"])["id"]) == -1, "任务优先仍选择普通料理。");
 Check(Num(Obj(Obj(Objects(rows[1]["executionPlans"]).First()["food"])["recipe"])["id"]) == 100, "普通订单被特殊任务污染。");
+// 特殊成品自身 Food.id 为 -1，配方编号也可以为空。展示层必须拿到真正的基底
+// 双键，才能在本代媒体字典中读取厨具图；普通料理仍只需分组自带的两种编号。
+var cookedMethod = rows[0]["displayGroups"]![0]!["variants"]![0]!;
+Check(Num(cookedMethod["productionId"]) == 100 && Num(cookedMethod["productionRecipeId"]) == 200,
+    "黑暗料理分组未区分基底的料理/配方双编号。");
+Check(!rows[1]["displayGroups"]![0]!["variants"]![0]!.AsObject().ContainsKey("productionRecipeId"),
+    "普通料理不应虚构独立制作基底。");
 Obj(payload["data"])["specialProducts"] = new JsonArray();
 rows = Objects(OrderRecommendationService.Evaluate(payload)["recommendations"]).ToArray();
 Check(Arr(rows[0]["executionPlans"]).Count == 0 && Arr(rows[1]["executionPlans"]).Count > 0, "特殊能力不可用未隔离到单个订单。");

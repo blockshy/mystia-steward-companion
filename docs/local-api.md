@@ -22,7 +22,7 @@
 服务只接受 `GET`、`POST` 与预检 `OPTIONS`：
 
 - `GET` 只读状态。
-- `POST` 承担文件、配置、运行时、网络更新和进程相关操作。
+- `POST` 承担配置与文件写入、运行时操作和本机管理。
 - `OPTIONS` 返回 204。
 - 其他方法返回 405；未知路径或错误方法组合返回 404。
 - 根路径 `/` 不映射健康检查，`/api/*` 不作为规范路径别名。
@@ -49,9 +49,9 @@ X-Mystia-Steward-Companion-Token: <token>
 
 Token 只证明能访问 Mod；它不代表设备是主设备，也不代表持有自动化控制权。`/local-api/config`（含自定义Token）和 BepInEx 控制台显隐只允许游戏电脑的回环客户端调用。
 
-手工写入收藏、自定义配方、库存、稀客邀请、订单缓存清除、日志配置/导出/打开目录、诊断包删除、诊断写入、本机连接配置（含自定义 Token）、游戏资源重读，以及更新下载/安排安装，均由 Mod 校验已注册 Client-Id、当前主设备和精确 Authority-Revision。主设备还必须已保存并确认共享配置，不能带有待确认的 `pendingSyncId`。查看设备、缺失修订、旧修订、未注册设备或配置待确认时在 HTTP 入口返回 403；这些手工操作不要求 automation lease。`/updates/status` 和 `/updates/check` 继续允许持 Token 的查看客户端使用。设备管理仍执行各自 CAS 规则，不能把这张手工写入权限表套用到 register/sync/primary。
+手工写入自定义配方、库存、稀客邀请、订单缓存清除、日志配置/导出/打开目录、诊断包删除、诊断写入、本机连接配置（含自定义 Token）、游戏资源重读，均由 Mod 校验已注册 Client-Id、当前主设备和精确 Authority-Revision。主设备还必须已保存并确认共享配置，不能带有待确认的 `pendingSyncId`。查看设备、缺失修订、旧修订、未注册设备或配置待确认时在 HTTP 入口返回 403；这些手工操作不要求 automation lease。设备管理仍执行各自 CAS 规则，不能把这张手工写入权限表套用到 register/sync/primary。
 
-库存与邀请请求进入主线程队列时携带不可变的写入许可，等待期间不持有权威锁；实际副作用在同一权威锁下重新验证并执行。因此等待期间发生切主或配置修订变化，旧请求会通过该操作的 `ok: false` / `error` 返回拒绝且不产生游戏写入；客户端不能把 HTTP 200 当作操作成功。已经开始的操作等待确定结果，不回滚或自动重放。下载与安排安装在入口接受一次授权意图，长网络等待不占用权威锁；其错误和最终安装状态由更新服务报告。
+库存与邀请请求进入主线程队列时携带不可变的写入许可，等待期间不持有权威锁；实际副作用在同一权威锁下重新验证并执行。因此等待期间发生切主或配置修订变化，旧请求会通过该操作的 `ok: false` / `error` 返回拒绝且不产生游戏写入；客户端不能把 HTTP 200 当作操作成功。已经开始的操作等待确定结果，不回滚或自动重放。
 
 ## 规范路由
 
@@ -73,8 +73,7 @@ Token 只证明能访问 Mod；它不代表设备是主设备，也不代表持�
 | `/business/status?protocolVersion=1` | C# 业务结果、自动化状态与当前性；只读后台缓存 |
 | `/logs/settings` | 总日志和控制台状态 |
 | `/logs/packages` | 本项目已导出诊断包列表及精确删除标识，不返回任意目录文件 |
-| `/favorites` | 料理与酒水收藏 |
-| `/ui/focus-overlay` | 游戏电脑的专注显示设置、修订和临时编辑状态 |
+| `/ui/focus-overlay` | 游戏电脑的专注显示设置和修订 |
 | `/custom-recipes` | 自定义推荐料理配置 |
 | `/rare-guests/invitations` | 稀客邀请只读候选 |
 
@@ -90,23 +89,22 @@ Token 只证明能访问 Mod；它不代表设备是主设备，也不代表持�
 | 本机连接 | `/local-api/config` |
 | 游戏资源 | `/game-media/reload` |
 | 游戏内显示 | `/ui/focus-overlay`（部分设置与精确修订 CAS） |
-| 更新 | `/updates/status`、`/updates/check`、`/updates/download`、`/updates/install-on-exit` |
 | 日志与诊断 | `/diagnostics/automation-decision`、`/logs/export-diagnostics`、`/logs/packages/delete`、`/logs/config`、`/logs/console`、`/logs/open-folder` |
 | 运行时库存 | `/inventory/set`、`/inventory/bulk-set` |
 | 订单 | `/orders/rare/participation`（精确身份、版本 CAS；见[稀客调度](rare-order-participation.md)） |
 | 稀客邀请 | `/rare-guests/invite`、`/rare-guests/invite-all` |
-| 收藏 | `/favorites/add-recipe`、`/favorites/remove-recipe`、`/favorites/add-beverage`、`/favorites/remove-beverage` |
 | 自定义料理 | `/custom-recipes/upsert`、`/custom-recipes/remove`、`/custom-recipes/settings`、`/custom-recipes/update-flags`、`/custom-recipes/move` |
 
-`/updates/install-on-exit` 在主设备及权威修订检查之外还要求真实 TCP 对端为回环地址；LAN 主设备返回 403，不启动更新器、不改写安装状态。`Forwarded`、`X-Forwarded-For` 等 Header 不能改变来源判断。LAN 主设备仍可请求 `/updates/download`，实际下载与状态均位于游戏电脑，并不会更新发起请求的独立客户端。
 
 设备权威、业务意图、人工确认 `/automation/barriers/ack`、本机连接配置与诊断包删除 POST 使用有界 JSON body 和 exact property set。租约获取/释放只读取身份及权威请求头，游戏资源重读不携带业务参数；其余端点有参数时按下文定义使用 URL query。新增协议不能同时保留 query、JSON 或别名多套写法。
 
 ### 游戏内专注显示设置
 
-`GET /ui/focus-overlay`返回`{revision, settings, ready, status, canReset}`，移除编辑状态。POST接受严格JSON`{expectedRevision, changes}`；changes可部分更新外观，但`layout{x,y,width,height}`与`content{showRare,showNormal,rareFirst,showOrderTags,showFood,showIngredients,showExtras,showCooker,showBeverage}`必须提交完整子对象。位置尺寸为屏幕内有限归一化值；`theme`为light/dark，`scrollPercent`为0–100整数。旧editing及顶层内容字段拒绝。主设备和精确Authority-Revision必须有效，不要求自动化租约或回环来源。冲突409、非法字段/类型/范围400；客户端仅补读，不自动重放。坏配置返回`ready:false,canReset:true`，仅单独显式`resetLayout:true`可恢复；正常重置只恢复布局和列表位置，失败不发布成功内存状态。
+`GET /ui/focus-overlay`返回`{revision, settings, ready, status, canReset}`，移除编辑状态。POST接受严格JSON`{expectedRevision, changes}`；changes可部分更新外观，但`layout{x,y,width,height}`与`content{showRare,showNormal,rareFirst,showOrderTags,showFood,showIngredients,showExtras,showCooker,showBeverage,showStock,dishLimit,variantLimit}`必须提交完整子对象。这两个数量分别控制每单方案数和每套配方数，均为 1–8 的整数，默认各 1。`showStock` 默认开启。旧 v3/v4 客户端提交一次完整开关时，服务端验证旧数量原始范围并保留已保存的专注独立数量和库存开关。位置尺寸为屏幕内有限归一化值；`theme`为light/dark，`scrollPercent`为0–100整数。旧editing及顶层内容字段拒绝。主设备和精确Authority-Revision必须有效，不要求自动化租约或回环来源。冲突409、非法字段/类型/范围400；客户端仅补读，不自动重放。坏配置返回`ready:false,canReset:true`，仅单独显式`resetLayout:true`可恢复；正常重置只恢复布局和列表位置，失败不发布成功内存状态。
 
-设置不进入共享推荐profile或触发候选重算。布局只由客户端提交，游戏内无写入或输入入口；主设备在本机偏好耐久保存、连接/切主后同步同一内容与主题，未知回执不靠轮询重发。磁盘版本2严格迁移完整版本1并保存原字节备份。字段和绘制边界见[游戏内专注显示](game-focus-overlay.md)。
+游戏内直接拖动面板也会更新同一资源的 `layout` 和 `revision`。客户端打开专注页时按修订读取；收到游戏内保存的新矩形时，位置和尺寸滑块放弃旧布局上的未提交草稿。内容、主题、透明度等修改可以单独提交。
+
+设置不进入共享推荐profile或触发候选重算。布局只由客户端提交，游戏内无写入或输入入口；主设备在本机偏好耐久保存、连接/切主后同步同一内容与主题，未知回执不靠轮询重发。磁盘版本 5 可迁移完整的 v1 至 v4 设置并保留原件字节备份。旧共享数量在首次升级时采用新专注默认值。字段和绘制边界见[游戏内专注显示](game-focus-overlay.md)。
 
 ### 本机局域网与连接凭据
 
@@ -148,16 +146,18 @@ Mod 的监听配置与 API Token 存于 `BepInEx/config/MystiaStewardCompanion/c
 
 ## 纯 C# 业务协议
 
+普客订单的 `isFreeOrder` 为可空布尔值，来自当前原生订单的 `FreeOrder`。在沿用原点菜酒、没有分组推荐时，Worker 可在同一条 `normalOrderDetailPlans` 详情及游戏摘要中附带 `estimatedPrice` 和 `overBudget`。这两个展示字段一起表示已确认需付款的套餐合计及超出余额的部分。缺少标注时，客户端仍可读取与执行身份匹配的菜酒标价显示合计。
+
 `modules/companion-business` 负责候选搜索、订单方案、特殊经营规则、UI 目标投影与自动化编排。`LocalApiServer.Business.cs` 是游戏进程内宿主：独立后台任务读取冻结快照和权威配置，HTTP 线程只排队意图和返回缓存，Unity 主线程只捕获事实与执行经复核的动作。
 
 - `GET /business/status?protocolVersion=1` 返回 `isCurrent`、`pending`、`isCalculating`、`error`、`inputVersion`、`sourceSnapshotSignature`、推荐、运行时集合、游戏 UI 目标和自动化诊断。客户端不能把旧结果或错误状态解释为可执行结果。`pending` 表示尚无完整当前版本；`isCalculating` 仅表示后台此刻正在求解订单，不能作为方案新鲜度或权限依据。页头计算动画使用后者，已完成但非当前的方案保留静态参考提示，避免持续观察变化造成永久转圈。
-- `POST /business/page-session/open` 只接受 `{protocolVersion: 1}`，为当前设备创建随机 `sessionId` 的空槽位，不登记查询。`POST /business/page-session/update` 接受 `{protocolVersion: 1, sessionId, sequence, intent}`；`sequence` 必须严格递增，`intent: null` 撤销查询，其余意图包含 `protocolVersion: 1` 和 `kind: normal|rare`，可附 `selectedPlace`、`customerId`、`foodTag`、`beverageTag`。文本最长 100 字符，稀客 ID 必须为非负整数。只传筛选意图；目录、库存、偏好和收藏均由宿主读取，客户端不能上传业务快照。
+- `POST /business/page-session/open` 只接受 `{protocolVersion: 1}`，为当前设备创建随机 `sessionId` 的空槽位，不登记查询。`POST /business/page-session/update` 接受 `{protocolVersion: 1, sessionId, sequence, intent}`；`sequence` 必须严格递增，`intent: null` 撤销查询，其余意图包含 `protocolVersion: 1` 和 `kind: normal|rare`，可附 `selectedPlace`、`customerId`、`foodTag`、`beverageTag`。文本最长 100 字符，稀客 ID 必须为非负整数。只传筛选意图；目录、库存和偏好均由宿主读取，客户端不能上传业务快照。
 - 页面查询最多 16 个独立设备会话槽位，每周期按序处理一个。可见页轮询续期意图，意图 15 秒未续期清除、会话 60 秒未使用清除；全部使用单调时钟。离开页面、切条件、暂停、断线或资源门禁撤销时客户端发送空意图。撤销保留有界序号记录，迟到的旧请求不能恢复查询；会话过期或设备不匹配返回 409，更新不能隐式创建会话。旧 `/business/query` 已删除，客户端与 Mod 必须成套更新。
 - 页面纯计算开始后不强制中断算法；计算结束会重新检查输入版本、会话和查询引用，撤销或过期后丢弃结果，后续轮次不再计算隐藏页。状态轮询不会登记查询，也不会撤销其它设备的可见页。
 - 页面计算先于可能等待 Unity 主线程并触发新快照的自动化动作，避免每轮动作都使页面原帧失效而永久没有结果。
 - `sourceContext` 标识推荐展示所属的游戏实例、场景代次、生命周期、目录、特殊经营目标及设备权威配置。同一上下文内可返回最后成功的展示值，并保持其原始 `sourceSnapshotSignature`；它仍可能是 `isCurrent: false`，不能据此执行动作或发布游戏辅助。上下文变化立即清除旧展示。
 - 客户端的 `/snapshot`、业务状态和页面查询是独立轮询，不能以全量快照签名相等作为展示条件。客户端只核对来源上下文和查询意图；切换连接或场景后立即清空，稀客订单还须逐笔匹配精确身份。
-- `POST /business/automation/retry` 只接受 `{protocolVersion, automationSessionId, businessGeneration, kind, key}`，其中人工交互协议 `protocolVersion` 为 2，`kind` 为 `rare|normal`，`key` 为精确订单标识。服务端同时核对快照会话、经营代次和真实 Active 生命周期；重试还需要当前主设备、精确权威 revision 和有效租约。实际动作由编排器根据最新事实重新决定。
+- `POST /business/automation/retry` 只接受 `{protocolVersion, automationSessionId, businessGeneration, kind, key}`，其中人工交互协议 `protocolVersion` 为 3，`kind` 为 `rare|normal`，`key` 为精确订单标识。服务端同时核对快照会话、经营代次和真实 Active 生命周期；重试还需要当前主设备、精确权威 revision 和有效租约。实际动作由编排器根据最新事实重新决定。
 - 后台读取不会更新设备在线时间，也不会自动取得或续期租约；现有客户端心跳继续承担在线许可。
 - 同一经营代次的持续输入故障只撤销一次业务结果和 UI 目标；恢复发布后或经营代次变化后，新故障仍会重新撤销。错误原因变化仍记录诊断，不能用日志限流替代状态处理。
 - 游戏 UI 目标按精确订单身份批量发布，`gameUiTargets.rare/normal` 为数组；两类调色板各1–3色、默认2色，一色辅助该类一笔订单，合计最多6笔。`orderColors` 只包含入选辅助订单的稳定颜色分配，独立于游戏辅助开关。目标协议携带全局唯一 `colorSlot`（0–7）。厨具摆放区域、料理制作和酒水取用列表同时显示各色色块，座位与左下订单固定透明度，多声明仍轮换颜色；具体契约见[多订单高亮](multi-order-highlights.md)。
@@ -175,14 +175,15 @@ Mod 的监听配置与 API Token 存于 `BepInEx/config/MystiaStewardCompanion/c
 | 边界 | 当前版本 | 实现来源 |
 | --- | --- | --- |
 | 设备注册、配置与 CAS 协议 | `protocolVersion: 1` | `CompanionDeviceAuthorityStore.ProtocolVersion` |
-| 共享 profile 与设备注册表磁盘格式 | `profileSchemaVersion: 10` / `version: 10` | `CompanionDeviceAuthorityStore`、Dart `CompanionProfile` |
+| 共享 profile 与设备注册表磁盘格式 | `profileSchemaVersion: 11` / `version: 11` | `CompanionDeviceAuthorityStore`、Dart `CompanionProfile` |
 | 推荐查询与业务状态 | `protocolVersion: 1` | `modules/companion-contracts/BusinessProtocol.cs` |
-| 暂停订单重试与人工确认 | `protocolVersion: 2` | `modules/companion-contracts/ClientProtocol.cs` |
+| 暂停订单重试与人工确认 | `protocolVersion: 3` | `modules/companion-contracts/ClientProtocol.cs` |
 
-设备注册表保存于 `BepInEx/config/MystiaStewardCompanion/companion-devices.json`。已知磁盘 v1–v9 先严格验证原字段、修订和 profile hash，再一次性原子迁入 v10。迁移步骤按原版本累积应用，不把旧字段直接当作当前 HTTP 配置接受：
+设备注册表保存于 `BepInEx/config/MystiaStewardCompanion/companion-devices.json`。已知磁盘 v1–v10 先严格验证原字段、修订和 profile hash，再一次性原子迁入 v11。迁移步骤按原版本累积应用，不把旧字段直接当作当前 HTTP 配置接受：
 
 | 原版本 | 迁入当前配置时的处理 |
 | --- | --- |
+| v1–v10 | 移除已退役的四项收藏偏好，并基于其余完整配置生成新摘要。 |
 | v1 | 从原游戏辅助分项推导总开关。 |
 | v1–v2 | 删除已取消的 `serviceOrderSortMode`，订单显示统一使用当前排序规则。 |
 | v1–v3 | 评分参数与预设不一致时只将模式改为 `custom`，保留有效参数。 |
@@ -204,7 +205,7 @@ Dart 的 `CompanionProfile.fromCheckpoint` 只负责本机历史 checkpoint 迁�
 - 只有当前主设备能通过 `expectedAuthorityRevision + expectedProfileRevision` 更新生效 profile。
 - 设置主设备、同步、忘记设备等操作使用 `expectedAuthorityRevision` 做 CAS；冲突必须刷新后重试，不做 last-write-wins 合并。
 - “同步配置”是主设备整份 profile 覆盖目标非主设备，不合并字段；目标通过 sync ID、profile revision 和 hash 确认应用结果。
-- 损坏、未知未来 schema 或不完整 JSON fail-closed；持久化使用原子写入。收藏和自定义配方分别位于同一配置目录的 `favorites.json`、`custom-recipes.json`，不合并进设备 profile；自定义配方迁移边界见上文。
+- 损坏、未知未来 schema 或不完整 JSON fail-closed；持久化使用原子写入。自定义配方存于配置目录的 `custom-recipes.json`，不合并进设备 profile；自定义配方迁移边界见上文。
 
 从 v1.3.1 的 Tauri 客户端升级时，新 Flutter 身份不会自动继承旧主设备身份。已注册的新设备可显式请求“同步主配置”，从注册表中的旧主记录复制 profile；此操作不要求旧主在线。客户端先将所得配置耐久保存，再发送精确 ACK；确认完成后，用户才把在线的新设备设为主设备。切主仅选择目标自身已保存的 profile，不附带旧主到新主的配置复制，不应颠倒两步或清空注册表来规避迁移。设备管理请求仍受 Token、协议及各自 CAS 门禁约束，不意味着旧客户端在线协议被兼容。
 
@@ -227,7 +228,7 @@ Dart 的 `CompanionProfile.fromCheckpoint` 只负责本机历史 checkpoint 迁�
 - 从无 lease 状态第一次取得控制、显式释放、主设备切换或 profile revision 变化会推进 command epoch。lease 过期会立即撤销控制许可；下一次从空状态取得控制时再推进 epoch。
 - release 只撤销未来副作用权限并推进 epoch，不删除活动 cooking job。
 - C# 宿主派发订单动作时要求有效 lease，并把验证后的 epoch 和输入版本检查器写入主线程命令。
-- `POST /automation/barriers/ack` 必须由当前 lease owner 提交完整 JSON `{protocolVersion: 2, automationSessionId, businessGeneration, sequence}`，`sequence` 为正整数。服务端核对快照会话、经营代次与真实 Active 生命周期；不接受旧 query sequence 格式。客户端还会保留打开确认界面时的会话和经营代次，确认期间边界变化则在发送前拒绝，不能把旧确认重新绑定到后来重用的事件序号。
+- `POST /automation/barriers/ack` 必须由当前 lease owner 提交完整 JSON `{protocolVersion: 3, automationSessionId, businessGeneration, sequence}`，`sequence` 为正整数。服务端核对快照会话、经营代次与真实 Active 生命周期；不接受旧 query sequence 格式。客户端还会保留打开确认界面时的会话和经营代次，确认期间边界变化则在发送前拒绝，不能把旧确认重新绑定到后来重用的事件序号。
 
 运行时阶段 permit 与 job 行为由 [自动化运行时](automation-runtime.md) 定义。
 
@@ -247,7 +248,7 @@ Dart 的 `CompanionProfile.fromCheckpoint` 只负责本机历史 checkpoint 迁�
 
 ## 生命周期与错误
 
-shutdown 先取消业务循环并撤销旧输入，再停止接收新客户端、通知更新服务取消、关闭在途 socket、等待 handler、最后释放更新服务。Unity 主线程不等待可能正在排队等待它的业务任务；版本栅栏阻止取消后的任务提交动作。资源释放或诊断失败不能泄漏 handler 槽位，也不能让 worker 无限重启。
+shutdown 先取消业务循环并撤销旧输入，再停止接收新客户端、关闭在途 socket 并等待请求处理结束。Unity 主线程不等待可能正在排队等待它的业务任务；版本栅栏阻止取消后的任务提交动作。资源释放或诊断失败不能泄漏 handler 槽位，也不能让 worker 无限重启。
 
 传输层使用明确 HTTP 状态处理协议错误；业务层可能以 200 返回结构化 `ok=false`、`error`、outcome 或 unavailable 状态。客户端必须读取结构化响应，不能仅凭 HTTP 200 推断副作用成功。
 
@@ -258,6 +259,8 @@ shutdown 先取消业务循环并撤销旧输入，再停止接收新客户端�
 - `/automation/cancel`
 - `/automation/jobs/cancel`
 - `/ui-pinning/target` 单目标旧路由
+- `/favorites` 及其四个料理、酒水增删入口
+- `/updates/status`、`/updates/check`、`/updates/download`、`/updates/install-on-exit`
 
 ## 修改与验证
 
@@ -275,7 +278,6 @@ dotnet run --project tests/snapshot-signature/SnapshotSignatureSmoke.csproj -c R
 更新端点还需运行：
 
 ```bash
-dotnet run --project tests/update-protocol/UpdateProtocolSmoke.csproj -c Release
 ```
 
 本机连接凭据交接、诊断包文件边界及客户端续接由 `tests/flutter-contracts/` 的隔离 HTTP 宿主与 Dart 契约覆盖；具体构建和运行顺序见[验证指南](validation-guide.md)。它们不等同于实际局域网网卡切换、设备断连或真实游戏验证。

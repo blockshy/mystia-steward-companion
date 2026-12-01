@@ -10,12 +10,12 @@ namespace MystiaStewardCompanion.Worker;
 /// </summary>
 public static class WorkerWireProtocol
 {
-    public const int Version = 1;
+    public const int Version = 2;
     public const int MaximumFrameBytes = 128 * 1024 * 1024;
     public const int MaximumHeaderBytes = 64 * 1024;
     public const int MaximumSections = 8;
     public const int MaximumSectionBytes = 96 * 1024 * 1024;
-    public static readonly string[] ComponentNames = { "catalog", "preferences", "favorites", "custom" };
+    public static readonly string[] ComponentNames = { "catalog", "preferences", "custom" };
 
     public static async Task WriteAsync(Stream output, WorkerWireFrame frame, CancellationToken cancellationToken)
     {

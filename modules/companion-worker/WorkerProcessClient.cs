@@ -16,8 +16,8 @@ public sealed class WorkerProcessClient : IDisposable
     private Process? _process;
     private string _session = "", _epoch = "";
     private long _requestId, _lastOrderResultRevision;
-    private string?[] _components = new string?[4];
-    private long[] _versions = new long[4];
+    private string?[] _components = new string?[WorkerWireProtocol.ComponentNames.Length];
+    private long[] _versions = new long[WorkerWireProtocol.ComponentNames.Length];
     private int _disposed;
 
     public WorkerProcessClient(WorkerProcessOptions options)
@@ -61,7 +61,7 @@ public sealed class WorkerProcessClient : IDisposable
             linked.Token.ThrowIfCancellationRequested();
             await EnsureStartedAsync(linked.Token).ConfigureAwait(false);
             var process = _process ?? throw new WorkerProtocolException("worker-process-unavailable");
-            var values = new[] { components.CatalogJson, components.PreferencesJson, components.FavoritesJson, components.CustomRecipesJson };
+            var values = new[] { components.CatalogJson, components.PreferencesJson, components.CustomRecipesJson };
             if (values.Any(value => value == null)) throw new ArgumentException("worker-component-null");
             var nextVersions = (long[])_versions.Clone();
             var names = new List<string>(); var sections = new List<byte[]>();
@@ -192,7 +192,7 @@ public sealed class WorkerProcessClient : IDisposable
         var expectedEpoch = Volatile.Read(ref _epoch);
         var process = Interlocked.Exchange(ref _process, null);
         RevokeEpoch(expectedEpoch);
-        _components = new string?[4]; _versions = new long[4]; _lastOrderResultRevision = 0;
+        _components = new string?[WorkerWireProtocol.ComponentNames.Length]; _versions = new long[WorkerWireProtocol.ComponentNames.Length]; _lastOrderResultRevision = 0;
         if (process == null) return;
         try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }

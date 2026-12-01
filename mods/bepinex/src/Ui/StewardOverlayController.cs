@@ -7,7 +7,6 @@ using MystiaStewardCompanion.GameMedia;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Plugin;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -270,6 +269,9 @@ internal sealed partial class StewardOverlayController
         _localApiToken = config.LocalApiToken.Value;
         CompanionProcessLauncher.UpdateConnectionToken(_localApiToken);
         StartLocalApi();
+        // 已启用的窗口在启动时确认游戏原生点击路径，避免将 Harmony 注册开销叠加在首单上。
+        if (_gameFocusOverlayStore?.Snapshot is { Ready: true, Settings.Enabled: true })
+            RuntimeFocusGamePointerGuard.TryInstall(message => log.LogWarning(message));
         RefreshBusinessContext(false);
         RefreshRuntimeState(false);
         PublishLocalApiSnapshot(force: true);
@@ -837,6 +839,7 @@ internal sealed partial class StewardOverlayController
         _firstOrderFrames = null;
         _managedCodePreparation = null;
         DisposeGameFocusOverlay();
+        RuntimeFocusGamePointerGuard.Uninstall();
         RuntimePerformanceDiagnostics.ClearStageRecorder(this);
         FlushHookPerformanceWindow();
         RuntimeHookPerformanceDiagnostics.Clear(this);
@@ -1236,23 +1239,19 @@ internal sealed partial class StewardOverlayController
 
         try
         {
-            var updateService = new UpdateService(
-                new UpdateServiceSettings
-                {
-                    Enabled = _config.UpdatesEnabled.Value,
-                    AutoCheck = _config.UpdatesAutoCheck.Value,
-                    CheckIntervalHours = _config.UpdatesCheckIntervalHours.Value,
-                    IncludePrerelease = _config.UpdatesIncludePrerelease.Value,
-                },
-                _log);
-            var favoriteStore = new FavoriteStore(FavoriteStore.ResolvePath(), _log);
             var customRecipeStore = new CustomRecipeStore(CustomRecipeStore.ResolvePath(), _log);
             var deviceAuthorityStore = new CompanionDeviceAuthorityStore(
                 CompanionDeviceAuthorityStore.ResolvePath(),
                 _log);
             _gameFocusOverlayStore = new GameFocusOverlayStore(
                 new ModDataPaths(BepInEx.Paths.ConfigPath).GameFocusOverlayPath,
-                message => _log.LogWarning(message));
+                message => _log.LogWarning(message),
+                static receipt =>
+                {
+                    // 只记录游戏内把手的松手结果。普通设置写入、逐像素拖动和稳定帧均不生成记录。
+                    if (AggregateModLogService.Enabled)
+                        AggregateModLogService.AppendSection("ui.focus-layout", "Game focus window layout", receipt.Describe());
+                });
 
             _localApiServer = new LocalApiServer(
                 _config.LocalApiLanEnabled.Value,
@@ -1279,8 +1278,7 @@ internal sealed partial class StewardOverlayController
                 ListRareGuestInvitationsFromLocalApi,
                 InviteAllRareGuestsFromLocalApi,
                 InviteRareGuestFromLocalApi,
-                updateService,
-                favoriteStore,
+
                 customRecipeStore,
                 deviceAuthorityStore,
                 _log,
@@ -1993,6 +1991,7 @@ internal sealed partial class StewardOverlayController
             AppendValue(builder, order.SpecialBusinessRoleLabel);
             AppendStrings(builder, order.FoodPreferenceTags);
             AppendStrings(builder, order.BeveragePreferenceTags);
+            AppendValue(builder, order.IsFreeOrder);
             AppendValue(builder, order.Fund);
             AppendValue(builder, order.BaseFundCarry);
             AppendValue(builder, order.MaxFundCarry);

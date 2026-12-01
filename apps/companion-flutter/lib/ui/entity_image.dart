@@ -89,6 +89,7 @@ class EntityName extends StatelessWidget {
     required this.id,
     required this.fallback,
     this.style,
+    this.mainAxisSize = MainAxisSize.max,
     super.key,
   });
   final String name;
@@ -97,8 +98,12 @@ class EntityName extends StatelessWidget {
   final IconData fallback;
   final TextStyle? style;
 
+  /// 标签行按名称实际宽度留出厨具的位置，原有列表/标题保持占满行宽。
+  final MainAxisSize mainAxisSize;
+
   @override
   Widget build(BuildContext context) => StewardBaselineRow(
+    mainAxisSize: mainAxisSize,
     children: [
       StewardFirstLineCenter(
         textStyle: style,

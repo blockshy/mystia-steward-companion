@@ -38,10 +38,11 @@ internal static class OrderPresentationFixture
                 } },
             },
         }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }))!.AsObject();
-        // 目录仅一份基础料理和一杯酒水，仍由生产引擎实际计算，不注入任何预制执行方案。
+        // 用完整食材编号绑定库存；只有名称的历史配方可供浏览，却不能据此声明已核验供货的方案。
+        // 目录仅一份基础料理和一杯酒水，由生产引擎实际计算。
         var catalog = JsonNode.Parse(@"{
           ""ingredients"":[{""id"":1,""name"":""豆腐"",""tags"":[""素""],""price"":2}],
-          ""recipes"":[{""id"":101,""recipeId"":201,""name"":""测试料理"",""ingredients"":[""豆腐""],""positiveTags"":[""素""],""negativeTags"":[],""cooker"":""煮锅"",""level"":1,""price"":20}],
+          ""recipes"":[{""id"":101,""recipeId"":201,""name"":""测试料理"",""ingredients"":[""豆腐""],""ingredientIds"":[1],""positiveTags"":[""素""],""negativeTags"":[],""cooker"":""煮锅"",""level"":1,""price"":20}],
           ""beverages"":[{""id"":21,""name"":""测试酒水"",""tags"":[""水果""],""level"":1,""price"":10}],
           ""rareCustomers"":[{""id"":3,""name"":""测试稀客"",""positiveTags"":[""素""],""negativeTags"":[],""beverageTags"":[""水果""],""places"":[""妖怪兽道""]}],
           ""normalCustomers"":[{""id"":3,""name"":""测试普客"",""positiveTags"":[""素""],""beverageTags"":[""水果""],""places"":[""妖怪兽道""]}]
@@ -54,7 +55,7 @@ internal static class OrderPresentationFixture
           ""placedCookerReadFailureCount"":0,""placedCookerTypeIds"":[1]
         }");
         var payload = BusinessQueries.BuildOrderPayload(snapshot, catalog,
-            JsonNode.Parse(profile.GetRawText())!.AsObject(), new JsonObject(), new JsonObject(), new JsonArray());
+            JsonNode.Parse(profile.GetRawText())!.AsObject(), new JsonObject(), new JsonArray());
         var result = OrderRecommendationService.Evaluate(payload);
         if (result["recommendations"] is not JsonArray { Count: 1 }
             || result["normalOrderDetailPlans"] is not JsonArray { Count: 1 })

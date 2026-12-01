@@ -68,10 +68,34 @@ internal static class PageSubscriptionTests
             Rejected(() => host.UpdatePage(other, second, b++, intent), "过期会话由更新隐式复活。");
             Check(host.QueryCount == 0, "失效会话拒绝后重新留下了页面意图。");
 
+            // 通过真正的 HTTP 正文解析、订阅键与 Worker 管道请求只读分组。仅改变投影模式时，
+            // 不能回放前一次同客人、同点单的结果。旧客户端仍取得未增加展示字段的单品响应。
+            var rare = J.Object(("protocolVersion", 1), ("kind", "rare"), ("customerId", 3),
+                ("foodTag", "素"), ("beverageTag", "水果"));
+            var paired = J.Obj(J.Clone(rare)); paired["includeDisplayPlans"] = true;
+            async Task<JsonObject> ReadIntent(JsonObject request)
+            {
+                JsonObject? visible = null;
+                await Until(() => J.Bool((visible = host.UpdatePage(client, first, a++, request))["isCurrent"]));
+                return J.Obj(visible?["result"]);
+            }
+            var pairedResult = await ReadIntent(paired);
+            var plan = J.Objects(pairedResult["displayPlans"]).Single();
+            Check(J.Num(plan["foodId"]) == 101 && J.Num(plan["beverage"]?["id"]) == 21 && J.Num(plan["estimatedPrice"]) == 30,
+                "手动完整方案未经过页面订阅及 Worker 返回实际菜酒配对。");
+            var singles = await ReadIntent(rare);
+            Check(!singles.ContainsKey("displayPlans") && J.Arr(singles["recipes"]).Count > 0, "旧查询错误复用完整方案。");
+            host.UpdatePage(client, first, a++, null);
+            Check(calls == 0 && !host.HasLease, "只读手动方案触发了执行。");
+
             // 精确字段校验覆盖重复、缺少、未来协议与非法意图；不能默认为一次有效续期。
             var valid = J.Object(("protocolVersion", 1), ("sessionId", first), ("sequence", 1), ("intent", intent));
             foreach (var raw in new[] { "null", "[]", "{}", valid.ToJsonString().Replace("\"sequence\":1", "\"sequence\":0"),
                 valid.ToJsonString().Replace("\"sequence\":1", "\"sequence\":1,\"sequence\":1"),
+                J.Object(("protocolVersion", 1), ("sessionId", first), ("sequence", 1),
+                    ("intent", J.Object(("protocolVersion", 1), ("kind", "normal"), ("includeDisplayPlans", true)))).ToJsonString(),
+                J.Object(("protocolVersion", 1), ("sessionId", first), ("sequence", 1),
+                    ("intent", J.Object(("protocolVersion", 1), ("kind", "rare"), ("customerId", 3), ("includeDisplayPlans", "true")))).ToJsonString(),
                 valid.ToJsonString().Replace("\"intent\":", "\"unknown\":"),
                 valid.ToJsonString().Replace("\"protocolVersion\":1", "\"protocolVersion\":2") })
             {

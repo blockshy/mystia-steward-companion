@@ -30,6 +30,17 @@ class _OverlayModel extends RichPreviewWorkbenchModel {
     notifyListeners();
   }
 
+  /// 模拟游戏中松开鼠标后，可见专注页读到宿主的新布局与修订号。
+  void publishLayout(DataMap layout) {
+    final state = resources[GameFocusOverlayControls.resourcePath]!;
+    resources[GameFocusOverlayControls.resourcePath] = {
+      ...state,
+      'revision': (state['revision']! as int) + 1,
+      'settings': {...object(state['settings']), 'layout': layout},
+    };
+    notifyListeners();
+  }
+
   @override
   Future<void> mutate(
     String path, {
@@ -222,6 +233,32 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('游戏内调整后撤回旧滑条草稿，新设置保留游戏保存的精确尺寸', (tester) async {
+    final model = _OverlayModel(desktop: true);
+    await open(tester, model, 544, 1);
+    await tester.tap(toggle('enabled'));
+    await tester.pumpAndSettle();
+    IntegerSetting control(String key) =>
+        tester.widget<IntegerSetting>(find.byKey(ValueKey('game-focus-$key')));
+    final oldWidth = control('width');
+    final writes = model.writes.length;
+    const fromGame = {'x': .41, 'y': .215, 'width': .06771, 'height': .0815};
+    model.publishLayout(fromGame);
+    await tester.pumpAndSettle();
+    expect(control('width').value, 7);
+    expect(control('height').value, 8);
+    expect(control('width').resetKey, isNot(oldWidth.resetKey));
+    await oldWidth.onSave!(60);
+    expect(model.writes.length, writes);
+    await control('y').onSave!(100);
+    final saved = object(object(model.writes.last['changes'])['layout']);
+    expect(saved['width'], fromGame['width']);
+    expect(saved['height'], fromGame['height']);
+    expect(saved['x'], fromGame['x']);
+    expect(saved['y'], closeTo(1 - fromGame['height']!, 1e-9));
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('保存等待只禁用原控件，不移动或卸载已展开设置', (tester) async {
     final model = _OverlayModel(desktop: false);

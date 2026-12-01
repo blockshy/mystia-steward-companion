@@ -72,8 +72,6 @@ internal static class BusinessInputReuseTests
             J.Objects(catalog["recipes"]).First()["price"] = 99;
             host.Publish(snapshot, catalog); host.ProbeRead(false, out var catalogReused);
             Check(!catalogReused, "同目录 ID 内容变化未失效。");
-            host.AddFavorite(); host.ProbeRead(false, out var favoriteReused);
-            Check(!favoriteReused, "外部收藏内容变化未失效。");
             settings["recommendationBudgetPolicy"] = J.Str(settings["recommendationBudgetPolicy"]) == "warn" ? "block" : "warn";
             host.Import(J.Object(("profile", settings), ("snapshot", snapshot), ("catalog", catalog)), client);
             host.ProbeRead(false, out var profileReused); Check(!profileReused, "配置内容变化未失效。");
@@ -145,7 +143,7 @@ namespace MystiaStewardCompanion.LocalApi
             {
                 var rejected = J.Arr(_businessCoordinator.Snapshot()["rejectedRecipeKeys"]);
                 var payload = BusinessQueries.BuildOrderPayload(frame.Snapshot, frame.Data, frame.Preferences,
-                    frame.Favorites, frame.CustomRecipes, rejected);
+                    frame.CustomRecipes, rejected);
                 _ = payload.ToJsonString(); result = J.Obj(J.Clone(result));
             }
             return BusinessQueries.BindCurrentNormalTargets(result, frame.Snapshot);

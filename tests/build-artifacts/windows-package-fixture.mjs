@@ -13,7 +13,7 @@ export function createSyntheticWindowsTrees(root,version='9.9.9',sourceCommit='9
     writeFileSync(file,name.endsWith('empty.asset')?'':'synthetic payload: '+name);
   }
   createManifest(mod,{schemaVersion:1,product:'mystia-steward-companion',version,sourceCommit,
-    sourceDigest:'b'.repeat(64),toolchainSha256:'c'.repeat(64),businessProtocolVersion:1,clientProtocolVersion:2});
+    sourceDigest:'b'.repeat(64),toolchainSha256:'c'.repeat(64),businessProtocolVersion:1,clientProtocolVersion:3});
   const standalone=path.join(root,portableRootName); cpSync(path.join(mod,'companion'),standalone,{recursive:true});
   renameSync(path.join(standalone,'mystia-steward-companion.exe'),path.join(standalone,portableExecutableName));
   createPortableManifest(standalone,mod); return {mod,standalone};

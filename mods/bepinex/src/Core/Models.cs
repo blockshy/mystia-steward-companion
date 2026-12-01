@@ -300,6 +300,9 @@ public sealed class NormalBusinessOrder
     public string SpecialBusinessRoleLabel { get; init; } = "";
     public List<string> FoodPreferenceTags { get; init; } = new();
     public List<string> BeveragePreferenceTags { get; init; } = new();
+    /// <summary>本笔普客订单的原生 OrderBase.FreeOrder。未能读取当前订单时为 null；
+    /// 客人会付款（WillPayMoney）与这一笔是否免费是两个独立事实。</summary>
+    public bool? IsFreeOrder { get; init; }
     public int? Fund { get; init; }
     public int? BaseFundCarry { get; init; }
     public int? MaxFundCarry { get; init; }

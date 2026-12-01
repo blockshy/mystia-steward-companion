@@ -22,13 +22,11 @@ internal static class AutomationDarkCuisineTests
         var runtime = J.Obj(J.Obj(input["snapshot"])["recommendationState"]);
         runtime["placedCookers"] = new JsonArray(); runtime["placedCookerTypeIds"] = new JsonArray();
         runtime["storedDarkCuisineCount"] = 1;
-        // 原客户端明确让收藏限定优先于任务置顶；特殊成品不可收藏时保留该限制并解释原因。
+        // 旧设备曾限定收藏。迁移后仍应使用符合任务条件的已持有成品。
         var favoriteOnly = J.Obj(J.Clone(input));
         J.Obj(favoriteOnly["preferences"])["autoPrepRecipeFavoritesOnly"] = true;
         var favoriteResult = new AutomationCoordinator().Advance(favoriteOnly, 1500);
-        check(J.Arr(favoriteResult["commands"]).Count == 0
-            && J.Obj(favoriteResult["states"]).Any(pair => J.Str(J.Obj(pair.Value)["detailMessage"]).Contains("黑暗料理无法收藏")),
-            "任务黑暗料理不绕过收藏限定，等待信息明确指出可解决的配置冲突");
+        check(J.Arr(favoriteResult["commands"]).Count == 1, "旧开关不影响黑暗料理任务执行");
         var engine = new AutomationCoordinator();
         var command = J.Objects(engine.Advance(input, 1500)["commands"]).Single();
         var payload = J.Obj(command["payload"]);

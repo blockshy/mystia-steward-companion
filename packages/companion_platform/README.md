@@ -37,7 +37,7 @@ ACK 为 `mystia-companion-v2:ok:<pid>:<creationTimeFileTimeU64>\n`，仅表示�
 - `test/native_smoke_main.dart` 和 `test/Invoke-NativeSmoke.ps1`：单独编译测试入口，验证真实 DPAPI、损坏保留、窗口、单例、身份握手和实际退出；增加首次启动不完整参数拒绝、控制帧拒绝不改变旧值、完整凭据对原子替换与显式空Token。所有凭据为合成值，不创建业务HTTP连接；仅允许仓库 temp 内的测试 EXE。
 - `test/Measure-OfflineClient.ps1`：最终 Release 的隔离离线窗口采样，默认 60 分钟。通过同 PID 的精确 Flutter 主窗类与 v2 show 测量受控显示时间，不把输入法辅助窗或 `Process.MainWindowHandle` 当作主窗；该时间不是自然启动、首帧或业务连接就绪。CPU/内存数据不等于游戏负载性能，也不提供旧客户端对照。
 - `test/Test-GameLifetime.ps1`：最终 Release 绑定本次自行创建的睡眠测试进程，检查该进程结束后客户端正常退出；不启动、不查找、不终止真实游戏。
-- `test/Test-EmbeddedIcons.ps1`：仅把 EXE 映射为数据/图像资源，逐帧比对源 ICO；Flutter 传 `-GroupIconId 101`，Rust updater 传 `32512`，不执行被检查程序。
+- `test/Test-EmbeddedIcons.ps1`：仅把 EXE 映射为数据/图像资源，逐帧比对源 ICO；Flutter 传 `-GroupIconId 101`，不执行被检查程序。
 - `test/transparency_visual_main.dart`：隔离原生逐像素透明度验收入口；在黑/白/绿色背景板上实际观察alpha=0/64/128/255红色色块及不透明文字。`DwmExtendFrameIntoClientArea`或全窗alpha=255返回成功都不能代替这个检查。Windows使用DWM逐像素合成，Flutter负责背景/内容分层alpha；不把该能力描述成Acrylic模糊。
 - `tests/flutter-platform-control`：C# 回环 fake peer 与自建退出子进程，核对 LF、身份/路径、授权顺序、凭据隔离及 ACK 后实际进程退出。
 

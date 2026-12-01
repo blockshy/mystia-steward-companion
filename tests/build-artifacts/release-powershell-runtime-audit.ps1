@@ -131,12 +131,6 @@ function Get-TestReleaseAssetContentType {
         "mystia-steward-companion-android-armeabi-v7a.apk" {
             return "application/vnd.android.package-archive"
         }
-        "update-manifest.json" {
-            return "application/json"
-        }
-        "update-catalog.json" {
-            return "application/json"
-        }
         "SHA256SUMS.txt" {
             return "text/plain; charset=utf-8"
         }
@@ -179,27 +173,6 @@ function Write-TestChecksums {
         -Content (($Lines -join "`n") + "`n")
 }
 
-function Write-TestMetadataFixture {
-    param(
-        [Parameter(Mandatory = $true)][string]$Root,
-        [Parameter(Mandatory = $true)][object]$Fixture,
-        [bool]$IncludeAndroid = $false
-    )
-
-    $CatalogPath = Join-Path $Root $script:MystiaReleaseCatalogName
-    $ManifestPath = Join-Path $Root $script:MystiaReleaseManifestName
-    Write-TestJson -Path $CatalogPath -Value $Fixture.Catalog
-    $PackagePath = Join-Path $Root $script:MystiaReleasePackageName
-    $Fixture.Manifest.packageSha256 =
-        (Get-FileHash -Algorithm SHA256 -LiteralPath $PackagePath).Hash.ToLowerInvariant()
-    $Fixture.Manifest.packageSize = (Get-Item -LiteralPath $PackagePath).Length
-    $Fixture.Manifest.catalogSha256 =
-        (Get-FileHash -Algorithm SHA256 -LiteralPath $CatalogPath).Hash.ToLowerInvariant()
-    $Fixture.Manifest.catalogSize = (Get-Item -LiteralPath $CatalogPath).Length
-    Write-TestJson -Path $ManifestPath -Value $Fixture.Manifest
-    Write-TestChecksums -Root $Root -IncludeAndroid $IncludeAndroid
-}
-
 # 生成当前测试专用的清单与载荷；合成摘要和文件大小只用于隔离验证，不代表正式发布产物。
 function New-TestMetadataFixture {
     param(
@@ -219,46 +192,8 @@ function New-TestMetadataFixture {
                 -Content "android:$AndroidName"
         }
     }
-    $Timestamp = "2026-08-18T01:02:03.004Z"
-    $Owner = [ordered]@{
-        version = "9.9.9"
-        tag = $script:Tag
-        title = $script:Tag
-        channel = "stable"
-        publishedAtUtc = $Timestamp
-        releaseUrl = "https://github.com/$script:Repo/releases/tag/$script:Tag"
-        notesMarkdown = "notes"
-    }
-    $Fixture = [pscustomobject]@{
-        Catalog = [ordered]@{
-            schemaVersion = 1
-            generatedAtUtc = $Timestamp
-            repository = $script:Repo
-            ownerVersion = "9.9.9"
-            ownerTag = $script:Tag
-            releases = [object[]]@($Owner)
-        }
-        Manifest = [ordered]@{
-            schemaVersion = 2
-            version = "9.9.9"
-            tag = $script:Tag
-            channel = "stable"
-            targetCommitSha = "9" * 40
-            packageAsset = $script:MystiaReleasePackageName
-            packageSha256 = ""
-            packageSize = 0
-            catalogAsset = $script:MystiaReleaseCatalogName
-            catalogSha256 = ""
-            catalogSize = 0
-            releaseUrl = "https://github.com/$script:Repo/releases/tag/$script:Tag"
-            publishedAtUtc = $Timestamp
-        }
-    }
-    Write-TestMetadataFixture `
-        -Root $Root `
-        -Fixture $Fixture `
-        -IncludeAndroid $IncludeAndroid
-    return $Fixture
+    # 实际 ZIP 由同一工装生成；校验和仅覆盖对外分发文件。
+    Write-TestChecksums -Root $Root -IncludeAndroid $IncludeAndroid
 }
 
 function Assert-TestMetadataFixture {
@@ -266,18 +201,14 @@ function Assert-TestMetadataFixture {
 
     Assert-MystiaPreparedMetadata `
         -AssetRoot $Root `
-        -RemoteReleases ([object[]]@()) `
         -Version "9.9.9" `
-        -Channel "stable" `
-        -ResolvedTitle $script:Tag `
-        -Notes "notes" `
         -ExpectedTargetSha ("9" * 40) `
         -IncludeAndroid $false
 }
 
 $CanonicalMimeAssetNames = @(Get-MystiaReleaseAssetNames -IncludeAndroid $true)
-if ($CanonicalMimeAssetNames.Count -ne 7) {
-    throw "The canonical Release MIME contract must contain exactly seven assets."
+if ($CanonicalMimeAssetNames.Count -ne 5) {
+    throw "The canonical Release MIME contract must contain exactly five assets."
 }
 foreach ($CanonicalAssetName in $CanonicalMimeAssetNames) {
     $ExpectedContentType = Get-TestReleaseAssetContentType -AssetName $CanonicalAssetName
@@ -631,12 +562,6 @@ function Get-OracleContentType {
         }
         "mystia-steward-companion-android-armeabi-v7a.apk" {
             return "application/vnd.android.package-archive"
-        }
-        "update-manifest.json" {
-            return "application/json"
-        }
-        "update-catalog.json" {
-            return "application/json"
         }
         "SHA256SUMS.txt" {
             return "text/plain; charset=utf-8"
@@ -1395,8 +1320,8 @@ Write-ErrorAndExit -Message "unexpected fake-gh endpoint: $Method $Endpoint" -Co
     $TransactionAssetNames = @(
         Get-MystiaReleaseAssetNames -IncludeAndroid $true
     )
-    if ($TransactionAssetNames.Count -ne 7) {
-        throw "The official stable transaction fixture must contain exactly seven release assets."
+    if ($TransactionAssetNames.Count -ne 5) {
+        throw "The official stable transaction fixture must contain exactly five release assets."
     }
 
     $UnknownTransactionAssetNames = [string[]]@($TransactionAssetNames)
@@ -1463,12 +1388,12 @@ Write-ErrorAndExit -Message "unexpected fake-gh endpoint: $Method $Endpoint" -Co
     $ExpectedMutationKinds = [object[]]@(
         "tag-create",
         "draft-create",
-        "upload", "upload", "upload", "upload", "upload", "upload", "upload",
+        "upload", "upload", "upload", "upload", "upload",
         "publish"
     )
     $ActualMutations = @($TransactionSuccessState.mutations)
     if ($ActualMutations.Count -ne $ExpectedMutationKinds.Count) {
-        throw "The end-to-end transaction did not perform exactly ten mutations."
+        throw "The end-to-end transaction did not perform exactly eight mutations."
     }
     for ($Index = 0; $Index -lt $ExpectedMutationKinds.Count; $Index++) {
         if ([string]$ActualMutations[$Index].kind -cne [string]$ExpectedMutationKinds[$Index]) {
@@ -1523,8 +1448,8 @@ Write-ErrorAndExit -Message "unexpected fake-gh endpoint: $Method $Endpoint" -Co
         throw "The end-to-end publication PATCH no longer targets the exact numeric Release."
     }
     if ([int]$TransactionSuccessState.patchMutations -ne 1 -or
-        [int]$TransactionSuccessState.uploadMutations -ne 7 -or
-        [int]$TransactionSuccessState.releaseListReads -ne 1 -or
+        [int]$TransactionSuccessState.uploadMutations -ne 5 -or
+        [int]$TransactionSuccessState.releaseListReads -ne 0 -or
         [int]$TransactionSuccessState.createdReads -ne 2 -or
         [int]$TransactionSuccessState.uploadedReads -ne 4 -or
         [int]$TransactionSuccessState.publishedReads -ne 3 -or
@@ -1627,47 +1552,6 @@ Write-ErrorAndExit -Message "unexpected fake-gh endpoint: $Method $Endpoint" -Co
         throw "A failed asset mutation must stop the complete transaction before history checks or PATCH."
     }
 
-    $PreviousTransactionPolicyToken = $env:MYSTIA_RELEASE_POLICY_TOKEN
-    $PreviousTransactionReleaseToken = $env:GH_TOKEN
-    try {
-        $env:MYSTIA_RELEASE_POLICY_TOKEN = "fixture-policy-token"
-        $env:GH_TOKEN = "fixture-release-token"
-        Reset-TransactionGhState -Mode "history-drift"
-        Assert-ThrowsLike `
-            -Action {
-                [void](Invoke-MystiaReleasePublicationTransaction `
-                    -Gh $TransactionGhCommand `
-                    -AssetRoot $TransactionAssetRoot `
-                    -AssetNames $TransactionAssetNames `
-                    -Version "9.9.9" `
-                    -Channel "stable" `
-                    -ResolvedTitle $script:Tag `
-                    -Notes "notes" `
-                    -ExpectedTargetSha ("9" * 40) `
-                    -IncludeAndroid $true `
-                    -OfficialRelease $true `
-                    -ReadMaxAttempts 5 `
-                    -ReadRetryDelayMilliseconds 0)
-            } `
-            -Pattern "*Published Release history changed after update-catalog.json was prepared*" `
-            -Label "Fresh Release history drift"
-    }
-    finally {
-        $env:MYSTIA_RELEASE_POLICY_TOKEN = $PreviousTransactionPolicyToken
-        $env:GH_TOKEN = $PreviousTransactionReleaseToken
-    }
-    $HistoryFailureState =
-        Get-Content -Raw -LiteralPath $TransactionState | ConvertFrom-Json -Depth 100
-    if (@($HistoryFailureState.mutations).Count -ne 9 -or
-        [int]$HistoryFailureState.uploadMutations -ne 7 -or
-        [int]$HistoryFailureState.releaseListReads -ne 1 -or
-        [int]$HistoryFailureState.patchMutations -ne 0 -or
-        $HistoryFailureState.patched -or
-        [int]$HistoryFailureState.publishedReads -ne 0 -or
-        [int]$HistoryFailureState.latestReads -ne 0) {
-        throw "Fresh history drift must stop the complete transaction immediately before PATCH."
-    }
-
     $PreviousPolicyToken = $env:MYSTIA_RELEASE_POLICY_TOKEN
     $PreviousReleaseToken = $env:GH_TOKEN
     try {
@@ -1683,74 +1567,13 @@ Write-ErrorAndExit -Message "unexpected fake-gh endpoint: $Method $Endpoint" -Co
         $env:GH_TOKEN = $PreviousReleaseToken
     }
 
-    $MetadataRoot = Join-Path $AuditRoot "metadata"
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
+    $MetadataRoot = Join-Path $AuditRoot 'metadata'
+    New-TestMetadataFixture -Root $MetadataRoot
     Assert-TestMetadataFixture -Root $MetadataRoot
+    # 内容变动后即使文件名和版本仍相同，准备校验也须拒绝。
+    Add-Content -LiteralPath (Join-Path $MetadataRoot $script:MystiaReleasePackageName) -Value 'changed'
+    Assert-ThrowsLike -Action { Assert-TestMetadataFixture -Root $MetadataRoot } -Pattern '*SHA256 mismatch*' -Label '手工分发包摘要不一致'
 
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-    $Fixture.Manifest.schemaVersion = "2"
-    Write-TestJson `
-        -Path (Join-Path $MetadataRoot $script:MystiaReleaseManifestName) `
-        -Value $Fixture.Manifest
-    Write-TestChecksums -Root $MetadataRoot
-    Assert-ThrowsLike `
-        -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-        -Pattern "*schemaVersion must be a JSON integer*" `
-        -Label "String manifest schema"
-
-    # 首个及后续 Flutter Release 都必须使用数值 schema 2；catalog 继续保持独立的 schema 1。
-    foreach ($UnsupportedManifestSchema in @(1, 3)) {
-        $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-        $Fixture.Manifest.schemaVersion = $UnsupportedManifestSchema
-        Write-TestMetadataFixture -Root $MetadataRoot -Fixture $Fixture
-        Assert-ThrowsLike `
-            -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-            -Pattern "*scalar fields have an invalid JSON type*" `
-            -Label "Unsupported remote manifest schema $UnsupportedManifestSchema"
-    }
-
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-    $Fixture.Manifest.version = [object[]]@("9.9.9")
-    Write-TestJson `
-        -Path (Join-Path $MetadataRoot $script:MystiaReleaseManifestName) `
-        -Value $Fixture.Manifest
-    Write-TestChecksums -Root $MetadataRoot
-    Assert-ThrowsLike `
-        -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-        -Pattern "*scalar fields have an invalid JSON type*" `
-        -Label "Array manifest version"
-
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-    $Fixture.Catalog.releases = $Fixture.Catalog.releases[0]
-    Write-TestMetadataFixture -Root $MetadataRoot -Fixture $Fixture
-    Assert-ThrowsLike `
-        -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-        -Pattern "*invalid JSON shape*" `
-        -Label "Object catalog releases"
-
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-    $Fixture.Catalog.releases[0].version = "WRONG"
-    Write-TestMetadataFixture -Root $MetadataRoot -Fixture $Fixture
-    Assert-ThrowsLike `
-        -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-        -Pattern "*owner entry does not match*" `
-        -Label "Wrong catalog owner version"
-
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-    $Fixture.Catalog.releases[0].releaseUrl = "wrong"
-    Write-TestMetadataFixture -Root $MetadataRoot -Fixture $Fixture
-    Assert-ThrowsLike `
-        -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-        -Pattern "*owner entry does not match*" `
-        -Label "Wrong catalog owner URL"
-
-    $Fixture = New-TestMetadataFixture -Root $MetadataRoot
-    $Fixture.Catalog.releases[0].publishedAtUtc = "not-a-date"
-    Write-TestMetadataFixture -Root $MetadataRoot -Fixture $Fixture
-    Assert-ThrowsLike `
-        -Action { Assert-TestMetadataFixture -Root $MetadataRoot } `
-        -Pattern "*canonical UTC timestamp*" `
-        -Label "Invalid catalog owner timestamp"
 }
 finally {
     foreach ($Name in @(

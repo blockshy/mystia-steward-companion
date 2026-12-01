@@ -13,7 +13,7 @@
 | Android平台 | 平台Dart测试 + 双ABI Release编译；正式升级还需正确签名与设备测试 |
 | C#业务 | corepack pnpm audit:business；冻结oracle差分、模拟订单/租约/场景边界 |
 | 计算进程 | audit:business中的真实子进程协议与宿主epoch回归；完整目录另跑tests/companion-worker/full-catalog.mjs，比对相同输入的全部输出，保留传输和两侧分配口径 |
-| 完整包/更新 | Node/C#/Rust共同manifest负例、updater测试、隔离安装/故障回退、路径/链接拒绝 |
+| 完整包与手动替换 | Node 与 C# 共同清单负例、隔离安装与故障恢复、路径与链接拒绝 |
 | Mod | Release构建，真实.NET6宿主；按变化补现有runtime smoke |
 | 经营首单性能 | 同输入比较有序推荐与自动化动作，实机按进程和经营代次核对长帧、JIT 与首锅延迟。[经营首单性能与回归验证](night-business-performance.md) |
 | Mod数据布局/旧版升级 | [迁移验证](#mod-布局与旧版升级验证)：真实 ConfigFile 绑定、清理证据、公开旧包与实际新包的隔离升级 |
@@ -45,7 +45,6 @@ corepack pnpm flutter:format-check
 corepack pnpm flutter:generated-check
 corepack pnpm flutter:verify
 corepack pnpm flutter:contracts-test
-cargo test --locked --manifest-path native/updater/Cargo.toml
 corepack pnpm audit:business
 ```
 
@@ -81,7 +80,7 @@ Widget截图可设置 `MYSTIA_UI_FONT` 为本机中文字体文件、`MYSTIA_UI_
 
 `audit:business` 同时运行窗口计时/帧间隔、Steam 子进程环境、订单高亮身份失效与座位投影的纯托管回归。八卡稳定场景比较真实生产维护代码的属性读取次数，座位测试比较纯托管投影分配；这些结果不换算为 Unity 帧率。实际用户复现时的五秒性能窗口及日志字段见[日志与诊断](observability.md)。
 
-冻结输入专项分别验证自动化与游戏辅助的新组件入口和原 JSON 入口完整等价、输出所有权及当前性门禁。`--warm-pipeline` 使用人工八种点单，覆盖捕获、绑定、编排、目标、发布、HTTP 整链的新旧分配对照和并发读写；必须先生成上述大目录夹具。方案物化专项使用固定 TypeScript 参考比较完整结果，保证任务/收藏提升发生在80/32项截断之前。这些专项已纳入串行业务门禁，累计分配与墙钟时间均不代表 Unity FPS。
+冻结输入专项分别验证自动化与游戏辅助的新组件入口和原 JSON 入口完整等价、输出所有权及当前性门禁。`--warm-pipeline` 使用人工八种点单，覆盖捕获、绑定、编排、目标、发布、HTTP 整链的新旧分配对照和并发读写；必须先生成上述大目录夹具。方案物化专项使用固定 TypeScript 参考比较完整结果，保证任务提升发生在80/32项截断之前。这些专项已纳入串行业务门禁，累计分配与墙钟时间均不代表 Unity FPS。
 
 ## 独立 Windows 客户端验证
 
@@ -108,11 +107,10 @@ Widget截图可设置 `MYSTIA_UI_FONT` 为本机中文字体文件、`MYSTIA_UI_
 运行库准备及完整命令集中在[数据迁移测试](local-development.md#数据迁移测试)，按改动选择以下边界：
 
 - `tests/mod-data-layout/ModDataLayoutSmoke.csproj` 链接生产布局和旧 CFG 清理代码，使用真实 BepInEx `ConfigFile`；验证整批原字节备份、配置绑定保存、删除证据、路径与故障恢复。其布局完成标记不能证明后续业务 schema 转换或客户端初始化已完成。
-- `tests/update-protocol/UpdateProtocolSmoke.csproj` 验证远端清单 schema 2、旧缓存失效、候选/暂存清单身份及回滚中的安装状态保护；隔离网络和进程替身不证明 GitHub 在线更新或真实 updater 进程行为。
 - `tests/csharp-business-package/manual-v131-upgrade.ps1` 使用精确公开 v1.3.1 ZIP 和待验证的实际新包，在人工游戏树执行手动替换及生产配置绑定。输入旧包只读，保护数据和 Token 为合成内容；不启动 Unity 或旧客户端。
-- updater 的常规安装、历史离线事务和显式残留清理各有独立测试。旧包离线安装成功不表示公开 v1.3.1 能经在线更新器升级 Flutter；手动替换成功也不表示用户已授权残留清理或客户端历史资料删除。
+- HTTP 管理专项验证旧版更新接口已退役，旧地址返回 404。安装事务专项验证旧更新组件随整套程序替换移出活动目录。
 
-真实包测试须记录输入摘要、源码身份、执行入口与该次结果目录；合成新包只能证明事务分支，不能称为实际发布载荷验收。普通用户升级边界以[更新系统](update-system.md#v131-手动首次升级)为准，开发测试不扩大安装、清理或游戏启动授权。
+真实包测试须记录输入摘要、源码身份、执行入口与该次结果目录；合成新包只能证明事务分支，不能称为实际发布载荷验收。普通用户升级边界以[手动升级与数据保留](update-system.md#v131-手动首次升级)为准，开发测试不扩大安装、清理或游戏启动授权。
 
 ## 真实游戏边界
 

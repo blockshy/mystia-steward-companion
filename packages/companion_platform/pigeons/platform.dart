@@ -112,8 +112,6 @@ abstract class PlatformHostApi {
   /// 不支持的动作或明确拒绝返回 false；调用者不能据此推导游戏操作权限。
   bool performWindowAction(WindowAction action);
 
-  /// 仅打开本项目 GitHub 发布页。原生端再次校验 URL，不能启动任意协议或文件。
-  bool openExternalUrl(String url);
   PlatformInput pollInput();
 
   /// 只接收受限键名；损坏数据必须报错且保留密文，不自动重置。

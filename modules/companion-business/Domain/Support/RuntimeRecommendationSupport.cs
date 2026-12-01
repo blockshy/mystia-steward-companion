@@ -39,19 +39,4 @@ public static class RuntimeRecommendationSupport
         });
     }
 
-    /// <summary>根据客人及点单标签构造收藏排序信号，收藏不会在此处绕过候选硬约束。</summary>
-    public static JsonObject BuildRecommendationPlanSortContext(JsonObject favorites, int customerId, string foodTag, string beverageTag, JsonObject preferences)
-    {
-        return new JsonObject
-        {
-            ["favoriteRecipeKeys"] = Strings(Items(favorites["recipes"]).OfType<JsonObject>()
-                .Where(f => Int(f["customerId"], -1) == customerId && Text(f["foodTag"]) == foodTag)
-                .Select(f => $"{Int(f["recipeId"])}:{string.Join(",", CustomRecipes.NormalizeIdList(f["extraIngredientIds"]))}").Distinct()),
-            ["favoriteBeverageIds"] = Integers(Items(favorites["beverages"]).OfType<JsonObject>()
-                .Where(f => Int(f["customerId"], -1) == customerId && Text(f["beverageTag"]) == beverageTag)
-                .Select(f => Int(f["beverageId"])).Distinct()),
-            ["pinFavoriteRecipe"] = Bool(preferences["pinFavoriteRecipeEnabled"]),
-            ["pinFavoriteBeverage"] = Bool(preferences["pinFavoriteBeverageEnabled"]),
-        };
-    }
 }

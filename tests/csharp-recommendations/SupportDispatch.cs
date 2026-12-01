@@ -20,9 +20,7 @@ internal static class SupportDispatch
         "findAvailableAutomationCookerSlot" => Cookers.FindAvailableAutomationCookerSlot(Obj(input["pool"]), Str(input["cookerKey"]), Numbers(input["unavailableControllerIndexes"]).Select(x => (int)x).ToHashSet()),
         "resolveCookerTypeId" => JsonValue.Create(Cookers.ResolveCookerTypeId(Str(input["value"]))),
         "buildRecommendationRuntimeContext" => RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(Obj(input["runtime"]), Obj(input["runtimeSets"]), Obj(input["preferences"]), Obj(input["data"]), input["options"] as JsonObject),
-        "buildRecommendationPlanSortContext" => RuntimeRecommendationSupport.BuildRecommendationPlanSortContext(Obj(input["favorites"]), (int)Num(input["customerId"]), Str(input["foodTag"]), Str(input["beverageTag"]), Obj(input["preferences"])),
-        "buildPrimaryExecutionPlanPolicy" => PrimaryExecutionPlans.BuildPrimaryExecutionPlanPolicy(Obj(input["preferences"]), Bool(input["automationAllowed"], true)),
-        "normalizePrimaryExecutionPlans" => PrimaryExecutionPlans.NormalizePrimaryExecutionPlans(Arr(input["plans"]), Obj(input["sortContext"]), Obj(input["policy"])),
+        "normalizePrimaryExecutionPlans" => PrimaryExecutionPlans.NormalizePrimaryExecutionPlans(Arr(input["plans"]), Obj(input["sortContext"])),
         "getPrimaryExecutionPlan" => PrimaryExecutionPlans.GetPrimaryExecutionPlan(Arr(input["plans"])),
         _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, "未定义的支持模块测试操作。")
     };

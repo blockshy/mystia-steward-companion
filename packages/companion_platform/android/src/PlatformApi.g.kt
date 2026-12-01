@@ -532,8 +532,6 @@ interface PlatformHostApi {
    * 不支持的动作或明确拒绝返回 false；调用者不能据此推导游戏操作权限。
    */
   fun performWindowAction(action: WindowAction): Boolean
-  /** 仅打开本项目 GitHub 发布页。原生端再次校验 URL，不能启动任意协议或文件。 */
-  fun openExternalUrl(url: String): Boolean
   fun pollInput(): PlatformInput
   /** 只接收受限键名；损坏数据必须报错且保留密文，不自动重置。 */
   fun readSecret(key: String): String?
@@ -642,23 +640,6 @@ interface PlatformHostApi {
             val actionArg = args[0] as WindowAction
             val wrapped: List<Any?> = try {
               listOf(api.performWindowAction(actionArg))
-            } catch (exception: Throwable) {
-              PlatformApiPigeonUtils.wrapError(exception)
-            }
-            reply.reply(wrapped)
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.companion_platform.PlatformHostApi.openExternalUrl$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val urlArg = args[0] as String
-            val wrapped: List<Any?> = try {
-              listOf(api.openExternalUrl(urlArg))
             } catch (exception: Throwable) {
               PlatformApiPigeonUtils.wrapError(exception)
             }

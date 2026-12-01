@@ -101,6 +101,7 @@ internal sealed class RuntimeSnapshotReadCache
             SpecialBusinessRoleLabel = existing.SpecialBusinessRoleLabel,
             FoodPreferenceTags = existing.FoodPreferenceTags.ToList(),
             BeveragePreferenceTags = existing.BeveragePreferenceTags.ToList(),
+            IsFreeOrder = existing.IsFreeOrder,
             Fund = existing.Fund,
             BaseFundCarry = existing.BaseFundCarry,
             MaxFundCarry = existing.MaxFundCarry,

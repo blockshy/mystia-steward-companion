@@ -116,8 +116,8 @@ try
         Check(rejected, "非法原始JSON必须返回400，不能以500或空查询掩盖：" + json);
     }
     CatalogIngredientIdentityTests.Run(catalog, Check);
-    var oldVersion = host.InputVersion; host.AddFavorite();
-    await Until(() => host.InputVersion > oldVersion && J.Bool(host.Status()["isCurrent"]), "外部收藏变化必须失效并重新发布。");
+    var oldVersion = host.InputVersion; host.ChangeCustomRecipeEnabledForReuseTest();
+    await Until(() => host.InputVersion > oldVersion && J.Bool(host.Status()["isCurrent"]), "外部自定义配方变化必须失效并重新发布。");
 
     // 已产生的动作模拟等待主线程，此时修改输入必须使最后一道许可失败。
     Volatile.Write(ref block, 1); host.GrantLease(client, state.AuthorityRevision, TimeSpan.FromSeconds(15));
@@ -185,7 +185,7 @@ try
     Check(noRetention.Food(data, demand, context).Count > 0 && noRetention.EntryCount == 0, "超大单项仍计算但不突破内存上限。");
     var rareSnapshot = J.Obj(J.Clone(snapshot));
     J.Obj(rareSnapshot["nightBusiness"])["orders"] = new JsonArray(J.Object(("traceId", "R-1"), ("orderLifecycleSequence", 1), ("deskCode", 1), ("guestId", 3), ("runtimeGuestId", 3), ("guestName", "测试稀客"), ("foodTag", "鲜"), ("beverageTag", "水果"), ("firstSeenAtUtc", "old")));
-    var payload = BusinessQueries.BuildOrderPayload(rareSnapshot, data, prefs, new JsonObject(), new JsonObject(), new JsonArray());
+    var payload = BusinessQueries.BuildOrderPayload(rareSnapshot, data, prefs, new JsonObject(), new JsonArray());
     cache = new OrderCandidateCache(); _ = OrderRecommendationService.Evaluate(payload, cache); var hitBefore = cache.Hits;
     J.Obj(J.Arr(payload["orders"])[0])["firstSeenAtUtc"] = "new"; J.Obj(J.Arr(payload["orders"])[0])["hasServedFood"] = true;
     var freshResult = OrderRecommendationService.Evaluate(payload, cache);
@@ -210,7 +210,7 @@ finally
 
 static JsonElement Profile()
 {
-    var fields = new[] { "automationEnabled", "gameUiEnabled", "rareGuestParticipationModuleEnabled", "autoRareOrderEnabled", "autoNormalOrderEnabled", "autoNormalTakeBeverage", "autoNormalStartCooking", "autoNormalDeliverFood", "autoNormalCompleteOrder", "autoNormalStopOnError", "autoPrepCompleteOrder", "autoPrepTakeBeverage", "autoPrepStartCooking", "autoPrepCollectCooking", "autoPrepRecipeFavoritesOnly", "autoPrepBeverageFavoritesOnly", "autoPrepStopOnError", "filterMissingCookers", "missionRecipePriorityEnabled", "pinFavoriteRecipeEnabled", "pinFavoriteBeverageEnabled", "rareGameUiPinningEnabled", "normalGameUiPinningEnabled", "rareRecipeVariantEnabled", "normalRecipeVariantEnabled", "rareCookerHighlightEnabled", "normalCookerHighlightEnabled", "rareSeatHighlightEnabled", "normalSeatHighlightEnabled", "rareOrderHighlightEnabled", "normalOrderHighlightEnabled" };
+    var fields = new[] { "automationEnabled", "gameUiEnabled", "rareGuestParticipationModuleEnabled", "autoRareOrderEnabled", "autoNormalOrderEnabled", "autoNormalTakeBeverage", "autoNormalStartCooking", "autoNormalDeliverFood", "autoNormalCompleteOrder", "autoNormalStopOnError", "autoPrepCompleteOrder", "autoPrepTakeBeverage", "autoPrepStartCooking", "autoPrepCollectCooking", "autoPrepStopOnError", "filterMissingCookers", "missionRecipePriorityEnabled", "rareGameUiPinningEnabled", "normalGameUiPinningEnabled", "rareRecipeVariantEnabled", "normalRecipeVariantEnabled", "rareCookerHighlightEnabled", "normalCookerHighlightEnabled", "rareSeatHighlightEnabled", "normalSeatHighlightEnabled", "rareOrderHighlightEnabled", "normalOrderHighlightEnabled" };
     var p = fields.ToDictionary(key => key, _ => (object)false, StringComparer.Ordinal);
     // 类别总开关默认开启，仍由原有全局开关和分项决定是否发布游戏辅助。
     p["rareGameUiEnabled"] = true; p["normalGameUiEnabled"] = true;

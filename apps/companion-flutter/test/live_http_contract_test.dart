@@ -423,54 +423,56 @@ void main() {
         );
         expect(model.endpoint, originalEndpoint);
         expect(model.canEditConnection, isFalse);
-        // 页面激活只撤销资源；真实壳层在旧页失活完成后才注册新读取。先扣住旧收藏
+        // 页面激活只撤销资源；真实壳层在旧页失活完成后才注册新读取。先扣住旧配方
         // GET，再模拟切页并立即重读同一路径，验证旧代次单飞不能吞掉新订阅的首读。
-        // 这里只使用隔离宿主的真实收藏端点；marker 是传输层注入的迟到回执标记。
+        // 这里只使用隔离宿主的真实自定义配方端点；marker 是传输层注入的迟到回执标记。
         model.activatePage(3);
         await model.readResource('/missions/tracked');
-        final oldFavorites = http.holdNext(
+        final oldRecipes = http.holdNext(
           'GET',
-          '/favorites',
+          '/custom-recipes',
           replacement: {
             'recipes': <DataMap>[],
             'beverages': <DataMap>[],
             'testMarker': 'discarded-old-subscription',
           },
         );
-        final oldFavoritesRead = model.readResource('/favorites');
-        await oldFavorites.arrived.future.timeout(const Duration(seconds: 5));
-        final beforeActivation = http.requests['GET /favorites'] ?? 0;
+        final oldRecipesRead = model.readResource('/custom-recipes');
+        await oldRecipes.arrived.future.timeout(const Duration(seconds: 5));
+        final beforeActivation = http.requests['GET /custom-recipes'] ?? 0;
         model.activatePage(1);
         expect(
-          http.requests['GET /favorites'],
+          http.requests['GET /custom-recipes'],
           beforeActivation,
           reason: '新页面必须等旧页失活后统一注册，activatePage 不得抢先发起读取',
         );
         await model
-            .readResource('/favorites')
+            .readResource('/custom-recipes')
             .timeout(const Duration(seconds: 5));
-        expect(http.requests['GET /favorites'], greaterThan(beforeActivation));
-        expect(model.resources['/favorites'], isNotNull);
-        oldFavorites.release();
-        await oldFavoritesRead;
         expect(
-          model.resources['/favorites']!['testMarker'],
+          http.requests['GET /custom-recipes'],
+          greaterThan(beforeActivation),
+        );
+        expect(model.resources['/custom-recipes'], isNotNull);
+        oldRecipes.release();
+        await oldRecipesRead;
+        expect(
+          model.resources['/custom-recipes']!['testMarker'],
           isNull,
           reason: '旧订阅的迟到结果不能覆盖新页，也不能恢复旧轮询',
         );
-        final beforePoll = http.requests['GET /favorites'] ?? 0;
+        final beforePoll = http.requests['GET /custom-recipes'] ?? 0;
         await Future<void>.delayed(const Duration(milliseconds: 5200));
         expect(
-          http.requests['GET /favorites'],
+          http.requests['GET /custom-recipes'],
           greaterThan(beforePoll),
-          reason: '首读完成后当前收藏订阅仍须保留，继续由生产五秒轮询更新',
+          reason: '首读完成后当前配方订阅仍须保留，继续由生产五秒轮询更新',
         );
-        // 更新状态读取不能撤销当前页面订阅；切页也不能丢弃全局更新状态。
-        model.activatePage(1);
-        await model.readResource('/updates/status');
-        expect(model.resources['/updates/status'], isNotEmpty);
-        model.activatePage(3);
-        expect(model.resources['/updates/status'], isNotEmpty);
+        // 连接与页面切换都不得请求已退役的程序更新端点。
+        expect(
+          http.requests.keys.where((path) => path.contains('/updates/')),
+          isEmpty,
+        );
 
         // 同一个 HTTP 地址和设备不断开，仅通过宿主 stdin 替换游戏进程身份。
         // 旧回复已完整到达传输层才切换，验证生产组合根不能把迟到结果归入新进程。
@@ -503,36 +505,34 @@ void main() {
           expect(updateModel.connected, isTrue, reason: updateModel.error);
         }
 
-        // 同连接换游戏进程不会增加页面订阅代次。旧收藏请求即使此后失败，也不能污染
+        // 同连接换游戏进程不会增加页面订阅代次。旧配方请求即使此后失败，也不能污染
         // 新会话的资源或全局错误；成功同样检查 Map 身份，不能因两次正文相同漏掉回归。
         for (final fail in [false, true]) {
           await changeUpdateSession('before');
-          final heldFavorite = http.holdNext(
+          final heldRecipe = http.holdNext(
             'GET',
-            '/favorites',
+            '/custom-recipes',
             failAfterRelease: fail,
           );
-          final pendingFavorite = updateModel.readResource('/favorites');
-          late final DataMap freshFavorite;
-          late final String freshFavoriteError;
+          final pendingRecipe = updateModel.readResource('/custom-recipes');
+          late final DataMap freshRecipe;
+          late final String freshRecipeError;
           try {
-            await heldFavorite.arrived.future.timeout(
-              const Duration(seconds: 3),
-            );
+            await heldRecipe.arrived.future.timeout(const Duration(seconds: 3));
             await changeUpdateSession('after');
             await updateModel
-                .readResource('/favorites')
+                .readResource('/custom-recipes')
                 .timeout(const Duration(seconds: 3));
-            freshFavorite = updateModel.resources['/favorites']!;
-            freshFavoriteError = updateModel.error;
+            freshRecipe = updateModel.resources['/custom-recipes']!;
+            freshRecipeError = updateModel.error;
           } finally {
-            heldFavorite.release();
-            await pendingFavorite;
+            heldRecipe.release();
+            await pendingRecipe;
           }
-          expect(updateModel.resources['/favorites'], same(freshFavorite));
+          expect(updateModel.resources['/custom-recipes'], same(freshRecipe));
           expect(
             updateModel.error,
-            freshFavoriteError,
+            freshRecipeError,
             reason: '${fail ? '失败' : '成功'}旧回执不能归入同地址的新游戏进程',
           );
         }
@@ -545,18 +545,18 @@ void main() {
           updateModel.snapshot['runtimeDaySceneGeneration'],
           updateModel.snapshot['nightBusinessGeneration'],
         );
-        final disconnectedFavorite = http.holdNext(
+        final disconnectedRecipe = http.holdNext(
           'GET',
-          '/favorites',
+          '/custom-recipes',
           failAfterRelease: true,
         );
-        final pendingDisconnectedFavorite = updateModel.readResource(
-          '/favorites',
+        final pendingDisconnectedRecipe = updateModel.readResource(
+          '/custom-recipes',
         );
-        late final DataMap recoveredFavorites;
+        late final DataMap recoveredRecipes;
         late final String recoveredError;
         try {
-          await disconnectedFavorite.arrived.future.timeout(
+          await disconnectedRecipe.arrived.future.timeout(
             const Duration(seconds: 3),
           );
           http.failedReads.add('/snapshot');
@@ -583,111 +583,26 @@ void main() {
             updateModel.snapshot['runtimeDaySceneGeneration'],
             updateModel.snapshot['nightBusinessGeneration'],
           ), beforeDisconnect);
-          final callsBeforeRecovery = http.requests['GET /favorites'] ?? 0;
+          final callsBeforeRecovery = http.requests['GET /custom-recipes'] ?? 0;
           await updateModel
-              .readResource('/favorites')
+              .readResource('/custom-recipes')
               .timeout(const Duration(seconds: 3));
           expect(
-            http.requests['GET /favorites'],
+            http.requests['GET /custom-recipes'],
             greaterThan(callsBeforeRecovery),
           );
-          recoveredFavorites = updateModel.resources['/favorites']!;
+          recoveredRecipes = updateModel.resources['/custom-recipes']!;
           recoveredError = updateModel.error;
         } finally {
           http.failedReads.remove('/snapshot');
-          disconnectedFavorite.release();
-          await pendingDisconnectedFavorite;
+          disconnectedRecipe.release();
+          await pendingDisconnectedRecipe;
         }
-        expect(updateModel.resources['/favorites'], same(recoveredFavorites));
-        expect(updateModel.error, recoveredError);
-
-        // 更新状态协议使用 POST，但此端点只读。真实回复正文不替换：用 Map 身份证明
-        // 后取得的新会话状态没有被内容恰好相同的旧状态覆盖，避免仅比文本漏掉回归。
-        await changeUpdateSession('before');
-        await updateModel.readResource('/updates/status');
-        final heldRead = http.holdNext('POST', '/updates/status');
-        final pendingRead = updateModel.readResource('/updates/status');
-        late final DataMap freshReadStatus;
-        late final String freshReadNotice, freshReadError;
-        late final List<int> freshReadOperations;
-        try {
-          await heldRead.arrived.future.timeout(const Duration(seconds: 3));
-          await changeUpdateSession('after');
-          await updateModel.readResource('/updates/status');
-          freshReadStatus = updateModel.resources['/updates/status']!;
-          freshReadNotice = updateModel.notice;
-          freshReadError = updateModel.error;
-          freshReadOperations = updateModel.recentOperations
-              .map((entry) => entry.id)
-              .toList();
-        } finally {
-          heldRead.release();
-          await pendingRead;
-        }
-        expect(updateModel.resources['/updates/status'], same(freshReadStatus));
-        expect(updateModel.notice, freshReadNotice);
-        expect(updateModel.error, freshReadError);
         expect(
-          updateModel.recentOperations.map((entry) => entry.id).toList(),
-          freshReadOperations,
+          updateModel.resources['/custom-recipes'],
+          same(recoveredRecipes),
         );
-
-        // 更新服务在宿主中 Enabled=false/AutoCheck=false，真实 /updates/check 只返回
-        // “已关闭”而不访问网络。额外成功正文仅为客户端时序夹具；另外保留真实拒绝与
-        // 接收后传输异常两条失败路径，三者都不得向新会话写状态、notice 或操作记录。
-        for (final outcome in ['success', 'rejected', 'transport-failure']) {
-          await changeUpdateSession('before');
-          await updateModel.readResource('/updates/status');
-          final callsBefore = http.requests['POST /updates/check'] ?? 0;
-          final heldWrite = http.holdNext(
-            'POST',
-            '/updates/check',
-            replacement: outcome == 'success'
-                ? {
-                    'ok': true,
-                    'state': 'available',
-                    'currentVersion': 'synthetic-before',
-                    'latestVersion': 'synthetic-late-response',
-                    'hasUpdate': true,
-                    'error': null,
-                  }
-                : null,
-            failAfterRelease: outcome == 'transport-failure',
-          );
-          final pendingWrite = updateModel.mutate('/updates/check');
-          late final DataMap freshStatus;
-          late final String freshNotice, freshError;
-          late final List<int> freshOperations;
-          try {
-            await heldWrite.arrived.future.timeout(const Duration(seconds: 3));
-            expect(heldWrite.originalBody?['state'], 'disabled');
-            expect(heldWrite.originalBody?['error'], contains('自动更新已关闭'));
-            await changeUpdateSession('after');
-            await updateModel.readResource('/updates/status');
-            freshStatus = updateModel.resources['/updates/status']!;
-            freshNotice = updateModel.notice;
-            freshError = updateModel.error;
-            freshOperations = updateModel.recentOperations
-                .map((entry) => entry.id)
-                .toList();
-          } finally {
-            heldWrite.release();
-            await pendingWrite;
-          }
-          expect(
-            updateModel.resources['/updates/status'],
-            same(freshStatus),
-            reason: '$outcome 的旧状态不能覆盖新游戏进程。',
-          );
-          expect(updateModel.notice, freshNotice, reason: outcome);
-          expect(updateModel.error, freshError, reason: outcome);
-          expect(
-            updateModel.recentOperations.map((entry) => entry.id).toList(),
-            freshOperations,
-            reason: '$outcome 的过期操作不能记作新会话成功或失败。',
-          );
-          expect(http.requests['POST /updates/check'], callsBefore + 1);
-        }
+        expect(updateModel.error, recoveredError);
 
         await model.mutate('/devices/sync', body: {'deviceId': id});
         expect(model.authority['pendingSyncId'], isNull, reason: model.error);
@@ -704,6 +619,68 @@ void main() {
         expect(checkpoint['registryId'], model.authority['registryId']);
         expect(native.readBacks, greaterThan(2));
         expect(model.primary, isFalse, reason: '同步 ACK 不得自动切主。');
+        // 尚为辅助设备时，用生产模型、原生偏好协调器与隔离文件核对落盘。
+        // 调整显示上限只读取已经返回的搭配，不应提交任何业务写请求。
+        final postsBeforeLimit = {
+          for (final entry in http.requests.entries)
+            if (entry.key.startsWith('POST ')) entry.key: entry.value,
+        };
+        await model.updateLocal({
+          'serviceRareDishLimit': 5,
+          'serviceNormalDishLimit': 6,
+          'recommendationRareVariantLimit': 7,
+          'serviceFocusDishLimit': 8,
+          'serviceFocusVariantLimit': 1,
+          'serviceFocusShowStock': false,
+        });
+        final persistedGroups = jsonMap(
+          jsonDecode(await native.file.readAsString()),
+        );
+        expect(
+          serviceGroupLimit(
+            persistedGroups,
+            'dishLimit',
+            PlanDisplayScope.rare,
+          ),
+          5,
+        );
+        expect(
+          serviceGroupLimit(
+            persistedGroups,
+            'dishLimit',
+            PlanDisplayScope.normal,
+          ),
+          6,
+        );
+        expect(
+          serviceGroupLimit(
+            persistedGroups,
+            'variantLimit',
+            PlanDisplayScope.recommendation,
+          ),
+          7,
+        );
+        expect(
+          serviceGroupLimit(
+            persistedGroups,
+            'dishLimit',
+            PlanDisplayScope.focus,
+          ),
+          8,
+        );
+        expect(
+          serviceGroupLimit(
+            persistedGroups,
+            'variantLimit',
+            PlanDisplayScope.focus,
+          ),
+          1,
+        );
+        expect(persistedGroups.containsKey('serviceBeverageLimit'), isFalse);
+        expect({
+          for (final entry in http.requests.entries)
+            if (entry.key.startsWith('POST ')) entry.key: entry.value,
+        }, postsBeforeLimit);
         // 查看设备修改专注内容只保存本机，成为主设备后才同步耐久偏好。
         final viewerFocusPosts = http.requests['POST /ui/focus-overlay'] ?? 0;
         await model.updateLocal({'serviceFocusShowFood': false});
@@ -713,15 +690,15 @@ void main() {
         // 游戏内显示是独立宿主资源：读写不修改业务profile，写入采用自己的修订，
         // 旧GET、冲突与丢失回执均不能覆盖新配置或触发自动重放。
         const overlayPath = '/ui/focus-overlay';
-        await model.readResource('/favorites');
-        final favoritesBeforeOverlay = model.resources['/favorites'];
+        await model.readResource('/custom-recipes');
+        final recipesBeforeOverlay = model.resources['/custom-recipes'];
         await model.readResource(overlayPath);
         expect(
           gameFocusOverlayConfirmed(model.resources[overlayPath] ?? {}),
           isTrue,
           reason: model.error,
         );
-        expect(model.resources['/favorites'], same(favoritesBeforeOverlay));
+        expect(model.resources['/custom-recipes'], same(recipesBeforeOverlay));
         expect(
           object(
             object(model.resources[overlayPath]!['settings'])['content'],
@@ -729,6 +706,25 @@ void main() {
           false,
           reason: '切换主设备必须同步此前保存的本机显示选项。',
         );
+        final syncedGroups = object(
+          object(model.resources[overlayPath]!['settings'])['content'],
+        );
+        expect(
+          [
+            syncedGroups['dishLimit'],
+            syncedGroups['variantLimit'],
+            syncedGroups['showStock'],
+          ],
+          [8, 1, false],
+        );
+        // 主设备切换后，其他三页的独立展示修改仍然只写本机，不能修订浮窗资源。
+        final beforeOtherPages = http.requests['POST /ui/focus-overlay'] ?? 0;
+        await model.updateLocal({
+          'serviceRareDishLimit': 1,
+          'serviceNormalVariantLimit': 2,
+          'recommendationRareDishLimit': 3,
+        });
+        expect(http.requests['POST /ui/focus-overlay'] ?? 0, beforeOtherPages);
 
         final profileBeforeOverlay =
             model.authority['currentDeviceProfileHash'];
@@ -1078,118 +1074,6 @@ void main() {
         } finally {
           customPeer.close();
         }
-        await model.readResource('/favorites');
-        expect(model.favoritesConfirmed, isTrue);
-        await model.mutate(
-          '/favorites/add-recipe',
-          query: {
-            'customerId': '1',
-            'customerName': '合成稀客',
-            'recipeId': '2',
-            'foodTag': '甜',
-          },
-        );
-        await model.readResource('/favorites');
-        expect(
-          jsonObjects(model.resources['/favorites']!['recipes'])
-              .single['customerName'],
-          '合成稀客',
-        );
-        // 读取失败保留只读展示但撤销确认；直接调用模型也不能绕过页面按钮禁用。
-        http.failedReads.add('/favorites');
-        await model.readResource('/favorites');
-        expect(model.favoritesConfirmed, isFalse);
-        final beforeBlocked =
-            http.requests['POST /favorites/add-beverage'] ?? 0;
-        await model.mutate(
-          '/favorites/add-beverage',
-          query: {
-            'customerId': '1',
-            'customerName': '合成稀客',
-            'beverageId': '3',
-            'beverageTag': '低酒精',
-          },
-        );
-        expect(
-          http.requests['POST /favorites/add-beverage'] ?? 0,
-          beforeBlocked,
-        );
-        http.failedReads.remove('/favorites');
-        await model.readResource('/favorites');
-        expect(model.favoritesConfirmed, isTrue);
-
-        // POST 已到真实宿主并落库，但回执在传输层丢失。只补读，不重复 POST，且
-        // 写入前已经到达的旧 GET 释放后也不能覆盖确认后的新收藏。
-        final staleFavorites = http.holdNext('GET', '/favorites');
-        final staleRead = model.readResource('/favorites');
-        await staleFavorites.arrived.future.timeout(const Duration(seconds: 5));
-        final lostWrite = http.holdNext(
-          'POST',
-          '/favorites/add-beverage',
-          failAfterRelease: true,
-        );
-        final mutation = model.mutate(
-          '/favorites/add-beverage',
-          query: {
-            'customerId': '1',
-            'customerName': '合成稀客',
-            'beverageId': '3',
-            'beverageTag': '低酒精',
-          },
-        );
-        await lostWrite.arrived.future.timeout(const Duration(seconds: 5));
-        expect(model.favoritesConfirmed, isFalse);
-        final beforeRecover = http.requests['GET /favorites'] ?? 0;
-        lostWrite.release();
-        await mutation;
-        expect(
-          http.requests['POST /favorites/add-beverage'],
-          beforeBlocked + 1,
-        );
-        expect(http.requests['GET /favorites'], beforeRecover + 1);
-        expect(model.favoritesConfirmed, isTrue);
-        final recoveredFavoriteState = model.resources['/favorites'];
-        expect(
-          records(recoveredFavoriteState?['beverages']).single['beverageId'],
-          3,
-        );
-        staleFavorites.release();
-        await staleRead;
-        expect(model.resources['/favorites'], same(recoveredFavoriteState));
-
-        // 补读同时失败时保持未知，后续手工刷新成功才恢复操作，不盲目重试移除。
-        final beverageId = label(
-          records(recoveredFavoriteState?['beverages']).single['id'],
-        );
-        http.failedReads.add('/favorites');
-        final lostRemoval = http.holdNext(
-          'POST',
-          '/favorites/remove-beverage',
-          failAfterRelease: true,
-        );
-        final removal = model.mutate(
-          '/favorites/remove-beverage',
-          query: {'id': beverageId},
-        );
-        await lostRemoval.arrived.future.timeout(const Duration(seconds: 5));
-        lostRemoval.release();
-        await removal;
-        expect(model.favoritesConfirmed, isFalse);
-        final beforeSecondRemoval =
-            http.requests['POST /favorites/remove-beverage'];
-        await model.mutate(
-          '/favorites/remove-beverage',
-          query: {'id': beverageId},
-        );
-        expect(
-          http.requests['POST /favorites/remove-beverage'],
-          beforeSecondRemoval,
-        );
-        http.failedReads.remove('/favorites');
-        await model.readResource('/favorites');
-        expect(model.favoritesConfirmed, isTrue);
-        expect(records(model.resources['/favorites']?['beverages']), isEmpty);
-        // 清除本组预期故障，后面的任务读取继续校验自身的专用只读语义。
         await model.refresh();
         // 该路径走真实 C# LocalApiAvailableMissionsPayload。宿主的读取委托明确
         // 抛 Forbidden；LocalApiServer 捕获后使用缓存快照的 0/0 代次，构造
@@ -1206,7 +1090,7 @@ void main() {
         expect(
           availableMissions['error'],
           'available-mission-command-failed:InvalidOperationException:'
-          'Game/update operation is outside the identity P0 fixture.',
+          'Game operation is outside the identity P0 fixture.',
         );
         expect(availableMissions['missions'], isEmpty);
         expect(AvailableMissionReadState.tryRead(availableMissions), isNotNull);
@@ -1329,6 +1213,10 @@ void main() {
           )..remove('profileSchemaVersion');
           previousCheckpoint['profile'] =
               Map<String, Object?>.of(jsonMap(previousCheckpoint['profile']))
+                ..addAll({
+                  for (final key in CompanionProfile.legacyFavoriteFields)
+                    key: true,
+                })
                 ..remove('gameUiEnabled')
                 ..remove('rareGameUiEnabled')
                 ..remove('normalGameUiEnabled')

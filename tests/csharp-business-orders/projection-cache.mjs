@@ -1,3 +1,4 @@
+import { legacyOrderFields } from './legacy-order-fields.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'vite';
@@ -52,8 +53,8 @@ export async function verifyProjectionCache() {
     };
     const clean = value => JSON.parse(JSON.stringify(value));
     const oracle = args => ({ ...service.buildOrderRecommendations(args.orders, args.runtime,
-      service.buildRareCustomerMap(args.data), service.createRecommendationCacheStore(), args.favorites,
-      args.customRecipes, args.preferences, args.activeRareGuests, args.specialBusiness,
+      service.buildRareCustomerMap(args.data), service.createRecommendationCacheStore(), { version: 1, recipes: [], beverages: [] },
+      args.customRecipes, { ...args.preferences, ...{ pinFavoriteRecipeEnabled: false, pinFavoriteBeverageEnabled: false, autoPrepRecipeFavoritesOnly: false, autoPrepBeverageFavoritesOnly: false } }, args.activeRareGuests, args.specialBusiness,
       args.specialBusinessRejectedRecipeKeys, args.data, { usage: args.usage }),
     normalOrderDetailPlans: [], normalExecutionTargets: [] });
     const cases = [];
@@ -120,7 +121,7 @@ export async function verifyProjectionCache() {
     scenario('usage-limit', value => { value.usage = 'automation'; }, false);
     scenario('favorite-order', value => {
       value.favorites.recipes = [{ customerId: 31, foodTag: '鲜', recipeId: 11, extraIngredientIds: [2] }];
-    }, false, { prepare: value => { value.preferences.pinFavoriteRecipeEnabled = true; } });
+    }, true, { prepare: value => { value.preferences.pinFavoriteRecipeEnabled = true; } });
 
     // 过滤关闭时 context 中的厨具集合可能相同，但无方案诊断的实际摆放说明必须更新。
     scenario('diagnostic-cooker-set', value => {
@@ -153,8 +154,8 @@ export async function verifyProjectionCache() {
       assert.deepStrictEqual(changedCached.result, changedPlain.result, `${test.label}: 更新后完整结果`);
       assert.ok(cold.cacheMisses > plain.cacheMisses, `${test.label}: 首次必须真正计算`);
       if (test.expected) {
-        assert.deepStrictEqual(plain.result, test.expected[0], `${test.label}: 首次冻结TS对照`);
-        assert.deepStrictEqual(changedPlain.result, test.expected[1], `${test.label}: 更新冻结TS对照`);
+        assert.deepStrictEqual(legacyOrderFields(plain.result), test.expected[0], `${test.label}: 首次冻结TS对照`);
+        assert.deepStrictEqual(legacyOrderFields(changedPlain.result), test.expected[1], `${test.label}: 更新冻结TS对照`);
       }
       if (test.hit) {
         assert.equal(changedCached.cacheMisses, cold.cacheMisses, `${test.label}: 无关更新不得重新搜索`);

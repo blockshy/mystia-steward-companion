@@ -125,9 +125,9 @@ internal static class RareIngredientFallbackTests
                 "未证实无副作用时不因新方案可用而换目标重做：" + uncertainty);
         }
 
-        // 收藏限定始终由主方案准入校验；不能为了有材料偷用数组中的第二份宽松候选。
+        // 升级前开启的旧收藏开关不能阻止按现有材料制作合法主方案。
         input = Fixture(createInput); J.Obj(input["preferences"])["autoPrepRecipeFavoritesOnly"] = true;
-        check(J.Arr(new AutomationCoordinator().Advance(input, 1500)["commands"]).Count == 0, "材料替换不能绕过仅用收藏限定。");
+        check(J.Arr(new AutomationCoordinator().Advance(input, 1500)["commands"]).Count == 1, "旧收藏字段不改变材料替换准入。");
         input = Fixture(createInput); Quantity(input, "1", 0);
         var alternative = J.Obj(J.Clone(J.Objects(Row(input)["executionPlans"]).Single()));
         J.Obj(alternative["food"])["extraIngredients"] = new JsonArray(J.Object(("id", 3)));

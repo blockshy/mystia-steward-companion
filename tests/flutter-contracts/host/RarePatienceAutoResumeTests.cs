@@ -6,7 +6,6 @@ using BepInEx.Logging;
 using MystiaStewardCompanion.Core;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 
 /// <summary>
 /// 连接生产共享配置存储、控制状态和 API 队列入口的合成回归。只临时替换纯托管经营快照；
@@ -45,8 +44,6 @@ internal static class RarePatienceAutoResumeTests
             CompanionDeviceRegisterRequest Registration() => new() { ProtocolVersion = 1,
                 ProfileSchemaVersion = CompanionDeviceAuthorityStore.ProfileSchemaVersion, Platform = "windows", AppVersion = "test",
                 Profile = JsonSerializer.SerializeToElement(profile) };
-            using var update = new UpdateService(new UpdateServiceSettings { Enabled = false, AutoCheck = false }, log,
-                Path.Combine(path, "updates"), () => DateTime.UtcNow, _ => throw Forbidden());
             using var server = new LocalApiServer(false, "auto", 19878, "patience-test", "synthetic-patience-token",
                 () => throw Forbidden(), (_, _) => throw Forbidden(), _ => throw Forbidden(),
                 () => throw Forbidden(), _ => throw Forbidden(), _ => throw Forbidden(),
@@ -55,8 +52,8 @@ internal static class RarePatienceAutoResumeTests
                 _ => { epochChanges++; if (throwAdvance) throw new InvalidOperationException("synthetic epoch failure"); return 0; },
                 _ => throw Forbidden(), () => throw Forbidden(),
                 () => RuntimeAvailableMissionSnapshot.Unavailable(0, 0, RuntimeAvailableMissionSnapshot.NotAttachedStatus, "synthetic"),
-                (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), update,
-                new FavoriteStore(Path.Combine(path, "favorites.json"), log), new CustomRecipeStore(Path.Combine(path, "custom.json"), log), store, log);
+                (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(),
+                new CustomRecipeStore(Path.Combine(path, "custom.json"), log), store, log);
             var active = new NightBusinessLifecycleSnapshot(generation, 1, NightBusinessLifecyclePhase.Active,
                 "synthetic-patience-policy", DateTime.UnixEpoch, Environment.CurrentManagedThreadId);
             var allowed = new RuntimeNightBusinessAutomationGateSnapshot(true, "", "synthetic ready", generation, 1, false, true);

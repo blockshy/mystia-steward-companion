@@ -1,6 +1,6 @@
 # Flutter / C# Local API 契约验证
 
-此测试覆盖当前 profile schema 10 与 C# Business 协议。宿主直接编译当前生产 `LocalApiServer`、HTTP reader/router、设备权威、收藏与自定义菜谱 store；运行于真实 .NET 6。它不是 Node HTTP 模拟服务。所有数据在本次独占临时目录，Token 是公开合成值。原生游戏与更新委托默认拒绝；库存/邀请的指定合成参数仅进入 stdin 控制队列并更新内存计数，以验证生产写入许可的正反向路径，不操作任何游戏对象。
+此测试覆盖当前 profile schema 11 与 C# Business 协议。宿主直接编译当前生产 `LocalApiServer`、HTTP reader/router、设备权威与自定义配方 store；运行于真实 .NET 6。它不是 Node HTTP 模拟服务。所有数据在本次独占临时目录，Token 是公开合成值。原生游戏委托默认拒绝；库存/邀请的指定合成参数仅进入 stdin 控制队列并更新内存计数，以验证生产写入许可的正反向路径，不操作任何游戏对象。
 
 ## 执行
 
@@ -35,7 +35,7 @@ Flutter 组合测试位于 `apps/companion-flutter/test/live_http_contract_test.
 
 ## 手工接入隔离宿主
 
-先用 `CompanionProfile.defaults().json` 写出当前 schema 10 的完整 profile JSON（包括 `gameUiEnabled`），再启动：
+先用 `CompanionProfile.defaults().json` 写出当前 schema 11 的完整 profile JSON（包括 `gameUiEnabled`），再启动：
 
 ```powershell
 dotnet tests/flutter-contracts/host/bin/Release/net6.0/FlutterContractsHost.dll recovery <profile.json>
@@ -55,8 +55,8 @@ dotnet tests/flutter-contracts/host/bin/Release/net6.0/FlutterContractsHost.dll 
 
 本文件描述当前测试实现，不累积历次断言数量或个人工作区日志路径。每次报告应记录源码 SHA、锁定环境、实际命令与 runner 输出；管理、快照投影等子进程会单独报告断言，不能把不同时间或互相重叠的验证数量拼成一次完整运行结果。
 
-- DTO 严格类型、schema 10 默认安全配置/依赖约束/范围、不可变对象、精确来源上下文与当前签名。`gameUiEnabled` 是必需共享布尔字段，新配置默认关闭；配置关闭时不删除十个普客/稀客分项及颜色。`normalGameUiEnabled`、`rareGameUiEnabled` 为必需布尔分类总开关，默认开启，受全局开关约束；关闭分类保留分项与配色。两类调色板默认各2色，范围各1–3色，校验非法长度、同类重复色和颜色格式，跨类同色合法。
-- 本机历史 checkpoint 使用独立迁移入口：缺少版本的记录按 schema 1 处理，要求对应旧版本字段全集和类型严格有效。v1/v2 删除旧订单排序，v1 按旧辅助分项推导总开关，v2 以后保留显式开关。v1–v3 的历史可编辑评分预设按实际参数识别为固定预设或自定义，v4 以后的固定预设严格验证。v1–v4 删除无效厨具权重、保留其余八项；各自保留原单色并补为两色，新增调度默认关闭。v5 公共八色分别取前三色迁入两类；v6 严格验证历史颜色后保留前三色；v7 原默认整套或缩短前缀迁为同数量的冷暖预设，其余自定义保留前三色。v8 配色保持原样。v1–v6 先严格验证历史字段，再移除独立辅助数量字段，实际颜色数成为唯一辅助上限；保留其他偏好，不修改输入对象。缺字段、未知字段、错误类型及未来版本拒绝。v1–v8严格验证后新增两类总开关为true，不改变全局辅助状态和子项偏好。v1–v9新增等待条自动启用策略默认false/30/tail，与名单同一修订保存。迁移后的 checkpoint 带 `profileSchemaVersion=10`，仅作为设备注册初值，revision/hash/同步 ACK 仍来自服务端返回并耐久保存的权威结果；当前 HTTP 只接受 schema 10。
+- DTO 严格类型、schema 11 默认安全配置/依赖约束/范围、不可变对象、精确来源上下文与当前签名。`gameUiEnabled` 是必需共享布尔字段，新配置默认关闭；配置关闭时不删除十个普客/稀客分项及颜色。`normalGameUiEnabled`、`rareGameUiEnabled` 为必需布尔分类总开关，默认开启，受全局开关约束；关闭分类保留分项与配色。两类调色板默认各2色，范围各1–3色，校验非法长度、同类重复色和颜色格式，跨类同色合法。
+- 本机历史 checkpoint 使用独立迁移入口：缺少版本的记录按 schema 1 处理，要求对应旧版本字段全集和类型严格有效。v1/v2 删除旧订单排序，v1 按旧辅助分项推导总开关，v2 以后保留显式开关。v1–v3 的历史可编辑评分预设按实际参数识别为固定预设或自定义，v4 以后的固定预设严格验证。v1–v4 删除无效厨具权重、保留其余八项；各自保留原单色并补为两色，新增调度默认关闭。v5 公共八色分别取前三色迁入两类；v6 严格验证历史颜色后保留前三色；v7 原默认整套或缩短前缀迁为同数量的冷暖预设，其余自定义保留前三色。v8 配色保持原样。v1–v6 先严格验证历史字段，再移除独立辅助数量字段，实际颜色数成为唯一辅助上限；保留其他偏好，不修改输入对象。缺字段、未知字段、错误类型及未来版本拒绝。v1–v8严格验证后新增两类总开关为true，不改变全局辅助状态和子项偏好。v1–v9新增等待条自动启用策略默认false/30/tail，与名单同一修订保存。v1–v10 严格验证并丢弃四个历史收藏开关。迁移后的 checkpoint 带 `profileSchemaVersion=11`，仅作为设备注册初值，revision/hash/同步 ACK 仍来自服务端返回并耐久保存的权威结果；当前 HTTP 只接受 schema 11。
 - 四组排序预设逐组与生产 C# 导出的完整目标配置对比；默认采用 balanced。四个固定预设只接受其规范八项，只有显式 `custom` 允许调整启停、权重和方向；自定义即使与某预设同值也不反向改名。生产模型模式切换与叶字段修改串行合并，旧滑块不能覆盖刚切换的固定预设，不把列表位置解释为业务优先序。
 - 端点仅回环/私有 IPv4、禁止 DNS/重定向；UTF-8 Content-Length 与无 chunked；中文 Header 编解码；写请求损坏响应标记结果未知。
 - acquire/release 串行与迟到响应、取消尚未开始的 enable、游戏重启但 authorityRevision 相同的租约隔离。
@@ -67,9 +67,9 @@ dotnet tests/flutter-contracts/host/bin/Release/net6.0/FlutterContractsHost.dll 
 - 人工确认绑定打开对话框时的会话与经营代次：真实 HTTP 读取两次合成边界并重用 sequence=1，验证旧确认在发包前被拒绝；纯会话测试另验证新会话已取得有效执行许可时仍拒绝旧确认。宿主仅通过测试 stdin 推进合成快照，不触发游戏生命周期，也不新增生产控制端点。
 - `/snapshot` 完整/unchanged、`/business/status`、`/business/page-session/open` 与 `/business/page-session/update` normal/rare 的当前信封与只读行为；显式撤销后的旧序号与其它设备会话被拒绝，旧 `/business/query` 和 `/orders/prepare-next` 返回 404。
 - 页面离开、Windows 隐藏、Android 暂停与关闭主动撤销；普通业务轮询不登记推荐查询。受控 Future 覆盖迟到打开、逆序更新、取消失败及恢复可见，隐藏推荐不能撤销经营租约；服务端 TTL 另由 C# 宿主验证。
-- `/favorites` 的料理/饮料增删及规范化；`/custom-recipes` 的新增、开关、标记、排序、删除及非法参数拒绝；全部走真实生产文件 store。
+- 历史收藏 GET 与写入端点均返回 404；`/custom-recipes` 的新增、开关、标记、排序、删除及非法参数拒绝；全部走真实生产文件 store。
 - 23 个手工写端点逐项拒绝查看设备、缺失修订和旧修订；另验证未注册设备拒绝。四个库存/邀请队列逐项覆盖准入后切主，确认副作用计数保持 0；当前主设备无需 automation lease，每条队列正向请求各执行恰好一次合成副作用。真实文件 store 的手工增删同样在释放 lease 后执行。
 - `/missions/tracked`、`/missions/available` 不可用状态和签名命中；邀请读取/写入、库存单项/批量写入的运行时拒绝传播。
-- `/updates/status` 保留真实状态 DTO：历史操作错误即使伴随 `ok=true` 也完整返回；更新命令拒绝仍作为操作失败传播，避免把历史错误误当作读取失败而丢失版本与 staged 状态。
+- 验证已经退役的四个产品更新接口均返回 HTTP 404。
 
 这些测试不提供真实游戏、Unity/IL2CPP 写入、Android 实机、平台安全存储或正式更新发布证据。运行时委托拒绝与合成队列计数只证明协议/权限及返回处理，不证明可在实际场景完成库存编辑或邀请。

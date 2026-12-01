@@ -147,7 +147,9 @@ void main() {
         'cookerType': 3,
       },
     };
-    final result = menuRecipeIngredientImages(model, input, '41:9001')!;
+    const stock = {'2': 3, '5': -1};
+    final result = menuRecipeIngredientImages(model, input, '41:9001', stock)!;
+    expect(result.map((item) => item.stock), ['3', '3', '无限']);
     expect(result.map((item) => item.entityId), [2, 2, 5]);
     expect(result.map((item) => item.name), ['甲', '甲', '乙']);
     expect(menuRecipeCookerImage(model, '41:9001'), 3);
@@ -163,14 +165,20 @@ void main() {
         '41:9001': {'ingredientIds': ids, 'cookerType': 99},
       };
       expect(
-        identical(menuRecipeIngredientImages(model, input, '41:9001'), input),
+        identical(
+          menuRecipeIngredientImages(model, input, '41:9001', stock),
+          input,
+        ),
         isTrue,
       );
       expect(menuRecipeCookerImage(model, '41:9001'), isNull);
     }
     model.gameMediaRecipes = {};
     expect(
-      identical(menuRecipeIngredientImages(model, input, '41:9001'), input),
+      identical(
+        menuRecipeIngredientImages(model, input, '41:9001', stock),
+        input,
+      ),
       isTrue,
     );
     expect(menuRecipeCookerImage(model, '41:9001'), isNull);
@@ -336,7 +344,7 @@ void main() {
     });
   }
 
-  test('推荐收藏与自定义使用Food ID，不把独立recipeId或名称当图片身份', () {
+  test('自定义配方使用Food ID，不把独立recipeId或名称当图片身份', () {
     final model = FixtureModel();
     addTearDown(model.dispose);
     model.catalog = {
@@ -353,25 +361,18 @@ void main() {
         {'id': 2, 'name': '蘑菇'},
       ],
     };
-    final favorite = recommendationItemView(
-      model,
-      {
-        'recipeId': 41,
-        'extraIngredientIds': [2, 2],
-      },
-      section: RecommendationSection.favorites,
-      food: true,
-    );
-    expect(favorite.entityId, 41);
-    expect(favorite.ingredients!.single.entityId, isNull);
-    expect(favorite.extras!.map((item) => item.entityId), [2, 2]);
     final custom = recommendationItemView(
       model,
-      {'foodId': 41, 'recipeId': 9001},
+      {
+        'foodId': 41,
+        'recipeId': 9001,
+        'extraIngredientIds': [2, 2],
+      },
       section: RecommendationSection.custom,
       food: true,
     );
     expect(custom.entityId, 41);
+    expect(custom.extras!.map((item) => item.entityId), [2, 2]);
     final invalid = recommendationItemView(
       model,
       {'foodId': 41, 'recipeId': 41},

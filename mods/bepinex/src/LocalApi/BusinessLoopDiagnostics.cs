@@ -11,7 +11,7 @@ internal enum BusinessLoopStage { Capture, Payload, Recommendations, Bind, Autom
 
 /// <summary>引用来源变化，仅说明哪份冻结输入被替换；不猜测值语义一定变化或缓存因此失效。</summary>
 [Flags]
-internal enum BusinessDiagnosticInputChanges { None = 0, First = 1, Snapshot = 2, Catalog = 4, Preferences = 8, Favorites = 16, CustomRecipes = 32 }
+internal enum BusinessDiagnosticInputChanges { None = 0, First = 1, Snapshot = 2, Catalog = 4, Preferences = 8, CustomRecipes = 32 }
 
 /// <summary>
 /// 唯一后台业务循环使用的有界分配/耗时窗口。只保存64个精简订单身份及固定数值数组，

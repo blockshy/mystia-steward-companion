@@ -23,6 +23,7 @@ while ((line = Console.ReadLine()) != null)
         var watch = System.Diagnostics.Stopwatch.StartNew();
         JsonNode? result = Str(request["operation"]) switch
         {
+            "normal-pair-window" => NormalPairWindowProbe.Evaluate(),
             "orders" => OrderRecommendationService.Evaluate(input),
             "orders-cached" => OrderRecommendationService.Evaluate(input, sharedCache),
             "order-input-view" => OrderInputViewProbe.Evaluate(input),
@@ -36,9 +37,9 @@ while ((line = Console.ReadLine()) != null)
             "frozen-food-values" => FrozenFoodCandidateProbe.Evaluate(input),
             "plan-ownership" => PlanMaterializationOwnershipProbe.Evaluate(input),
             "page" => BusinessQueries.EvaluatePage(Obj(input["query"]), Obj(input["snapshot"]), Obj(input["data"]),
-                Obj(input["preferences"]), Obj(input["favorites"]), Obj(input["customRecipes"])),
+                Obj(input["preferences"]), Obj(input["customRecipes"])),
             "page-cached" => BusinessQueries.EvaluatePage(Obj(input["query"]), Obj(input["snapshot"]), Obj(input["data"]),
-                Obj(input["preferences"]), Obj(input["favorites"]), Obj(input["customRecipes"]), sharedCache),
+                Obj(input["preferences"]), Obj(input["customRecipes"]), sharedCache),
             "rule" => SpecialBusinessRules.BuildOrderRule(input["specialBusiness"], Str(input["role"])),
             "wire" => SpecialBusinessRules.BuildWirePolicy(input["specialBusiness"], Str(input["role"]), Num(input["generation"])),
             "requires" => JsonValue.Create(SpecialBusinessRules.RequiresNormalTarget(input["specialBusiness"], Str(input["role"]))),

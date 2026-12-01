@@ -157,9 +157,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('竹笋海鲜味噌汤'), findsOneWidget);
-        expect(find.text('豆腐 · 库存无限'), findsNWidgets(2));
-        expect(find.text('海苔 · 库存未知'), findsOneWidget);
-        expect(find.text('蘑菇 · 库存 3'), findsOneWidget);
+        expect(find.text('豆腐|无限'), findsNWidgets(2));
+        expect(find.text('海苔|未知'), findsOneWidget);
+        expect(find.text('蘑菇|3'), findsOneWidget);
         expect(find.text('标价 55'), findsOneWidget);
         expect(find.text('基础成本 12'), findsOneWidget);
         expect(find.text('材料成本 18'), findsOneWidget);
@@ -284,7 +284,7 @@ void main() {
       for (final name in names)
         tester.getRect(
           find.byWidgetPredicate(
-            (widget) => widget is OrderTag && widget.text == name,
+            (widget) => widget is OrderTag && widget.text == '$name|未知',
           ),
         ),
     ];
@@ -681,6 +681,81 @@ void main() {
         expect(rect.left, greaterThan(prefixRight));
         expect(rect.right, lessThanOrEqualTo(344));
       }
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final width in [244.0, 800.0]) {
+    testWidgets('配方加号保留重复份数，编号酒水按宽度同行或换行 $width', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(width, 720);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        fixture(
+          const MenuRecipeColumns(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                MenuRecipeRow(
+                  '配方1',
+                  base: [MenuIngredientView('豆腐'), MenuIngredientView('豆腐')],
+                  extras: [MenuIngredientView('海苔'), MenuIngredientView('海苔')],
+                ),
+                MenuRecipeRow(
+                  '配方2',
+                  base: [MenuIngredientView('猪肉'), MenuIngredientView('蘑菇')],
+                  extras: [],
+                ),
+                MenuRecipeRow(
+                  '配方3',
+                  base: [],
+                  extras: [MenuIngredientView('松露'), MenuIngredientView('松露')],
+                ),
+                MenuBeverageRows([
+                  MenuDrinkGroup('酒水1', [
+                    OrderTag('第一款酒', kind: OrderTagKind.beverage),
+                    OrderTag('第二款酒', kind: OrderTagKind.beverage),
+                  ]),
+                  MenuDrinkGroup('酒水2', [
+                    OrderTag('另一款酒', kind: OrderTagKind.beverage),
+                  ]),
+                ]),
+              ],
+            ),
+          ),
+          dark: false,
+          scale: 1.5,
+        ),
+      );
+      expect(find.text('豆腐|未知'), findsNWidgets(2));
+      expect(find.text('海苔|未知'), findsNWidgets(2));
+      expect(find.text('松露|未知'), findsNWidgets(2));
+      expect(find.text('+'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(MenuRecipeRow).first,
+          matching: find.text('+'),
+        ),
+        findsOneWidget,
+      );
+      final first = tester.getRect(find.text('酒水1'));
+      final second = tester.getRect(find.text('酒水2'));
+      expect(first.left, closeTo(tester.getRect(find.text('配方1')).left, .1));
+      if (width < 300) {
+        expect(second.top, greaterThan(first.bottom));
+        expect(second.left, first.left);
+      } else {
+        expect(second.top, closeTo(first.top, .1));
+        expect(
+          second.left,
+          greaterThan(tester.getRect(find.text('第二款酒')).right),
+        );
+      }
+      // 连续编号不可转为公共酒单；即使换行，第二个做法的酒仍在自己的标题右侧。
+      final other = tester.getRect(find.text('另一款酒'));
+      expect(other.left, greaterThan(second.right));
+      expect(other.right, lessThanOrEqualTo(width));
       expect(tester.takeException(), isNull);
     });
   }

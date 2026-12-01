@@ -5,10 +5,8 @@
     为一次不可覆盖的 GitHub Release 生成最终元数据和校验和。
 
 .DESCRIPTION
-    该脚本只读取已构建的发布产物和既有 GitHub Release 历史，生成
-    update-catalog.json、update-manifest.json 与 SHA256SUMS.txt。三份元数据先在同一
-    文件系统的唯一 staging 中生成并自检，再以可回滚事务替换既有文件。它不会创建
-    tag、Release 或上传资产。正式发布应在构建完成后调用本脚本，再对最终七项资产做证明。
+    校验两个 Windows 分发包和可选的两种 Android APK，按文件名生成 SHA256SUMS.txt。
+    先在独占目录校验完整摘要，再替换正式文件，失败时保留上一次可用结果。
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Tag,
@@ -27,61 +25,15 @@ $ToolDir = $PSScriptRoot
 $ModRoot = (Resolve-Path (Join-Path $ToolDir "..")).Path
 $RepoRoot = (Resolve-Path (Join-Path $ModRoot "../..")).Path
 $DistRoot = Join-Path $ModRoot "dist"
-$CatalogGenerator = Join-Path $RepoRoot "scripts/generate-update-catalog.mjs"
 $CommonScript = Join-Path $ToolDir "release-common.ps1"
 . $CommonScript
-
-function New-MystiaUpdateCatalog {
-    param(
-        [Parameter(Mandatory = $true)][string]$Gh,
-        [Parameter(Mandatory = $true)][string]$Node,
-        [Parameter(Mandatory = $true)][string]$OutputPath,
-        [Parameter(Mandatory = $true)][string]$Version,
-        [Parameter(Mandatory = $true)][string]$Channel,
-        [Parameter(Mandatory = $true)][string]$ResolvedTitle,
-        [Parameter(Mandatory = $true)][string]$Notes,
-        [Parameter(Mandatory = $true)][string]$PublishedAtUtc
-    )
-
-    [void](Resolve-MystiaRequiredFile -Path $CatalogGenerator -Label "update catalog generator")
-    $InputPath = [System.IO.Path]::GetTempFileName()
-    $TitlePath = [System.IO.Path]::GetTempFileName()
-    $NotesPath = [System.IO.Path]::GetTempFileName()
-    try {
-        Write-Host "    $Gh api --paginate --slurp repos/$Repo/releases?per_page=100"
-        $ReleasePages = & $Gh api --paginate --slurp "repos/$Repo/releases?per_page=100"
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to read the complete GitHub Release history for $Repo."
-        }
-
-        Write-MystiaUtf8WithoutBom -Path $InputPath -Content ($ReleasePages -join [Environment]::NewLine)
-        Write-MystiaUtf8WithoutBom -Path $TitlePath -Content $ResolvedTitle
-        Write-MystiaUtf8WithoutBom -Path $NotesPath -Content $Notes
-        Invoke-MystiaChecked -FilePath $Node -Arguments @(
-            $CatalogGenerator,
-            "--input", $InputPath,
-            "--output", $OutputPath,
-            "--repository", $Repo,
-            "--tag", $Tag,
-            "--version", $Version,
-            "--channel", $Channel,
-            "--title-file", $TitlePath,
-            "--notes-file", $NotesPath,
-            "--published-at", $PublishedAtUtc,
-            "--generated-at", $PublishedAtUtc
-        )
-    }
-    finally {
-        Remove-Item -LiteralPath $InputPath, $TitlePath, $NotesPath -Force -ErrorAction SilentlyContinue
-    }
-}
 
 function Assert-MystiaMetadataDestinations {
     param([Parameter(Mandatory = $true)][string]$DistRoot)
 
     foreach ($Name in @(
-        $script:MystiaReleaseCatalogName,
-        $script:MystiaReleaseManifestName,
+
+
         $script:MystiaReleaseChecksumsName
     )) {
         $Path = Join-Path $DistRoot $Name
@@ -119,8 +71,8 @@ function Resolve-MystiaPreparedAssetPath {
     )
 
     if ($Name -cin @(
-        $script:MystiaReleaseCatalogName,
-        $script:MystiaReleaseManifestName,
+
+
         $script:MystiaReleaseChecksumsName
     )) {
         return Join-Path $StagingRoot $Name
@@ -133,117 +85,12 @@ function Assert-MystiaStagedMetadata {
     param(
         [Parameter(Mandatory = $true)][string]$DistRoot,
         [Parameter(Mandatory = $true)][string]$StagingRoot,
-        [Parameter(Mandatory = $true)][bool]$IncludeAndroid,
-        [Parameter(Mandatory = $true)][string]$ExpectedVersion,
-        [Parameter(Mandatory = $true)][string]$ExpectedTag,
-        [Parameter(Mandatory = $true)][string]$ExpectedChannel,
-        [Parameter(Mandatory = $true)][string]$ExpectedTargetCommitSha
+        [Parameter(Mandatory = $true)][bool]$IncludeAndroid
     )
 
-    $CatalogPath = Resolve-MystiaRequiredFile `
-        -Path (Join-Path $StagingRoot $script:MystiaReleaseCatalogName) `
-        -Label "staged update catalog"
-    $ManifestPath = Resolve-MystiaRequiredFile `
-        -Path (Join-Path $StagingRoot $script:MystiaReleaseManifestName) `
-        -Label "staged update manifest"
     $ChecksumsPath = Resolve-MystiaRequiredFile `
         -Path (Join-Path $StagingRoot $script:MystiaReleaseChecksumsName) `
         -Label "staged release checksum list"
-
-    try {
-        $Catalog = Get-Content -Raw -LiteralPath $CatalogPath |
-            ConvertFrom-Json -DateKind String -NoEnumerate
-        $Manifest = Get-Content -Raw -LiteralPath $ManifestPath |
-            ConvertFrom-Json -DateKind String -NoEnumerate
-    }
-    catch {
-        throw "Staged release metadata is not valid JSON: $($_.Exception.Message)"
-    }
-    if ($null -eq $Catalog -or
-        $Catalog -is [System.Array] -or
-        $null -eq $Catalog.PSObject.Properties["schemaVersion"] -or
-        $null -eq $Catalog.PSObject.Properties["generatedAtUtc"] -or
-        $null -eq $Catalog.PSObject.Properties["releases"] -or
-        $Catalog.repository -isnot [string] -or
-        $Catalog.ownerVersion -isnot [string] -or
-        $Catalog.ownerTag -isnot [string] -or
-        $Catalog.generatedAtUtc -isnot [string] -or
-        $Catalog.releases -isnot [System.Array]) {
-        throw "Staged update catalog has an invalid JSON shape."
-    }
-    $CatalogSchemaVersion = Get-MystiaJsonPositiveInt64 `
-        -Value $Catalog.schemaVersion `
-        -Label "Staged update catalog schemaVersion"
-    Assert-MystiaCanonicalUtcTimestamp `
-        -Value $Catalog.generatedAtUtc `
-        -Label "Staged update catalog generatedAtUtc"
-    foreach ($Entry in $Catalog.releases) {
-        Assert-MystiaCatalogEntryShape -Entry $Entry -Label "Staged update catalog release entry"
-    }
-    $OwnerEntries = @($Catalog.releases | Where-Object { $_.tag -ceq $ExpectedTag })
-    if ($CatalogSchemaVersion -ne 1 -or
-        $Catalog.repository -cne $Repo -or
-        $Catalog.ownerVersion -cne $ExpectedVersion -or
-        $Catalog.ownerTag -cne $ExpectedTag -or
-        $OwnerEntries.Count -ne 1 -or
-        $OwnerEntries[0].version -cne $ExpectedVersion -or
-        $OwnerEntries[0].channel -cne $ExpectedChannel) {
-        throw "Staged update catalog identity does not match the requested release."
-    }
-
-    if ($null -eq $Manifest -or
-        $Manifest -is [System.Array] -or
-        $null -eq $Manifest.PSObject.Properties["schemaVersion"] -or
-        $null -eq $Manifest.PSObject.Properties["packageSize"] -or
-        $null -eq $Manifest.PSObject.Properties["catalogSize"] -or
-        $Manifest.version -isnot [string] -or
-        $Manifest.tag -isnot [string] -or
-        $Manifest.channel -isnot [string] -or
-        $Manifest.targetCommitSha -isnot [string] -or
-        $Manifest.packageAsset -isnot [string] -or
-        $Manifest.packageSha256 -isnot [string] -or
-        $Manifest.catalogAsset -isnot [string] -or
-        $Manifest.catalogSha256 -isnot [string] -or
-        $Manifest.releaseUrl -isnot [string] -or
-        $Manifest.publishedAtUtc -isnot [string]) {
-        throw "Staged update manifest has an invalid JSON shape."
-    }
-    $ManifestSchemaVersion = Get-MystiaJsonPositiveInt64 `
-        -Value $Manifest.schemaVersion `
-        -Label "Staged update manifest schemaVersion"
-    $ManifestPackageSize = Get-MystiaJsonPositiveInt64 `
-        -Value $Manifest.packageSize `
-        -Label "Staged update manifest packageSize"
-    $ManifestCatalogSize = Get-MystiaJsonPositiveInt64 `
-        -Value $Manifest.catalogSize `
-        -Label "Staged update manifest catalogSize"
-    Assert-MystiaCanonicalUtcTimestamp `
-        -Value $Manifest.publishedAtUtc `
-        -Label "Staged update manifest publishedAtUtc"
-    if ($ManifestSchemaVersion -ne $script:MystiaUpdateManifestSchemaVersion -or
-        $Manifest.version -cne $ExpectedVersion -or
-        $Manifest.tag -cne $ExpectedTag -or
-        $Manifest.channel -cne $ExpectedChannel -or
-        $Manifest.targetCommitSha -cne $ExpectedTargetCommitSha -or
-        $Manifest.releaseUrl -cne "https://github.com/$Repo/releases/tag/$ExpectedTag" -or
-        $Manifest.publishedAtUtc -cne $Catalog.generatedAtUtc -or
-        $OwnerEntries[0].publishedAtUtc -cne $Manifest.publishedAtUtc) {
-        throw "Staged update manifest identity does not match the requested release."
-    }
-
-    $PackagePath = Resolve-MystiaRequiredFile `
-        -Path (Join-Path $DistRoot $script:MystiaReleasePackageName) `
-        -Label "Mod package"
-    $PackageItem = Get-Item -LiteralPath $PackagePath
-    $CatalogItem = Get-Item -LiteralPath $CatalogPath
-    if ([string]$Manifest.packageAsset -cne $script:MystiaReleasePackageName -or
-        [string]$Manifest.packageSha256 -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $PackagePath).Hash.ToLowerInvariant() -or
-        $ManifestPackageSize -ne $PackageItem.Length -or
-        [string]$Manifest.catalogAsset -cne $script:MystiaReleaseCatalogName -or
-        [string]$Manifest.catalogSha256 -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $CatalogPath).Hash.ToLowerInvariant() -or
-        $ManifestCatalogSize -ne $CatalogItem.Length) {
-        throw "Staged update manifest hashes or sizes do not match the release payload."
-    }
 
     $PayloadNames = @(Get-MystiaPayloadAssetNames -IncludeAndroid $IncludeAndroid)
     $Lines = @(
@@ -287,8 +134,7 @@ function Assert-MystiaStagedMetadata {
     }
 }
 
-# 元数据按清单、目录及校验和的固定集合提交；备份与新文件分开记账，失败按逆序回滚。
-# 这是带恢复逻辑的多文件更新，不是对并发读取者一次可见的原子目录切换。
+# 校验和文件经独占暂存、验证和备份后再替换；失败保全原件。
 function Commit-MystiaPreparedMetadata {
     param(
         [Parameter(Mandatory = $true)][string]$DistRoot,
@@ -300,8 +146,8 @@ function Commit-MystiaPreparedMetadata {
     $BackupRoot = Join-Path $TransactionRoot "backup"
     [void](New-Item -ItemType Directory -Path $BackupRoot)
     $Names = @(
-        $script:MystiaReleaseCatalogName,
-        $script:MystiaReleaseManifestName,
+
+
         $script:MystiaReleaseChecksumsName
     )
     foreach ($Name in $Names) {
@@ -441,11 +287,6 @@ try {
 
     Assert-MystiaMetadataDestinations -DistRoot $DistRoot
     Assert-NoMystiaMetadataTransactions -DistRoot $DistRoot
-    $Gh = Get-MystiaCommand -Name "gh" -InstallHint "Install GitHub CLI and authenticate before preparing release metadata."
-    $PublishedAtUtc = [DateTimeOffset]::UtcNow.ToString(
-        "yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
-        [System.Globalization.CultureInfo]::InvariantCulture
-    )
     $TransactionRoot = Join-Path `
         $DistRoot `
         ".release-metadata-$([Guid]::NewGuid().ToString('N'))"
@@ -456,40 +297,6 @@ try {
         if (($TransactionItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Release metadata transaction root must be a real directory: $TransactionRoot"
         }
-
-        $CatalogPath = Join-Path $StagingRoot $script:MystiaReleaseCatalogName
-        New-MystiaUpdateCatalog `
-            -Gh $Gh `
-            -Node $Node `
-            -OutputPath $CatalogPath `
-            -Version $Version `
-            -Channel $Channel `
-            -ResolvedTitle $Title `
-            -Notes $Notes.Text `
-            -PublishedAtUtc $PublishedAtUtc
-
-        $PackagePath = Join-Path $DistRoot $script:MystiaReleasePackageName
-        $CatalogPath = Resolve-MystiaRequiredFile -Path $CatalogPath -Label "staged update catalog"
-        $PackageItem = Get-Item -LiteralPath $PackagePath
-        $CatalogItem = Get-Item -LiteralPath $CatalogPath
-        $Manifest = [ordered]@{
-            schemaVersion = $script:MystiaUpdateManifestSchemaVersion
-            version = $Version
-            tag = $Tag
-            channel = $Channel
-            targetCommitSha = $TargetCommitSha
-            packageAsset = $script:MystiaReleasePackageName
-            packageSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $PackagePath).Hash.ToLowerInvariant()
-            packageSize = $PackageItem.Length
-            catalogAsset = $script:MystiaReleaseCatalogName
-            catalogSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $CatalogPath).Hash.ToLowerInvariant()
-            catalogSize = $CatalogItem.Length
-            releaseUrl = "https://github.com/$Repo/releases/tag/$Tag"
-            publishedAtUtc = $PublishedAtUtc
-        }
-        Write-MystiaUtf8WithoutBom `
-            -Path (Join-Path $StagingRoot $script:MystiaReleaseManifestName) `
-            -Content (($Manifest | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
 
         $PayloadNames = @(Get-MystiaPayloadAssetNames -IncludeAndroid $IncludeAndroid)
         $ChecksumLines = @(
@@ -512,11 +319,7 @@ try {
         Assert-MystiaStagedMetadata `
             -DistRoot $DistRoot `
             -StagingRoot $StagingRoot `
-            -IncludeAndroid $IncludeAndroid `
-            -ExpectedVersion $Version `
-            -ExpectedTag $Tag `
-            -ExpectedChannel $Channel `
-            -ExpectedTargetCommitSha $TargetCommitSha
+            -IncludeAndroid $IncludeAndroid
         Assert-MystiaMetadataDestinations -DistRoot $DistRoot
         Commit-MystiaPreparedMetadata `
             -DistRoot $DistRoot `

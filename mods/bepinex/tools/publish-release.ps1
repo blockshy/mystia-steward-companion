@@ -977,11 +977,7 @@ function Assert-MystiaPreviewTarget {
 function Assert-MystiaPreparedMetadata {
     param(
         [Parameter(Mandatory = $true)][string]$AssetRoot,
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$RemoteReleases,
         [Parameter(Mandatory = $true)][string]$Version,
-        [Parameter(Mandatory = $true)][string]$Channel,
-        [Parameter(Mandatory = $true)][string]$ResolvedTitle,
-        [Parameter(Mandatory = $true)][string]$Notes,
         [Parameter(Mandatory = $true)][string]$ExpectedTargetSha,
         [Parameter(Mandatory = $true)][bool]$IncludeAndroid
     )
@@ -992,190 +988,7 @@ function Assert-MystiaPreparedMetadata {
         -StandaloneZip (Join-Path $AssetRoot $script:MystiaReleaseCompanionName) -RepositoryRoot $RepoRoot `
         -ExpectedVersion $Version -ExpectedCommit $ExpectedTargetSha
 
-    $ManifestPath = Resolve-MystiaRequiredFile `
-        -Path (Join-Path $AssetRoot $script:MystiaReleaseManifestName) `
-        -Label "update manifest"
-    $CatalogPath = Resolve-MystiaRequiredFile `
-        -Path (Join-Path $AssetRoot $script:MystiaReleaseCatalogName) `
-        -Label "update catalog"
-    $Manifest = Get-Content -Raw -LiteralPath $ManifestPath |
-        ConvertFrom-Json -DateKind String -NoEnumerate
-    $Catalog = Get-Content -Raw -LiteralPath $CatalogPath |
-        ConvertFrom-Json -DateKind String -NoEnumerate
 
-    if ($null -eq $Manifest -or $Manifest -is [System.Array] -or
-        $null -eq $Catalog -or $Catalog -is [System.Array] -or
-        $null -eq $Manifest.PSObject.Properties["schemaVersion"] -or
-        $null -eq $Manifest.PSObject.Properties["packageSize"] -or
-        $null -eq $Manifest.PSObject.Properties["catalogSize"] -or
-        $null -eq $Manifest.PSObject.Properties["publishedAtUtc"] -or
-        $null -eq $Catalog.PSObject.Properties["schemaVersion"] -or
-        $null -eq $Catalog.PSObject.Properties["generatedAtUtc"] -or
-        $null -eq $Catalog.PSObject.Properties["releases"] -or
-        $Catalog.releases -isnot [System.Array]) {
-        throw "Prepared update metadata has an invalid JSON shape."
-    }
-    $ManifestSchemaVersion = Get-MystiaJsonPositiveInt64 `
-        -Value $Manifest.schemaVersion `
-        -Label "Update manifest schemaVersion"
-    $CatalogSchemaVersion = Get-MystiaJsonPositiveInt64 `
-        -Value $Catalog.schemaVersion `
-        -Label "Update catalog schemaVersion"
-    $ManifestPackageSize = Get-MystiaJsonPositiveInt64 `
-        -Value $Manifest.packageSize `
-        -Label "Update manifest packageSize"
-    $ManifestCatalogSize = Get-MystiaJsonPositiveInt64 `
-        -Value $Manifest.catalogSize `
-        -Label "Update manifest catalogSize"
-    Assert-MystiaCanonicalUtcTimestamp `
-        -Value $Manifest.publishedAtUtc `
-        -Label "Update manifest publishedAtUtc"
-    Assert-MystiaCanonicalUtcTimestamp `
-        -Value $Catalog.generatedAtUtc `
-        -Label "Update catalog generatedAtUtc"
-
-    if ($ManifestSchemaVersion -ne $script:MystiaUpdateManifestSchemaVersion -or
-        $Manifest.version -isnot [string] -or
-        $Manifest.tag -isnot [string] -or
-        $Manifest.channel -isnot [string] -or
-        $Manifest.targetCommitSha -isnot [string] -or
-        $Manifest.packageAsset -isnot [string] -or
-        $Manifest.packageSha256 -isnot [string] -or
-        $Manifest.catalogAsset -isnot [string] -or
-        $Manifest.catalogSha256 -isnot [string] -or
-        $Manifest.releaseUrl -isnot [string] -or
-        $Manifest.publishedAtUtc -isnot [string] -or
-        $Catalog.repository -isnot [string] -or
-        $Catalog.ownerVersion -isnot [string] -or
-        $Catalog.ownerTag -isnot [string] -or
-        $Catalog.generatedAtUtc -isnot [string]) {
-        throw "Prepared update metadata scalar fields have an invalid JSON type."
-    }
-
-    if ($Manifest.version -cne $Version -or
-        $Manifest.tag -cne $Tag -or
-        $Manifest.channel -cne $Channel -or
-        $Manifest.targetCommitSha -cne $ExpectedTargetSha -or
-        $Manifest.packageAsset -cne $script:MystiaReleasePackageName -or
-        $Manifest.catalogAsset -cne $script:MystiaReleaseCatalogName -or
-        $Manifest.releaseUrl -cne "https://github.com/$Repo/releases/tag/$Tag") {
-        throw "Prepared update-manifest.json does not match this release request."
-    }
-    if ($CatalogSchemaVersion -ne 1 -or
-        $Catalog.repository -cne $Repo -or
-        $Catalog.ownerVersion -cne $Version -or
-        $Catalog.ownerTag -cne $Tag -or
-        $Catalog.generatedAtUtc -cne $Manifest.publishedAtUtc) {
-        throw "Prepared update-catalog.json does not match this release request."
-    }
-
-    foreach ($Entry in $Catalog.releases) {
-        Assert-MystiaCatalogEntryShape -Entry $Entry -Label "Update catalog release entry"
-    }
-    $OwnerEntries = @($Catalog.releases | Where-Object { $_.tag -ceq $Tag })
-    if ($OwnerEntries.Count -ne 1) {
-        throw "Prepared update catalog must contain exactly one owner entry."
-    }
-    $OwnerEntry = $OwnerEntries[0]
-    if ([string]$OwnerEntry.version -cne $Version -or
-        [string]$OwnerEntry.tag -cne $Tag -or
-        [string]$OwnerEntry.title -cne $ResolvedTitle -or
-        [string]$OwnerEntry.channel -cne $Channel -or
-        [string]$OwnerEntry.publishedAtUtc -cne [string]$Manifest.publishedAtUtc -or
-        [string]$OwnerEntry.releaseUrl -cne "https://github.com/$Repo/releases/tag/$Tag" -or
-        [string]$OwnerEntry.notesMarkdown -cne $Notes) {
-        throw "Prepared update catalog owner entry does not match the publish request."
-    }
-
-    $CatalogHistory = [System.Collections.Generic.Dictionary[string, object]]::new(
-        [System.StringComparer]::Ordinal
-    )
-    foreach ($Entry in @($Catalog.releases)) {
-        $EntryTag = [string]$Entry.tag
-        if ($EntryTag -ceq $Tag) {
-            continue
-        }
-        if (-not $CatalogHistory.TryAdd($EntryTag, $Entry)) {
-            throw "Prepared update catalog contains a duplicate historical tag: $EntryTag"
-        }
-    }
-
-    $RemoteHistory = [System.Collections.Generic.Dictionary[string, object]]::new(
-        [System.StringComparer]::Ordinal
-    )
-    foreach ($Release in $RemoteReleases) {
-        Assert-MystiaJsonBoolean -Value $Release.draft -Label "Published Release draft"
-        Assert-MystiaJsonBoolean -Value $Release.prerelease -Label "Published Release prerelease"
-        if ($Release.draft) {
-            continue
-        }
-        $ReleaseTag = [string]$Release.tag_name
-        $Stable = $ReleaseTag -cmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
-        $Preview = $ReleaseTag -cmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-preview\.([1-9]\d*)$'
-        if (-not $Stable -and -not $Preview) {
-            continue
-        }
-        if (($null -ne $Release.name -and $Release.name -isnot [string]) -or
-            $Release.body -isnot [string] -or
-            $Release.published_at -isnot [string]) {
-            throw "Published canonical Release has invalid scalar JSON fields: $ReleaseTag"
-        }
-        if ($Release.prerelease -ne $Preview) {
-            throw "Published canonical Release channel mismatch: $ReleaseTag"
-        }
-        if (-not $RemoteHistory.TryAdd($ReleaseTag, $Release)) {
-            throw "GitHub returned a duplicate canonical Release tag: $ReleaseTag"
-        }
-    }
-
-    if ($RemoteHistory.Count -ne $CatalogHistory.Count) {
-        throw "Published Release history changed after update-catalog.json was prepared."
-    }
-    foreach ($ReleaseTag in $RemoteHistory.Keys) {
-        if (-not $CatalogHistory.ContainsKey($ReleaseTag)) {
-            throw "Published Release history contains an entry missing from update-catalog.json: $ReleaseTag"
-        }
-        $Release = $RemoteHistory[$ReleaseTag]
-        $Entry = $CatalogHistory[$ReleaseTag]
-        $ReleaseName = [string]$Release.name
-        $ExpectedTitle = if ([string]::IsNullOrWhiteSpace($ReleaseName)) { $ReleaseTag } else { $ReleaseName.Trim() }
-        $ExpectedChannel = if ($Release.prerelease) { "preview" } else { "stable" }
-        try {
-            $ExpectedPublishedAt = [DateTimeOffset]::Parse(
-                [string]$Release.published_at,
-                [System.Globalization.CultureInfo]::InvariantCulture,
-                [System.Globalization.DateTimeStyles]::AssumeUniversal
-            ).ToUniversalTime().ToString(
-                "yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
-                [System.Globalization.CultureInfo]::InvariantCulture
-            )
-        }
-        catch {
-            throw "Published Release has an invalid published_at value: $ReleaseTag"
-        }
-        if ([string]$Entry.version -cne $ReleaseTag.Substring(1) -or
-            [string]$Entry.title -cne $ExpectedTitle -or
-            [string]$Entry.channel -cne $ExpectedChannel -or
-            [string]$Entry.publishedAtUtc -cne $ExpectedPublishedAt -or
-            [string]$Entry.releaseUrl -cne "https://github.com/$Repo/releases/tag/$([System.Uri]::EscapeDataString($ReleaseTag))" -or
-            [string]$Entry.notesMarkdown -cne [string]$Release.body) {
-            throw "Published Release history no longer matches update-catalog.json: $ReleaseTag"
-        }
-    }
-
-    $PackagePath = Resolve-MystiaRequiredFile `
-        -Path (Join-Path $AssetRoot $script:MystiaReleasePackageName) `
-        -Label "Mod package"
-    $PackageItem = Get-Item -LiteralPath $PackagePath
-    $CatalogItem = Get-Item -LiteralPath $CatalogPath
-    $ActualPackageHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $PackagePath).Hash.ToLowerInvariant()
-    $ActualCatalogHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $CatalogPath).Hash.ToLowerInvariant()
-    if ([string]$Manifest.packageSha256 -cne $ActualPackageHash -or
-        $ManifestPackageSize -ne $PackageItem.Length -or
-        [string]$Manifest.catalogSha256 -cne $ActualCatalogHash -or
-        $ManifestCatalogSize -ne $CatalogItem.Length) {
-        throw "Prepared update manifest hashes or sizes do not match the release payload."
-    }
 }
 
 # 真实远端写入入口：依次创建精确标签、草稿、上传资产，再复核并发布。
@@ -1293,14 +1106,9 @@ function Invoke-MystiaReleasePublicationTransaction {
         Assert-MystiaOfficialTarget -Gh $Gh -ExpectedSha $ExpectedTargetSha
         Assert-MystiaImmutableReleasesEnabled -Gh $Gh
     }
-    $RemoteReleases = @(Get-MystiaRepositoryReleases -Gh $Gh)
     Assert-MystiaPreparedMetadata `
         -AssetRoot $AssetRoot `
-        -RemoteReleases $RemoteReleases `
         -Version $Version `
-        -Channel $Channel `
-        -ResolvedTitle $ResolvedTitle `
-        -Notes $Notes `
         -ExpectedTargetSha $ExpectedTargetSha `
         -IncludeAndroid $IncludeAndroid
     [void](Wait-MystiaRemoteReleaseState `
@@ -1484,30 +1292,11 @@ try {
     if ($OfficialRelease) {
         Assert-MystiaOfficialTarget -Gh $Gh -ExpectedSha $TargetCommitSha
     }
+    # 上传快照在最后一次身份检查后只校验一次。实际远端事务在发布前会再次核验摘要。
     Assert-MystiaRemoteReleaseIdentityAbsent -Gh $Gh -ReleaseTag $Tag
-    $RemoteReleases = @(Get-MystiaRepositoryReleases -Gh $Gh)
-    if ($null -ne (Get-MystiaReleaseByTag -Releases $RemoteReleases -ReleaseTag $Tag)) {
-        throw "Release appeared while preparing the upload snapshot: $Tag"
-    }
     Assert-MystiaPreparedMetadata `
         -AssetRoot $UploadRoot `
-        -RemoteReleases $RemoteReleases `
         -Version $Version `
-        -Channel $Channel `
-        -ResolvedTitle $Title `
-        -Notes $NotesSnapshot.Text `
-        -ExpectedTargetSha $TargetCommitSha `
-        -IncludeAndroid $IncludeAndroid
-
-    Assert-MystiaRemoteReleaseIdentityAbsent -Gh $Gh -ReleaseTag $Tag
-    $RemoteReleases = @(Get-MystiaRepositoryReleases -Gh $Gh)
-    Assert-MystiaPreparedMetadata `
-        -AssetRoot $UploadRoot `
-        -RemoteReleases $RemoteReleases `
-        -Version $Version `
-        -Channel $Channel `
-        -ResolvedTitle $Title `
-        -Notes $NotesSnapshot.Text `
         -ExpectedTargetSha $TargetCommitSha `
         -IncludeAndroid $IncludeAndroid
 

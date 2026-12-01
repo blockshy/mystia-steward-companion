@@ -131,14 +131,20 @@ public sealed class OrderCandidateCache
     /// 输入只用于纯计算匹配；结果必须已剥离原订单匹配编号，由选择器每次绑定当前订单。
     /// 与稀客和页面共享原有的32项/32MiB上限及最终投影淘汰等级，不建立独立无界缓存。
     /// </summary>
-    internal JsonObject NormalSelection(JsonObject input, Func<JsonObject> build) =>
-        (JsonObject)Get(Key("normal-selection", input), () =>
+    internal JsonObject NormalSelection(JsonObject input, bool includeAlternatives, double? budget, Func<JsonObject> build) =>
+        // 保留 normal-selection 前缀，使两种结果共用缓存计量与容量。硬预算只影响展示备选；
+        // 编码边界位于序列化的 JSON 前，主选键不会和带备选的键互相命中。
+        (JsonObject)Get(Key(includeAlternatives ? "normal-selection\ndisplay:" +
+            (budget?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none") : "normal-selection", input), () =>
         {
             var result = build(); var target = result["target"] as JsonObject;
-            if (result.Count != 2 || !result.ContainsKey("target") || !result.ContainsKey("message")
+            var hasAlternatives = result.ContainsKey("displayGroups");
+            if (result.Count != (hasAlternatives ? 4 : 2) || !result.ContainsKey("target") || !result.ContainsKey("message")
+                || (hasAlternatives && (!includeAlternatives || target == null || result["displayGroups"] is not JsonArray { Count: >= 1 and <= 3 }
+                    || result["displayPlans"] is not JsonArray { Count: >= 1 and <= OrderDisplayPlans.Limit }))
                 || (result["target"] != null && target == null)
                 || target?.ContainsKey("matchFoodId") == true || target?.ContainsKey("matchBeverageId") == true)
-                throw new InvalidOperationException("纯普客选择缓存只能保存已剥离原订单匹配编号的target和message。");
+                throw new InvalidOperationException("纯普客选择缓存只能保存去除订单身份的主选、说明及至多三组只读料理。");
             return result;
         });
 
@@ -152,15 +158,19 @@ public sealed class OrderCandidateCache
 
     /// <summary>
     /// 缓存只读页面的最终投影，避免命中候选后仍重复执行料理/酒水笛卡尔组合和排序。
-    /// 输入由查询组合根提供完整页面语义；缓存只允许三个展示字段，不能携带宿主输入版本、订单或执行许可。
+    /// 输入由查询组合根提供完整页面语义；仅显式的稀客完整方案查询可以增加有界展示分组。
+    /// 两类结果都不能携带宿主输入版本、现场订单或执行许可。
     /// 页面与候选、订单共用本实例的条目数及字节上限，不建立额外无界缓存。
     /// </summary>
     internal JsonObject Page(JsonObject input, Func<JsonObject> build) => (JsonObject)Get(Key("page", input), () =>
     {
         var result = build();
-        if (result.Count != 3 || !result.ContainsKey("kind") || result["recipes"] is not JsonArray
-            || result["beverages"] is not JsonArray)
-            throw new InvalidOperationException("纯页面缓存只能保存kind、recipes和beverages展示投影。");
+        var queryKind = RecommendationJson.Str(input["query"]?["kind"]);
+        var includePlans = RecommendationJson.Bool(input["query"]?["includeDisplayPlans"]) && queryKind == "rare";
+        if (result.Count != (includePlans ? 4 : 3) || RecommendationJson.Str(result["kind"]) != queryKind
+            || result["recipes"] is not JsonArray || result["beverages"] is not JsonArray
+            || includePlans && result["displayPlans"] is not JsonArray)
+            throw new InvalidOperationException("页面缓存只能保存当前查询请求的料理、酒水及完整方案展示字段。");
         return result;
     });
 

@@ -3,7 +3,7 @@ using System.Reflection;
 using MystiaStewardCompanion.Plugin;
 
 // 本宿主只启动自身的隔离子进程。所有 Steam 标记、API 参数与 token 都是明确的合成数据，
-// 既不读取游戏进程的私有环境，也不启动 Steam、游戏、管家或真实更新程序。
+// 既不读取游戏进程的私有环境，也不启动 Steam、游戏或管家。
 var checks = 0;
 void Check(bool condition, string message)
 {
@@ -54,8 +54,6 @@ var originalEnvironment = gameKeys.Concat(flags).ToDictionary(key => key, Enviro
 var start = CompanionProcessEnvironment.CreateStartInfo("fixture.exe", "fixture directory");
 Check(!start.UseShellExecute && !start.CreateNoWindow, "普通管家须继续直接启动且不改变窗口创建选项");
 Check(start.FileName == "fixture.exe" && start.WorkingDirectory == "fixture directory", "环境策略不得改写启动目标或工作目录");
-Check(CompanionProcessEnvironment.CreateStartInfo("updater.exe", "runner", createNoWindow: true).CreateNoWindow,
-    "独立更新器保留原有无控制台启动选项");
 foreach (var key in gameKeys) start.Environment[key.ToUpperInvariant()] = "synthetic-game";
 foreach (var key in flags) start.Environment[key.ToLowerInvariant()] = "0";
 start.Environment[preservedKey] = preservedValue;

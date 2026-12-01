@@ -24,7 +24,7 @@ void Check(bool condition, string message) { if (!condition) throw new InvalidOp
         Expression.Call(safe, parameter, Expression.Constant(rule)), parameter).Compile();
     // 本参照入口直接提供完整候选，最后一个私有物化适配器保持null；全量无剪枝与Top-K
     // 两侧仍消费相同完整矩阵，不能在适配签名时缩减参照范围或改用生产选优结果当期望。
-    var selected = search.Invoke(null, new object?[] { options, foods, drinks, limit, rule, policy, predicate, planning, prune, null })!;
+    var selected = search.Invoke(null, new object?[] { options, foods, drinks, limit, rule, true, predicate, planning, prune, null })!;
     var type = selected.GetType(); var work = type.GetProperty("Work")!.GetValue(selected)!;
     long Counter(string name) => (long)work.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(work)!;
     Check(Counter("Materialized") == 0, "选优阶段提前物化了 JSON");
@@ -132,7 +132,7 @@ JsonArray QualityPlans(JsonObject[] foods, JsonObject? sort = null) => Recommend
     ("foodCandidates", Array(foods)), ("beverageCandidates", Array(new[] { Drink(1, 0, 10) })), ("sortProfile", costProfile), ("sortContext", sort ?? new JsonObject())));
 Check(Num(QualityPlans(new[] { cheapNormal, expensivePerfect })[0]?["food"]?["recipe"]?["id"]) == 42, "原生较高档位未优先于成本偏好");
 Check(Num(QualityPlans(new[] { expensivePerfect, cheapPerfect })[0]?["food"]?["recipe"]?["id"]) == 43, "同原生档位没有继续尊重成本目标");
-Check(Num(QualityPlans(new[] { cheapNormal, expensivePerfect }, Object(("pinFavoriteRecipe", true), ("favoriteRecipeKeys", new JsonArray("41:"))))[0]?["food"]?["recipe"]?["id"]) == 41, "原生档位越过了收藏置顶");
+Check(Num(QualityPlans(new[] { cheapNormal, expensivePerfect }, Object(("pinFavoriteRecipe", true), ("favoriteRecipeKeys", new JsonArray("41:"))))[0]?["food"]?["recipe"]?["id"]) == 42, "已退役收藏字段不应影响有效方案排序");
 Check(Num(QualityPlans(new[] { cheapNormal, expensivePerfect }, Object(("missionRecipeFoodId", 41), ("missionRecipeId", 1041)))[0]?["food"]?["recipe"]?["id"]) == 41, "原生档位越过了已验证任务置顶");
 
 // 公共入口会保留 blocked 项：自定义置顶在硬阻断后已失效，不能借 Pin=0 的同组

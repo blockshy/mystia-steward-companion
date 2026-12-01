@@ -58,7 +58,7 @@ internal sealed partial class LocalApiServer
     }
 
     private static WorkerComponents WorkerComponentsFor(BusinessFrame frame) => new(frame.CatalogJson,
-        frame.ProfileJson, frame.FavoritesJson, frame.CustomRecipesJson);
+        frame.ProfileJson, frame.CustomRecipesJson);
 
     /// <summary>
     /// 这里只解析固定维度诊断，绝不把子进程的分配和GC计入游戏进程。调用者的阶段耗时仍

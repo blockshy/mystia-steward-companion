@@ -8,7 +8,6 @@ enum GamepadAction {
   right,
   confirm,
   back,
-  favorite,
   previousTab,
   nextTab,
   previousSubTab,
@@ -46,7 +45,6 @@ class GamepadInputController {
     button(0x0008, GamepadAction.right);
     button(0x1000, GamepadAction.confirm);
     button(0x2000, GamepadAction.back);
-    button(0x4000, GamepadAction.favorite);
     // Y 不再绑定已移除的专注视图；仍参与首次回中判断，防止持键跨焦点触发其它动作。
     button(0x0100, GamepadAction.previousTab);
     button(0x0200, GamepadAction.nextTab);

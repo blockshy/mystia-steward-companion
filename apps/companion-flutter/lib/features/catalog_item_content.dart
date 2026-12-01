@@ -86,6 +86,9 @@ MenuItemView catalogItemView(
           1;
   final mediaKey = food && unique ? menuRecipeMediaKey(model, entry) : null;
   final names = _catalogStrings(entry['ingredients']);
+  final stock = food
+      ? menuIngredientQuantities(model)
+      : const <String, Object?>{};
   var ingredients = names == null
       ? null
       : [for (final name in names) MenuIngredientView(name)];
@@ -101,10 +104,16 @@ MenuItemView catalogItemView(
           MenuIngredientView(
             ingredients[index].name,
             entityId: ids[index] as int,
+            stock: menuIngredientStock(stock, ids[index]),
           ),
       ];
     } else {
-      ingredients = menuRecipeIngredientImages(model, ingredients, mediaKey);
+      ingredients = menuRecipeIngredientImages(
+        model,
+        ingredients,
+        mediaKey,
+        stock,
+      );
     }
   }
   final price = _catalogNumber(entry['price']);

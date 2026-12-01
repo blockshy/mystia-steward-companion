@@ -5,7 +5,7 @@
     <UseAppHost>false</UseAppHost><CheckEolTargetFramework>false</CheckEolTargetFramework>
   </PropertyGroup>
   <ItemGroup>
-    <!-- 直接测试生产更新器的完整性校验；不加载游戏、BepInEx 或更新网络。 -->
-    <Compile Include="../../mods/bepinex/src/Updates/BusinessPackageManifest.cs" Link="BusinessPackageManifest.cs" />
+    <!-- 独立执行 C# 完整包校验，与 Node 发布工具共享正反例。 -->
+    <Compile Include="../../mods/bepinex/tools/package-validation/BusinessPackageManifest.cs" Link="BusinessPackageManifest.cs" />
   </ItemGroup>
 </Project>

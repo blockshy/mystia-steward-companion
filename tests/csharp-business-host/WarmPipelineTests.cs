@@ -53,8 +53,11 @@ internal static class WarmPipelineTests
             snapshot["normalBusiness"] = J.Object(("orders", new JsonArray()));
             snapshot["recommendationState"] = J.Clone(fixture["runtime"]);
             host.Publish(snapshot, catalog);
-            var expected = J.Obj(JsonNode.Parse(host.ProbeWarmPipeline(true)));
-            var actual = J.Obj(JsonNode.Parse(host.ProbeWarmPipeline(false)));
+            // 首次冷算与整棵旧结果的复制可能跨过整秒。自动化的 stepSeconds 属于本次观测事实；
+            // 比较两条路径的完整结果时固定同一单调时刻，仍逐字段验证八笔订单的耗时、状态和命令。
+            var comparisonTime = Environment.TickCount64;
+            var expected = J.Obj(JsonNode.Parse(host.ProbeWarmPipeline(true, comparisonTime)));
+            var actual = J.Obj(JsonNode.Parse(host.ProbeWarmPipeline(false, comparisonTime)));
             Check(expected["recommendations"]!.ToJsonString() == actual["recommendations"]!.ToJsonString(), "新旧整链推荐/当前目标不一致。");
             Check(J.Arr(actual["recommendations"]?["recommendations"]).Count == 8, "压力夹具未形成八种需求。");
             foreach (var field in expected.Where(field => field.Key != "gameUiTargets"))
@@ -167,14 +170,14 @@ namespace MystiaStewardCompanion.LocalApi
         }
 
         /// <summary>生产消费链与旧复制边界对照；只在隔离测试程序集内提供，不是产品替代实现。</summary>
-        internal string ProbeWarmPipeline(bool legacy)
+        internal string ProbeWarmPipeline(bool legacy, long? comparisonTime = null)
         {
             var frame = CaptureBusinessFrame();
             var result = EvaluateBusinessOrders(ref frame, out _, out _);
             if (!legacy)
             {
                 var normal = BusinessQueries.BindNormalTargetRows(result["normalExecutionTargets"], frame.Snapshot);
-                _ = AdvanceBusinessAutomation(frame, result, normal, BusinessNow);
+                _ = AdvanceBusinessAutomation(frame, result, normal, comparisonTime ?? BusinessNow);
                 var targets = PublishBusinessGameUi(frame, result, normal);
                 var publication = CreateBusinessPublication(frame, result, normal, targets, 0);
                 lock (_businessLock) { _businessFrame = _businessResultFrame = frame; _businessResult = publication; _businessError = null; }
@@ -185,7 +188,7 @@ namespace MystiaStewardCompanion.LocalApi
             var normalTargets = J.Object(("targets", result["normalExecutionTargets"]), ("isCurrent", true), ("pending", false), ("error", null));
             _ = _businessCoordinator.Advance(J.Object(("snapshot", frame.Snapshot), ("preferences", frame.Preferences),
                 ("recommendations", recommendations), ("normalExecutionTargets", normalTargets), ("data", frame.Data),
-                ("favorites", frame.Favorites), ("authority", BuildBusinessAutomationAuthority(frame))), BusinessNow);
+                ("authority", BuildBusinessAutomationAuthority(frame))), comparisonTime ?? BusinessNow);
             var slots = J.Object(("rare", null), ("normal", null));
             foreach (var kind in new[] { "rare", "normal" })
             {

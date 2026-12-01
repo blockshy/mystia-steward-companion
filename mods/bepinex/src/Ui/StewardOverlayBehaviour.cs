@@ -27,6 +27,11 @@ public sealed class StewardOverlayBehaviour : MonoBehaviour
         (_controller as StewardOverlayController)?.LateUpdate();
     }
 
+    private void OnApplicationFocus(bool focused)
+    {
+        if (!focused) (_controller as StewardOverlayController)?.OnFocusLost();
+    }
+
     private void OnDestroy()
     {
         (_controller as StewardOverlayController)?.Dispose();

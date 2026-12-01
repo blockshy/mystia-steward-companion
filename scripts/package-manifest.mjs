@@ -22,7 +22,7 @@ export const workerRequiredFiles = Object.freeze([
 ]);
 export const requiredFiles = Object.freeze([
   'MystiaStewardCompanion.BepInEx.dll', 'MystiaStewardCompanion.Contracts.dll',
-  'MystiaStewardCompanion.Business.dll', 'MystiaStewardCompanion.Worker.dll', 'mystia-steward-companion-updater.exe',
+  'MystiaStewardCompanion.Business.dll', 'MystiaStewardCompanion.Worker.dll',
   'companion/mystia-steward-companion.exe', 'companion/flutter_windows.dll',
   'companion/msvcp140.dll', 'companion/vcruntime140.dll', 'companion/vcruntime140_1.dll',
   'companion/data/app.so', 'companion/data/icudtl.dat', 'companion/data/flutter_assets/AssetManifest.bin',
@@ -85,7 +85,7 @@ function keys(value, expected, label) {
 function isManaged(relative) { return requiredFiles.includes(relative) || relative.startsWith('companion/') || relative.startsWith('worker/'); }
 function isPreserved(relative, prefixes) { return prefixes.some(prefix => relative === prefix || relative.startsWith(`${prefix}/`)); }
 
-/** JSON.parse 会静默覆盖重复字段；先按对象作用域检查 key，和 C#/serde 的拒绝语义一致。 */
+/** JSON.parse 会静默覆盖重复字段；先按对象作用域检查 key，和 C# 校验器的拒绝语义一致。 */
 function parseManifest(text) {
   const stack = [];
   for (let index = 0; index < text.length; index++) {
@@ -128,7 +128,7 @@ export function validatePackageRecords(tree, manifestText, { allowPreserved = fa
   const manifest = parseManifest(manifestText);
   keys(manifest, ['schemaVersion','product','version','sourceCommit','sourceDigest','toolchainSha256','businessProtocolVersion','clientProtocolVersion','files'], '包清单');
   requireValue(manifest.schemaVersion === 1 && manifest.product === 'mystia-steward-companion', '不支持的包规范或产品。');
-  requireValue(manifest.businessProtocolVersion === 1 && manifest.clientProtocolVersion === 2, '成套协议版本不一致。');
+  requireValue(manifest.businessProtocolVersion === 1 && manifest.clientProtocolVersion === 3, '成套协议版本不一致。');
   requireValue(typeof manifest.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(manifest.version), '无效产品版本。');
   requireValue(typeof manifest.sourceCommit === 'string' && /^[0-9a-f]{40}$/u.test(manifest.sourceCommit), '无效源码提交身份。');
   for (const key of ['sourceDigest','toolchainSha256']) requireValue(typeof manifest[key] === 'string' && /^[0-9a-f]{64}$/u.test(manifest[key]), `无效${key}。`);
@@ -157,14 +157,14 @@ export function repositoryMetadata(repository) {
   const git = args => { const r = spawnSync('git', ['-c', `safe.directory=${repository.replaceAll('\\','/')}`, ...args], {cwd:repository,encoding:'utf8',windowsHide:true}); if(r.status!==0)throw new Error(r.stderr);return r.stdout.trim(); };
   const names = git(['ls-files','-coz','--exclude-standard']).split('\0').filter(name =>
     (/^(apps\/(?:companion-flutter|companion-worker)|packages|modules|mods\/bepinex\/(?:src|tools)|native|scripts|assets)\//u.test(name)
-      || ['toolchain.lock.json','package.json','pnpm-lock.yaml','global.json','rust-toolchain.toml','.cargo/config.toml','Directory.Build.props','Directory.Build.targets','NOTICE','LICENSE','mods/bepinex/MystiaStewardCompanion.BepInEx.csproj','mods/bepinex/References/references.lock.json'].includes(name))
+      || ['toolchain.lock.json','package.json','pnpm-lock.yaml','global.json','rust-toolchain.toml','Directory.Build.props','Directory.Build.targets','NOTICE','LICENSE','mods/bepinex/MystiaStewardCompanion.BepInEx.csproj','mods/bepinex/References/references.lock.json'].includes(name))
     && existsSync(path.join(repository,name)));
   const source = [...new Set(names)].sort().map(name => {
     const file=path.join(repository,name); requireValue(lstatSync(file).isFile() && !lstatSync(file).isSymbolicLink(),'源身份不接受链接或非文件。');
     return `${sha256(readFileSync(file))}  ${name}`;
   }).join('\n');
   return { schemaVersion:1, product:'mystia-steward-companion', version:JSON.parse(readFileSync(path.join(repository,'package.json'),'utf8')).version,
-    sourceCommit:git(['rev-parse','HEAD']), sourceDigest:sha256(source), toolchainSha256:sha256(readFileSync(path.join(repository,'toolchain.lock.json'))), businessProtocolVersion:1, clientProtocolVersion:2 };
+    sourceCommit:git(['rev-parse','HEAD']), sourceDigest:sha256(source), toolchainSha256:sha256(readFileSync(path.join(repository,'toolchain.lock.json'))), businessProtocolVersion:1, clientProtocolVersion:3 };
 }
 export function createManifest(root, metadata) {
   const files = [...readPackageTree(root).values()].filter(file => file.path !== manifestName).sort((a,b)=>a.path.localeCompare(b.path,'en'));

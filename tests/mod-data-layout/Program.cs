@@ -49,18 +49,18 @@ try
     var token = "synthetic-\\-quote\"-equals=-hash#!";
     var legacyText = Cfg(token, "synthetic-external.log");
     Put(legacy.LegacyPluginConfigPath, legacyText);
-    Put(legacy.FavoritesPath, "{raw preserved, deliberately not valid JSON}");
+    Put(Path.Combine(legacy.Root, "favorites.json"), "{raw preserved, deliberately not valid JSON}");
     Put(legacy.CustomRecipesPath, "{\"version\":1,\"enabled\":true,\"recipes\":[]}");
     Put(legacy.CustomRecipesPath + ".v1.backup", "original v1 bytes");
     Put(legacy.DeviceAuthorityPath, "{\"schemaVersion\":1}");
     Put(legacy.GameFocusOverlayPath, "{\"version\":1}");
     Put(legacy.GameFocusOverlayPath + ".v1.bak", "original overlay bytes");
     Put(legacy.AggregateLogPath, "not a migration source");
-    Put(Path.Combine(legacy.UpdatesRoot, "update-state.json"), "not a migration source");
+    Put(Path.Combine(legacy.Root, "updates", "update-state.json"), "not a migration source");
     Ready(legacy);
     Check(File.ReadAllText(legacy.LegacyPluginConfigPath) == legacyText, "旧 CFG 原件未修改");
-    Check(File.ReadAllText(legacy.FavoritesPath) == "{raw preserved, deliberately not valid JSON}", "布局不解释或升级业务 JSON");
-    Check(State(legacy)["files"]!.AsArray().Count == 7, "只备份固定白名单的现有文件");
+    Check(!File.Exists(Path.Combine(legacy.Root, "favorites.json")), "已退役的收藏直接丢弃");
+    Check(State(legacy)["files"]!.AsArray().Count == 6, "只备份固定白名单的现有文件");
     Check(!File.Exists(Path.Combine(Backup(legacy), "aggregate-mod.log")), "不收集聚合日志");
     foreach (var item in State(legacy)["files"]!.AsArray())
     {
@@ -78,6 +78,40 @@ try
     Ready(legacy);
     Check(Bind(legacy).LocalApiToken.Value == "synthetic-new-authoritative-token", "完成后新配置权威不被旧 CFG 覆盖");
     Check(Bind(legacy).AggregateModLogPath.Value == "", "完成后手工外部日志路径也被收敛");
+
+    // 重建上版已经录入收藏的 prepared 事务。必须先按原清单完整复核，再迁移和清理。
+    var preparedLegacy = Area("retired-favorites-prepared");
+    Put(preparedLegacy.LegacyPluginConfigPath, Cfg());
+    Put(preparedLegacy.CustomRecipesPath, "exact custom recipe bytes");
+    Reject(() => Ready(preparedLegacy, point =>
+    {
+        if (point == "after-prepared") throw new IOException("中断在历史事务准备之后");
+    }), "保留已准备状态");
+    var previousState = State(preparedLegacy);
+    var backup = Backup(preparedLegacy);
+    var oldContent = Encoding.UTF8.GetBytes("historical favorites");
+    var oldName = "favorites.json";
+    File.WriteAllBytes(Path.Combine(backup, oldName), oldContent);
+    File.WriteAllBytes(Path.Combine(preparedLegacy.Root, oldName), oldContent);
+    previousState["files"]!.AsArray().Add(new JsonObject
+    {
+        ["key"] = oldName, ["length"] = oldContent.Length,
+        ["sha256"] = Convert.ToHexString(SHA256.HashData(oldContent)).ToLowerInvariant(),
+    });
+    Put(preparedLegacy.LayoutStatePath, previousState.ToJsonString());
+    Put(Path.Combine(backup, "manifest.json"), previousState.ToJsonString());
+    var interruptedWrite = Path.Combine(preparedLegacy.Root, ".favorites.json." + Guid.NewGuid().ToString("N") + ".tmp");
+    var userFile = Path.Combine(preparedLegacy.Root, ".favorites.json.my-archive.tmp");
+    var interruptedBackup = Path.Combine(preparedLegacy.MigrationBackupRoot, ".layout-v1-" + Guid.NewGuid().ToString("N") + ".pending", oldName);
+    Put(interruptedWrite, "unfinished"); Put(interruptedBackup, "unfinished backup"); Put(userFile, "private archive");
+    Ready(preparedLegacy);
+    Check(State(preparedLegacy)["status"]!.GetValue<string>() == "complete", "先恢复原事务再清除旧数据");
+    Check(!File.Exists(Path.Combine(backup, oldName)) && !File.Exists(Path.Combine(preparedLegacy.Root, oldName))
+        && !File.Exists(interruptedWrite) && !File.Exists(interruptedBackup), "清理活动、两个备份状态及已中断的原子写入");
+    Check(!File.ReadAllText(preparedLegacy.LayoutStatePath).Contains(oldName)
+        && !File.ReadAllText(Path.Combine(backup, "manifest.json")).Contains(oldName), "活动和归档清单都不再引用收藏");
+    Check(File.ReadAllText(preparedLegacy.CustomRecipesPath) == "exact custom recipe bytes"
+        && File.ReadAllText(userFile) == "private archive", "保留自定义配方和类似名字的用户归档");
 
     // 覆盖发布前与发布后的四个持久化边界；自定义日志使新旧 CFG 字节确实不同。
     foreach (var boundary in new[] { "after-prepared", "before-config-publish", "after-config-publish", "before-complete" })
@@ -139,7 +173,7 @@ try
             case "source": Put(p.LegacyPluginConfigPath, Cfg("synthetic-changed-token")); break;
             case "target": Put(p.PluginConfigPath, Cfg("synthetic-conflicting-token")); break;
             case "backup": Put(Path.Combine(Backup(p), "legacy-plugin.cfg"), "damaged"); break;
-            case "new-json": Put(p.FavoritesPath, "new external file"); break;
+            case "new-json": Put(p.DeviceAuthorityPath, "new external file"); break;
             case "manifest": Put(Path.Combine(Backup(p), "manifest.json"), "{}"); break;
         }
         Reject(() => Ready(p), "恢复拒绝外部变化或坏备份：" + change);

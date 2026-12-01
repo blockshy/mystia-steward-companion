@@ -7,6 +7,30 @@ namespace MystiaStewardCompanion.Business.Domain.Orders;
 
 public static partial class OrderRecommendationService
 {
+    /// <summary>
+    /// 手动选择的稀客与双点单没有现场订单身份。仅将能备齐库存、满足两项点单的候选送入经营的
+    /// 同一有界选择器（标准窗口 24 种做法 × 16 款酒水）。不附加特殊挑战、任务置顶或现场预算。
+    /// 求解器在一次遍历内按完整评价和用户偏好建立分组，只返回只读配对，绝不生成执行目标。
+    /// </summary>
+    internal static JsonArray BuildManualRarePlans(JsonObject customer, JsonObject demand, JsonObject context,
+        JsonArray foods, JsonArray beverages, JsonNode? profile)
+    {
+        var usableFoods = Objects(foods).Where(f => Bool(f["meetsRequiredFood"]) && OrderDisplayStock.HasFood(f, context)).ToArray();
+        var usableDrinks = Objects(beverages).Where(b => Bool(b["meetsRequiredBeverage"])
+            && OrderDisplayStock.HasBeverage(context, Field(b, "beverage", "id"))).ToArray();
+        var sort = new JsonObject();
+        var rule = SpecialBusinessRules.EmptyRule();
+        rule["requiresBaseOrderMatch"] = true;
+        var boundedFoods = ExecutionCandidates(usableFoods, usableDrinks, true, null, "", sort, null);
+        var boundedDrinks = ExecutionCandidates(usableDrinks, usableFoods, false, null, "", sort, null);
+        var options = Object(("customer", customer), ("requiredFoodTag", demand["requiredFoodTag"]),
+            ("requiredBeverageTag", demand["requiredBeverageTag"]), ("context", context), ("sortProfile", profile));
+        var selection = RecommendationEngine.SelectRareOrderPlanValues(options, boundedFoods, boundedDrinks, 1,
+            rule, allowed: plan => SafePlanValue(plan, rule));
+        // 与现场订单共享发布顺序和固定菜酒分组，不为展示重新选择酒水或再枚举候选。
+        return selection.Display?.Plans ?? new JsonArray();
+    }
+
     /// <summary>供独立推荐页面复用订单料理行选择，所有预算和排序规则与订单服务一致。</summary>
     public static JsonArray DeriveRecipeRowsFromCandidates(JsonArray foods, JsonArray beverages, JsonObject options) => Array(DeriveRows(Objects(foods).ToArray(), Objects(beverages).ToArray(), true, options["budget"], Str(options["budgetPolicy"]), Obj(options["sortContext"]), options["sortProfile"], Num(options["limit"], double.PositiveInfinity), Num(options["variantLimitPerBase"], double.PositiveInfinity)));
     /// <summary>供独立推荐页面复用订单酒水行选择，不引入另一套客户端排序。</summary>
@@ -15,7 +39,7 @@ public static partial class OrderRecommendationService
     private static JsonObject[] DeriveRows(JsonObject[] candidates, JsonObject[] others, bool food, JsonNode? budget, string policy, JsonObject context, JsonNode? profile, double limit, double variants, Func<JsonObject, JsonObject>? materializeFood = null)
     {
         limit = RowLimit(limit); variants = RowLimit(variants); if (limit <= 0 || variants <= 0) return System.Array.Empty<JsonObject>();
-        var sort = Obj(Clone(context)); sort[food ? "pinFavoriteBeverage" : "pinFavoriteRecipe"] = false;
+        var sort = context;
         var canPair = PairEligibility(others, food, budget, policy);
         var display = candidates.Where(c => NormalTargetSelector.NoHardFailures(c) && canPair(c)
             && (Bool(c[food ? "meetsRequiredFood" : "meetsRequiredBeverage"]) || Count(c, food ? "matchedPositiveTags" : "matchedTags") > 0 || food && Bool(c["customRecipe"]) || PinRank(c, sort, food) > 0)).ToArray();

@@ -14,7 +14,6 @@ import '../features/service_focus.dart';
 import '../features/recommendations.dart';
 import '../features/tools.dart';
 import '../features/settings.dart';
-import '../features/update_notice.dart';
 import '../features/resource_management.dart';
 import '../ui/game_media_scope.dart';
 import '../ui/components.dart';
@@ -158,7 +157,7 @@ class _WorkbenchShellState extends State<WorkbenchShell>
   static const descriptions = [
     '掌握经营状态与实时供给',
     '查看订单方案与执行进度',
-    '查找搭配、管理收藏与配方',
+    '查找搭配、管理自定义配方',
     '任务、邀请、库存、自动化与游戏界面辅助',
     '连接设备与调整工作台',
     '浏览料理、酒水与游戏图像资源',
@@ -303,9 +302,6 @@ class _WorkbenchShellState extends State<WorkbenchShell>
         break;
       case 'activate':
         Actions.maybeInvoke(target, const ActivateIntent());
-        break;
-      case 'favorite':
-        Actions.maybeInvoke(target, const FavoriteIntent());
         break;
       case 'back':
         if (Navigator.of(context).canPop()) {
@@ -578,6 +574,8 @@ class _WorkbenchShellState extends State<WorkbenchShell>
 
   /// 短状态固定在标题右侧，完整说明可点开查看；等待结束时保留相同页头高度，
   /// 防止正文上下跳动。Forui 按钮保留键盘、触屏和读屏操作，不只依赖鼠标悬停。
+  final _pageHeaderAnchor = GlobalKey(debugLabel: 'page-activity-anchor');
+
   Widget _pageHeader({bool compact = false, bool hideTitle = false}) => Padding(
     padding: EdgeInsets.symmetric(
       vertical: compact ? 0 : (widget.model.desktop ? 18 : 8),
@@ -585,6 +583,7 @@ class _WorkbenchShellState extends State<WorkbenchShell>
     child: ConstrainedBox(
       constraints: BoxConstraints(minHeight: stewardControlHeight(context)),
       child: Row(
+        key: _pageHeaderAnchor,
         children: [
           Expanded(
             flex: index == 1 ? 3 : 1,
@@ -625,7 +624,7 @@ class _WorkbenchShellState extends State<WorkbenchShell>
               ),
             ),
           ),
-          Flexible(
+          Expanded(
             child: ValueListenableBuilder<PageActivity?>(
               valueListenable: pageActivities[index],
               builder: (context, activity, _) => activity == null
@@ -635,6 +634,8 @@ class _WorkbenchShellState extends State<WorkbenchShell>
                       child: Padding(
                         padding: const EdgeInsets.only(left: 12),
                         child: FTooltip(
+                          tipAnchor: Alignment.topRight,
+                          childAnchor: Alignment.bottomRight,
                           tipBuilder: (context, _) =>
                               Text('${activity.message}\n点击查看完整提示'),
                           child: Semantics(
@@ -725,73 +726,109 @@ class _WorkbenchShellState extends State<WorkbenchShell>
                     ),
             ),
           ),
-          UpdateNoticeButton(widget.model, onOpenUpdates: _openUpdates),
         ],
       ),
     ),
   );
 
-  /// 外部提醒只请求切换设置页签，不通过重建整页丢弃连接表单的未保存草稿。
-  void _openUpdates() {
-    if (_resourcesBlocked) return;
-    setState(() {
-      requestedSettingsTab = 'updates';
-      settingsNavigationRevision++;
-    });
-    _select(4);
-  }
-
-  /// 对话框只读当前通道，不缓存点击前的错误文本。后台恢复后立即更新内容，
-  /// 且没有可执行回调，不能借查看提示绕过业务页的重试、人工确认和权限检查。
+  /// 按页头在根浮层中的真实坐标定位，窗口缩放和软键盘占位后重新夹入安全区域。
+  /// 整个面板可滚动，错误消失时仍保留关闭入口；只读当前页面的状态通道。
   Future<void> _showPageActivity(PageActivityChannel channel) =>
-      showFDialog<void>(
+      showGeneralDialog<void>(
         context: context,
-        builder: (context, style, animation) => FDialog(
-          animation: widget.model.reduceMotion ? null : animation,
-          semanticsLabel: '页面提示',
-          builder: (context, _) => ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(context).height * .75,
-              maxWidth: 560,
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text('页面提示', style: StewardText.sectionTitle),
-                  const SizedBox(height: 12),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      child: ValueListenableBuilder<PageActivity?>(
-                        valueListenable: channel,
-                        builder: (context, activity, _) => Text(
-                          activity == null
-                              ? '当前没有待处理的页面提示。'
-                              : activity.details?.trim().isNotEmpty == true
-                              ? activity.details!
-                              : activity.message,
-                          key: const ValueKey(
-                            'workbench-page-activity-details',
+        barrierDismissible: true,
+        barrierLabel: '关闭页面提示',
+        barrierColor: const Color(0x00000000),
+        transitionDuration: Duration.zero,
+        pageBuilder: (context, _, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            final media = MediaQuery.of(context);
+            final box =
+                _pageHeaderAnchor.currentContext?.findRenderObject()
+                    as RenderBox?;
+            final end = box != null && box.attached && box.hasSize
+                ? box.localToGlobal(box.size.bottomRight(Offset.zero))
+                : Offset(constraints.maxWidth - 16, media.padding.top + 44);
+            final left = media.padding.left + 8;
+            final right = end.dx.clamp(
+              left,
+              constraints.maxWidth - media.padding.right,
+            );
+            final bottom =
+                constraints.maxHeight -
+                media.viewInsets.bottom -
+                media.padding.bottom;
+            final top = (end.dy + 2).clamp(
+              media.padding.top,
+              bottom.clamp(media.padding.top, double.infinity),
+            );
+            return Stack(
+              children: [
+                Positioned(
+                  right: constraints.maxWidth - right,
+                  top: top,
+                  width: (right - left).clamp(0.0, 480.0),
+                  child: Semantics(
+                    scopesRoute: true,
+                    explicitChildNodes: true,
+                    namesRoute: true,
+                    label: '页面提示',
+                    child: Container(
+                      key: const ValueKey('workbench-page-activity-panel'),
+                      constraints: BoxConstraints(
+                        maxHeight: (bottom - top).clamp(0.0, 420.0),
+                      ),
+                      decoration: BoxDecoration(
+                        color: context.theme.colors.background,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: context.theme.colors.border),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Row(
+                              children: [
+                                const Expanded(
+                                  child: Text(
+                                    '页面提示',
+                                    style: StewardText.sectionTitle,
+                                  ),
+                                ),
+                                StewardButton(
+                                  '关闭',
+                                  onPressed: () => Navigator.pop(context),
+                                ),
+                              ],
+                            ),
                           ),
-                          style: StewardText.body,
-                        ),
+                          Flexible(
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                              child: ValueListenableBuilder<PageActivity?>(
+                                valueListenable: channel,
+                                builder: (context, activity, _) => Text(
+                                  activity?.details?.trim().isNotEmpty == true
+                                      ? activity!.details!
+                                      : activity?.message ?? '当前没有待处理的页面提示。',
+                                  key: const ValueKey(
+                                    'workbench-page-activity-details',
+                                  ),
+                                  style: StewardText.body,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: StewardButton(
-                      '关闭',
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+                ),
+              ],
+            );
+          },
         ),
       );
 

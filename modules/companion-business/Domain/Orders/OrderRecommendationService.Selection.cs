@@ -144,19 +144,18 @@ public static partial class OrderRecommendationService
         if (policy == "block" && !Bool(Obj(budget)["willPayMoney"], true)) return new[] { "稀客当前不会付款。" };
         return BudgetBlocks(budget, policy) ? new[] { "没有可搭配且不超预算的料理/酒水组合。" } : System.Array.Empty<string>();
     }
-    private static bool Favorite(JsonObject candidate, JsonObject sort, bool food) => food ? Strings(sort["favoriteRecipeKeys"]).Contains(RecipeKey(candidate)) : Numbers(sort["favoriteBeverageIds"]).Contains(Field(candidate, "beverage", "id"));
-    private static (JsonObject Food, JsonObject Beverage)? MissionPair(JsonObject[] foods, JsonObject[] beverages, JsonNode? budget, string policy, JsonObject sort, JsonObject primary)
+    private static (JsonObject Food, JsonObject Beverage)? MissionPair(JsonObject[] foods, JsonObject[] beverages, JsonNode? budget, string policy, JsonObject sort)
     {
         foreach (var f in foods)
         {
-            if (!RecommendationEngine.IsMissionRecipeFoodCandidate(f, sort) || !NormalTargetSelector.NoHardFailures(f) || Bool(primary["requireRecipeFavorite"]) && !Favorite(f, sort, true)) continue;
+            if (!RecommendationEngine.IsMissionRecipeFoodCandidate(f, sort) || !NormalTargetSelector.NoHardFailures(f)) continue;
             foreach (var b in beverages)
-                if (NormalTargetSelector.NoHardFailures(b) && Bool(b["meetsRequiredBeverage"]) && (!Bool(primary["requireBeverageFavorite"]) || Favorite(b, sort, false)) && CanPair(f, new[] { b }, true, budget, policy)) return (f, b);
+                if (NormalTargetSelector.NoHardFailures(b) && Bool(b["meetsRequiredBeverage"]) && CanPair(f, new[] { b }, true, budget, policy)) return (f, b);
         }
         return null;
     }
     /// <summary>
-    /// 在配对资格过滤后构造有界执行候选集；特殊评价扩大搜索窗口，钉选与收藏在截断前提升。
+    /// 在配对资格过滤后构造有界执行候选集；特殊评价扩大搜索窗口，钉选在截断前提升。
     /// 任务候选仅在本身合格时补入首位，避免普通截断丢失任务目标，也不绕过资源约束。
     /// </summary>
     private static JsonObject[] ExecutionCandidates(JsonObject[] candidates, JsonObject[] other, bool food, JsonNode? budget, string policy, JsonObject sort, JsonObject? mission)
@@ -165,7 +164,7 @@ public static partial class OrderRecommendationService
         var eligible = candidates.Where(x => NormalTargetSelector.NoHardFailures(x) && canPair(x)).ToArray();
         var expanded = Bool(sort["specialPreferDamageLevel"]) || Bool(sort["specialPreferYuyukoPositiveSpell"]) || sort["specialYuyukoProgressEvaluationMode"] != null;
         var limit = expanded ? food ? 96 : 48 : food ? 24 : 16;
-        var ranked = eligible.Select((x, i) => (Candidate: x, Index: i, Rank: Math.Max(PinRank(x, sort, food), Favorite(x, sort, food) ? 1 : 0))).Where(x => x.Rank > 0).OrderByDescending(x => x.Rank).ThenBy(x => x.Index).Select(x => x.Candidate);
+        var ranked = eligible.Select((x, i) => (Candidate: x, Index: i, Rank: PinRank(x, sort, food))).Where(x => x.Rank > 0).OrderByDescending(x => x.Rank).ThenBy(x => x.Index).Select(x => x.Candidate);
         var selected = ranked.Concat(eligible).Distinct().Take(limit).ToArray();
         return mission != null && eligible.Contains(mission) && !selected.Contains(mission) ? new[] { mission }.Concat(selected).Take(limit).ToArray() : selected;
     }
@@ -186,7 +185,6 @@ public static partial class OrderRecommendationService
         if (sort["specialYuyukoProgressEvaluationMode"] != null) rank = Math.Max(rank, YuyukoRank(c, sort, food, Str(sort["specialYuyukoProgressEvaluationMode"])));
         if (food && Bool(c["customRecipePinned"])) rank = Math.Max(rank, 40);
         var special = SpecialRank(c, sort, food); if (special > 0) rank = Math.Max(rank, (food ? 30 : 20) + special);
-        if (Bool(sort[food ? "pinFavoriteRecipe" : "pinFavoriteBeverage"]) && Favorite(c, sort, food)) rank = Math.Max(rank, food ? 20 : 10);
         return rank;
     }
     private static double YuyukoRank(JsonObject c, JsonObject sort, bool food, string mode)

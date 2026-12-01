@@ -14,7 +14,7 @@ public static partial class RecommendationEngine
         expanded["beverageCandidates"] = Array(Objects(BuildRareBeverageCandidates(data, demand, context)).Take(40));
         return BuildRareOrderPlansFromCandidates(expanded);
     }
-    /// <summary>组合预先筛选的候选，允许上层统一注入收藏、自定义料理和任务候选。</summary>
+    /// <summary>组合预先筛选的候选，允许上层统一注入自定义料理和任务候选。</summary>
     public static JsonArray BuildRareOrderPlansFromCandidates(JsonObject options)
     {
         var demand = Demand(options); var context = Obj(options["context"]);

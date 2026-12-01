@@ -3,9 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart' as material;
 import 'package:mystia_steward_companion/app/workbench_model.dart';
-import 'package:mystia_steward_companion/features/favorites_selection.dart';
 import 'package:mystia_steward_companion/features/service_context_content.dart';
-import 'package:mystia_steward_companion/features/service_favorites.dart';
 import 'package:mystia_steward_companion/features/service_order_content.dart';
 import 'package:mystia_steward_companion/features/tools.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
@@ -15,107 +13,6 @@ import 'support/fixture_model.dart';
 import 'support/text_geometry.dart';
 
 void main() {
-  final food = <String, Object?>{
-    'recipe': {'id': 11, 'recipeId': 999, 'name': '测试料理'},
-    'extraIngredients': [
-      {'id': 3},
-      {'id': 2},
-      {'id': 3},
-    ],
-  };
-  test('收藏使用目录id和main规范加料集合，不修改真实制作序列', () {
-    final favorites = <String, Object?>{
-      'recipes': [
-        {
-          'id': 'exact',
-          'customerId': 7,
-          'foodTag': '鲜',
-          'recipeId': 11,
-          'extraIngredientIds': [2, 3],
-        },
-        {
-          'id': 'other-tag',
-          'customerId': 7,
-          'foodTag': '肉',
-          'recipeId': 11,
-          'extraIngredientIds': [2, 3],
-        },
-      ],
-    };
-    expect(
-      recommendationFavorite(
-        favorites,
-        food,
-        food: true,
-        customerId: 7,
-        tag: '鲜',
-      ),
-      (known: true, id: 'exact'),
-    );
-    expect(
-      recommendationFavorite(
-        favorites,
-        food,
-        food: true,
-        customerId: 8,
-        tag: '鲜',
-      ),
-      (known: true, id: null),
-    );
-    expect(
-      records(food['extraIngredients']).map((item) => item['id']).toList(),
-      [3, 2, 3],
-    );
-  });
-  test('未读取、损坏与歧义收藏不当作未收藏', () {
-    expect(
-      recommendationFavorite(
-        {},
-        food,
-        food: true,
-        customerId: 7,
-        tag: '鲜',
-      ).known,
-      isFalse,
-    );
-    expect(
-      recommendationFavorite(
-        {'recipes': []},
-        {
-          ...food,
-          'extraIngredients': [
-            {'id': -1},
-          ],
-        },
-        food: true,
-        customerId: 7,
-        tag: '鲜',
-      ).known,
-      isFalse,
-    );
-    final duplicate = {
-      'id': 'a',
-      'customerId': 7,
-      'foodTag': '鲜',
-      'recipeId': 11,
-      'extraIngredientIds': [3, 2],
-    };
-    expect(
-      recommendationFavorite(
-        {
-          'recipes': [
-            duplicate,
-            {...duplicate, 'id': 'b'},
-          ],
-        },
-        food,
-        food: true,
-        customerId: 7,
-        tag: '鲜',
-      ).known,
-      isFalse,
-    );
-  });
   test('任务筛选只消费宿主状态，未知不会根据计数冒充可完成', () {
     expect(missionMatchesStatus({'status': 'fulfilled'}, 'fulfilled'), isTrue);
     expect(missionMatchesStatus({'status': 'tracking'}, 'fulfilled'), isFalse);
@@ -255,61 +152,6 @@ void main() {
       });
     }
   }
-
-  testWidgets('经营收藏直接保存正在看的精确组合，取消使用持久化记录ID', (tester) async {
-    final model = FixtureModel(desktop: false, orderCount: 0);
-    addTearDown(model.dispose);
-    final item = <String, Object?>{
-      'customer': {'id': 7, 'name': '测试稀客'},
-      'order': {
-        'traceId': 'R-1',
-        'orderLifecycleSequence': 1,
-        'foodTag': '鲜',
-        'beverageTag': '直饮',
-      },
-    };
-    final plan = <String, Object?>{
-      'food': food,
-      'beverage': {
-        'beverage': {'id': 5, 'name': '测试酒水'},
-      },
-    };
-    item['executionPlans'] = [plan];
-    model.business['recommendations'] = {
-      'recommendations': [item],
-    };
-    model.resources['/favorites'] = {'recipes': [], 'beverages': []};
-    await mount(tester, model, () => ServiceFavoriteActions(model, item, plan));
-    await tester.tap(find.text('收藏料理'));
-    await tester.pumpAndSettle();
-    expect(model.writes.single.$1, '/favorites/add-recipe');
-    expect(model.writes.single.$2, {
-      'customerId': '7',
-      'customerName': '测试稀客',
-      'foodTag': '鲜',
-      'recipeId': '11',
-      'extraIngredientIds': '2,3',
-    });
-    model.resources['/favorites'] = {
-      'recipes': [
-        {
-          'id': 'stored-1',
-          'customerId': 7,
-          'foodTag': '鲜',
-          'recipeId': 11,
-          'extraIngredientIds': [3, 2],
-        },
-      ],
-      'beverages': [],
-    };
-    model.publish();
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('取消收藏料理'));
-    await tester.pumpAndSettle();
-    expect(model.writes.last.$1, '/favorites/remove-recipe');
-    expect(model.writes.last.$2, {'id': 'stored-1'});
-    expect(tester.takeException(), isNull);
-  });
 
   testWidgets('任务单层状态默认合并双来源，筛选切换订阅并保留名称搜索', (tester) async {
     final model = FixtureModel(desktop: false, orderCount: 0);
@@ -467,73 +309,6 @@ void main() {
         expect(model.writes, isEmpty);
       });
     }
-  }
-
-  for (final change in [
-    'authority',
-    'generation',
-    'plan',
-    'favorites',
-    'removed',
-  ]) {
-    testWidgets('经营收藏旧回调在 $change 变化后不发出写入', (tester) async {
-      final model = FixtureModel(orderCount: 0);
-      addTearDown(model.dispose);
-      final plan = <String, Object?>{'food': food};
-      final item = <String, Object?>{
-        'customer': {'id': 7, 'name': '测试稀客'},
-        'order': {
-          'traceId': 'R-1',
-          'orderLifecycleSequence': 1,
-          'foodTag': '鲜',
-        },
-        'executionPlans': [plan],
-      };
-      model.business['recommendations'] = {
-        'recommendations': [item],
-      };
-      model.resources['/favorites'] = {'recipes': [], 'beverages': []};
-      await mount(
-        tester,
-        model,
-        () => ServiceFavoriteActions(model, item, plan),
-      );
-      final callback = tester
-          .widget<StewardButton>(
-            find.ancestor(
-              of: find.text('收藏料理'),
-              matching: find.byType(StewardButton),
-            ),
-          )
-          .onPressed!;
-      // 故意不通知重建，覆盖网络回调已替换模型但旧按钮仍在一帧内的边界。
-      switch (change) {
-        case 'authority':
-          model.authority['authorityRevision'] = 99;
-        case 'generation':
-          model.snapshot['nightBusinessGeneration'] = 99;
-        case 'plan':
-          item['executionPlans'] = <DataMap>[];
-        case 'favorites':
-          model.resources['/favorites'] = {
-            'recipes': <DataMap>[
-              {
-                'id': 'new',
-                'customerId': 7,
-                'foodTag': '鲜',
-                'recipeId': 11,
-                'extraIngredientIds': [2, 3],
-              },
-            ],
-          };
-        case 'removed':
-          model.business['recommendations'] = {'recommendations': <DataMap>[]};
-      }
-      callback();
-      await tester.pumpAndSettle();
-      expect(model.writes, isEmpty);
-      expect(tester.takeException(), isNull);
-    });
   }
 
   for (final width in [390.0, 512.0]) {

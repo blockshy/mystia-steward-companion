@@ -3,7 +3,6 @@ import 'package:forui/forui.dart';
 
 import '../app/workbench_model.dart';
 import '../ui/components.dart';
-import '../ui/entity_image.dart';
 import '../ui/menu_item_content.dart';
 import '../ui/page_activity.dart';
 import '../ui/steward_style.dart';
@@ -13,7 +12,8 @@ import 'service_order_content.dart';
 import 'service_plan_placeholder.dart';
 import 'service_order_highlight.dart';
 import 'service_plan_activity.dart';
-import 'service_favorites.dart';
+import 'service_grouped_plans.dart';
+import 'service_order_plan_limit.dart';
 import 'game_focus_overlay_controls.dart';
 
 /// 此列表保存客户端的专注显示偏好，不进入推荐 profile，不影响执行或租约。
@@ -25,6 +25,7 @@ const serviceFocusPreferences = <String, String>{
   'serviceFocusShowOrderTags': '显示点单需求',
   'serviceFocusShowFood': '显示料理',
   'serviceFocusShowIngredients': '显示基础配方',
+  'serviceFocusShowStock': '显示材料库存',
   'serviceFocusShowExtras': '显示加料',
   'serviceFocusShowCooker': '显示厨具',
   'serviceFocusShowBeverage': '显示酒水',
@@ -38,15 +39,10 @@ const serviceFocusWindowUiPreference = 'serviceFocusShowWindowUi';
 /// 不改变普/稀客执行竞争；每组内部仍严格消费服务端点单显示顺位。
 const serviceFocusRareFirstPreference = 'serviceFocusRareFirst';
 
-/// 收藏按钮仅影响本机专注页的辅助操作区，默认保留现有显示；不计入制作信息字段。
-/// 隐藏按钮不移除已保存收藏，也不改变推荐权重或其它页面的收藏入口。
-const serviceFocusFavoritesPreference = 'serviceFocusShowFavorites';
-
 bool serviceFocusShowsWindowUi(WorkbenchModel model) =>
     model.localPreferences[serviceFocusWindowUiPreference] != false;
 
-/// 面向做菜的只读投影：只接受经营结果中的实际 order 及同一主方案，不从目录、
-/// 独立推荐候选或备选重新拼搭配。收藏仅保存当前精确搭配，不提供完成订单、清缓存或自动化写入动作。
+/// 专注页直接显示已核验的料理、加料和成对酒水，沿用主设备同步的内容开关。
 class ServiceFocusPage extends StatefulWidget {
   const ServiceFocusPage(this.model, {this.active = true, super.key});
   final WorkbenchModel model;
@@ -197,14 +193,7 @@ class _ServiceFocusPageState extends State<ServiceFocusPage> {
               key: const ValueKey(serviceFocusRareFirstPreference),
               description: '稀客列在普客之前，各类内部保持点单顺序。',
             ),
-            SettingToggle(
-              '显示收藏按钮',
-              _show(serviceFocusFavoritesPreference),
-              _saving == null
-                  ? (value) => _save(serviceFocusFavoritesPreference, value)
-                  : null,
-              key: const ValueKey(serviceFocusFavoritesPreference),
-            ),
+            PlanCountSliders(model, PlanDisplayScope.focus),
             for (final entry in serviceFocusPreferences.entries)
               SettingToggle(
                 entry.value,
@@ -250,18 +239,20 @@ class _FocusOrder extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final order = object(item['order']);
-    final plans = records(item['executionPlans']);
+    final plans = values(item['executionPlans']);
     final plan = rare && plans.isNotEmpty
-        ? plans.first
+        ? object(plans.firstOrNull)
         : const <String, Object?>{};
     final food = rare ? object(plan['food']) : object(item['executionFood']);
     final drink = rare
         ? object(plan['beverage'])
         : object(item['executionBeverage']);
-    final foodView = food.isEmpty
+    // 新投影已经包含显示材料。只在读取旧结构的单项时联结完整配方与媒体目录。
+    final grouped = hasServiceGroups(item);
+    final foodView = grouped || food.isEmpty
         ? null
         : serviceFoodView(model, food, normal: !rare);
-    final drinkView = drink.isEmpty
+    final drinkView = grouped || drink.isEmpty
         ? null
         : serviceBeverageView(model, drink, normal: !rare);
     final block = order[rare ? 'automationBlockReason' : 'actionBlockReason'];
@@ -315,11 +306,13 @@ class _FocusOrder extends StatelessWidget {
               pending: item['presentationPending'] == true,
               placeholder: ServicePlanPlaceholder(
                 focusFields: [
-                  if (show('serviceFocusShowFood')) '料理',
-                  if (show('serviceFocusShowIngredients')) '配方',
-                  if (show('serviceFocusShowExtras')) '加料',
-                  if (show('serviceFocusShowCooker')) '厨具',
-                  if (show('serviceFocusShowBeverage')) '酒水',
+                  if (show('serviceFocusShowFood') ||
+                      show('serviceFocusShowCooker') ||
+                      show('serviceFocusShowBeverage'))
+                    '方案',
+                  if (show('serviceFocusShowIngredients') ||
+                      show('serviceFocusShowExtras'))
+                    '配方',
                 ],
               ),
               child: Column(
@@ -330,73 +323,37 @@ class _FocusOrder extends StatelessWidget {
                       label(item['presentationIssue']),
                       style: StewardText.caption,
                     )
+                  else if (grouped)
+                    ServiceGroupedPlans(
+                      model,
+                      item,
+                      scope: PlanDisplayScope.focus,
+                      showField: show,
+                    )
                   else if (rare && plans.isEmpty)
                     const Text('暂无主方案，请到稀客页查看阻断原因。', style: StewardText.caption)
                   else if (foodView == null && drinkView == null)
                     const Text('料理与酒水方案尚未给出。', style: StewardText.caption)
-                  else ...[
-                    if (show('serviceFocusShowFood'))
-                      MenuInfoGroup('料理', [
-                        OrderTag(
-                          foodView?.name ?? '料理未知',
-                          kind: OrderTagKind.recipe,
-                          leading: EntityImage(
-                            kind: EntityImageKind.food,
-                            id: foodView?.entityId,
-                            fallback: FLucideIcons.utensils,
-                          ),
-                        ),
-                      ]),
-                    if (foodView != null && show('serviceFocusShowFood'))
-                      MenuProductionInfo(foodView),
-                    if (foodView?.preparedSupply != true &&
-                        show('serviceFocusShowIngredients'))
-                      MenuInfoGroup(
-                        '配方',
-                        _ingredients(foodView?.ingredients, extra: false),
-                      ),
-                    if (foodView?.preparedSupply != true &&
-                        show('serviceFocusShowExtras'))
-                      MenuInfoGroup(
-                        '加料',
-                        _ingredients(foodView?.extras, extra: true),
-                      ),
-                    if (foodView?.preparedSupply != true &&
-                        show('serviceFocusShowCooker'))
-                      MenuInfoGroup('厨具', [
-                        OrderTag(
-                          foodView?.cooker ?? '厨具未知',
-                          kind: OrderTagKind.cooker,
-                          leading: EntityImage(
-                            kind: EntityImageKind.cooker,
-                            id: foodView?.cookerId,
-                            fallback: FLucideIcons.cookingPot,
-                          ),
-                        ),
-                      ]),
-                    if (show('serviceFocusShowBeverage'))
-                      MenuInfoGroup('酒水', [
-                        OrderTag(
-                          drinkView?.name ?? '酒水未知',
-                          kind: OrderTagKind.beverage,
-                          leading: EntityImage(
-                            kind: EntityImageKind.beverage,
-                            id: drinkView?.entityId,
-                            fallback: FLucideIcons.glassWater,
-                          ),
-                        ),
-                      ]),
-                  ],
+                  else
+                    ServicePlanBlock(
+                      food: foodView,
+                      drink: drinkView,
+                      showField: show,
+                      estimatedPrice: rare
+                          ? plan['estimatedPrice']
+                          : serviceNormalPairPrice(item, model),
+                      // 无分组的普客原单使用服务端对本桌执行菜酒确认的超额，不从余额另行推算。
+                      overBudget: rare ? null : item['overBudget'],
+                      recipes: [
+                        if (foodView != null)
+                          (base: foodView.ingredients, extras: foodView.extras),
+                      ],
+                    ),
                 ],
               ),
             ),
             if (plan['bucket'] == 'blocked')
               const Text('当前主方案不可执行。', style: StewardText.caption),
-            if (show(serviceFocusFavoritesPreference) &&
-                rare &&
-                plans.isNotEmpty &&
-                item['presentationPending'] != true)
-              ServiceFavoriteActions(model, item, plan),
             if (values(item['blockedMessages']).isNotEmpty)
               Text(
                 '阻断 · ${words(item['blockedMessages'])}',
@@ -411,29 +368,4 @@ class _FocusOrder extends StatelessWidget {
       ),
     );
   }
-
-  List<Widget> _ingredients(
-    List<MenuIngredientView>? ingredients, {
-    required bool extra,
-  }) => [
-    if (ingredients == null)
-      OrderTag(extra ? '加料未知' : '基础配方未知', kind: OrderTagKind.warning)
-    else if (ingredients.isEmpty)
-      OrderTag(
-        extra ? '不加料' : '无基础材料',
-        kind: extra ? OrderTagKind.extra : OrderTagKind.ingredient,
-      )
-    else
-      // 相同加料可以出现多次：只显示服务端顺序，不去重、不重算用量。
-      for (final ingredient in ingredients)
-        OrderTag(
-          ingredient.name,
-          kind: extra ? OrderTagKind.extra : OrderTagKind.ingredient,
-          leading: EntityImage(
-            kind: EntityImageKind.ingredient,
-            id: ingredient.entityId,
-            fallback: extra ? FLucideIcons.plus : FLucideIcons.leaf,
-          ),
-        ),
-  ];
 }

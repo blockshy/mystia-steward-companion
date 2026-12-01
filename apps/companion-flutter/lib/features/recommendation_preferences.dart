@@ -272,8 +272,6 @@ class _RecommendationPreferencesPanelState
       for (final entry in const {
         'filterMissingCookers': '排除缺少厨具的料理',
         'missionRecipePriorityEnabled': '任务料理优先',
-        'pinFavoriteRecipeEnabled': '收藏料理优先',
-        'pinFavoriteBeverageEnabled': '收藏酒水优先',
       }.entries)
         _sharedToggle(entry.key, entry.value),
       const SizedBox(height: 8),

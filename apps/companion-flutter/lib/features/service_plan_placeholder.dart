@@ -46,19 +46,27 @@ class ServicePlanPlaceholder extends StatelessWidget {
         ) +
         12 +
         5;
-    if (focusFields != null) return focusFields!.length * row;
+    if (focusFields != null) {
+      // 窄屏大字号下一份方案的头行同时容纳菜、厨具、酒和靠右的合价。预留一行标签和
+      // 一行合价文字，避免首份结果到达时把下一桌推出当前视口；隐藏方案时不占这份空间。
+      final wrap =
+          focusFields!.contains('方案') && _twoMetricRows(context, width);
+      return focusFields!.length * row +
+          (wrap ? row + textHeight(StewardText.value) : 0);
+    }
     final name = math.max(
       scale.scale(StewardImageSize.name),
       textHeight(StewardText.itemTitle),
     );
-    // 摘要：两实体名称、料理五组资料、酒水两组资料及分隔/实体留白。
+    // 摘要同时预留料理标题/厨具、完整配方、指标、标签和酒水。窄屏大字号时，
+    // 材料按槽位显示，料理标题与厨具或一条配方可能再换行；详情只预留增量解释。
     // 详情：两实体名称、各自标签资料；其它完整解释按真实内容继续自然展开。
     return name * 2 +
         row *
             (details
                 ? 2
                 : _twoMetricRows(context, width)
-                ? 8
+                ? (budget ? 9 : 8)
                 : 7) +
         33 +
         (budget ? row : 0);
@@ -85,7 +93,7 @@ class ServicePlanPlaceholder extends StatelessWidget {
             : [
                 const _LoadingName('料理方案待加载'),
                 if (!details)
-                  for (final name in ['指标', '标签', '厨具', '配方', '加料'])
+                  for (final name in ['配方', '指标', '标签'])
                     MenuInfoGroup(name, [
                       if (name == '指标' &&
                           _twoMetricRows(context, constraints.maxWidth))

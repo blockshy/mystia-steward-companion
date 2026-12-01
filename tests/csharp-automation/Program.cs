@@ -166,7 +166,7 @@ J.Obj(input["recommendations"])["isCurrent"] = false;
 Check(J.Arr(engine.Advance(input, 3100)["commands"]).Count == 0, "过期推荐不能生成新的稀客动作");
 input = RareInput(); J.Obj(input["preferences"])["autoPrepRecipeFavoritesOnly"] = true;
 engine = new AutomationCoordinator();
-Check(J.Arr(engine.Advance(input, 1500)["commands"]).Count == 0, "收藏限定不能借普通推荐绕过");
+Check(J.Arr(engine.Advance(input, 1500)["commands"]).Count == 1, "旧收藏限定不应阻止合法稀客主方案");
 input = RareInput();
 var strictSnapshot = J.Obj(input["snapshot"]);
 strictSnapshot["specialBusiness"] = Parse("""{"active":true,"challengeTypeAvailable":true,"challengeType":"Story_WackyCookingCompetition","phase":"phase1","foodTargetTags":["甜"],"targetTagTimeProgress":0.1}""");

@@ -7495,17 +7495,24 @@ internal static class RuntimeTargetRecipeVariantService
 
             switch (token.TransactionStateAtPrefix)
             {
+                // 光标进入加料配方行就会建立待提交事务。原生关闭已正常返回、同一面板及事务
+                // 仍未进入扣料/写入时，只需结束这个选择。否则重开复用的面板会把旧选择误判
+                // 为缺少原生回执的写入，导致本场经营后续的手动加料配方也被锁定。
+                case TransactionState.PendingRecipeSubmit when !token.MutationStarted
+                    && !transaction.MutationStarted && !HasActiveRecipeSubmit(transaction):
                 case TransactionState.Applied:
                 case TransactionState.OutputPending:
                 case TransactionState.OutputReady:
                     transaction.State = TransactionState.Cancelled;
                     _cancelledTransactions++;
-                    _lastResult = "native panel close rolled back the selected recipe";
+                    _lastResult = token.MutationStarted
+                        ? "native panel close rolled back the selected recipe"
+                        : "native panel close discarded the unsubmitted recipe selection";
                     TryLogTransaction(
                         transaction.BusinessGeneration,
                         $"cancelled panel={FormatPointer(transaction.PanelPointer)} "
                         + $"epoch={transaction.PanelEpoch} recipe={transaction.RecipeId} "
-                        + $"transaction={transaction.Sequence}");
+                        + $"transaction={transaction.Sequence} mutationStarted={token.MutationStarted}");
                     return;
 
                 case TransactionState.Applying:
@@ -7535,6 +7542,20 @@ internal static class RuntimeTargetRecipeVariantService
                     return;
             }
         }
+    }
+
+    /// <summary>原生提交可以嵌套其它按钮回调。只要同一面板、代次和事务仍在提交栈中，
+    /// 关闭回调就不能独自结束待提交选择，最终状态仍由原有的提交、写入及回执门槛决定。</summary>
+    private static bool HasActiveRecipeSubmit(PanelTransaction transaction)
+    {
+        for (var active = _activeSubmit; active != null; active = active.Parent)
+        {
+            if (active.PanelPointer == transaction.PanelPointer
+                && active.PanelEpoch == transaction.PanelEpoch
+                && string.Equals(active.TransactionIdentity, transaction.Identity, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 
     private static bool TryGetTeardownTransactionLocked(

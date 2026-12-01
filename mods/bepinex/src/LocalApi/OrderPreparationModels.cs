@@ -56,11 +56,7 @@ internal sealed class OrderPreparationRequest
     public bool AutoCollectCooking { get; init; }
     public bool AutoDeliverFood { get; init; }
     public bool AutoCompleteOrder { get; init; }
-    public bool RecipeFavoritesOnly { get; init; }
-    public bool BeverageFavoritesOnly { get; init; }
     public bool StopOnError { get; init; }
-    public bool RecipeFavorite { get; init; }
-    public bool BeverageFavorite { get; init; }
 }
 
 /// <summary>动作流水的执行回执，区分准备、料理/酒水送达和订单完成，失败时仍保留此前已发生的步骤事实。</summary>

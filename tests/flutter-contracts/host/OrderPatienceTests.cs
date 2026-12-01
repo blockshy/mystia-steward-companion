@@ -197,6 +197,11 @@ internal static class OrderPatienceTests
         Check(Merge(normal, normal).PatienceRemainingRatio == .8, "多来源一致观察丢失。");
         Check(Merge(normal, Alter(normal, ("patienceRemainingRatio", .7))).PatienceRemainingRatio == null, "冲突多来源取了较小耐心。");
         Check(Merge(normal, Alter(normal, ("orderLifecycleSequence", 21L))).PatienceRemainingRatio == null, "不同生命周期被合并出耐心。");
+        Check(Merge(normal, normal).IsFreeOrder == true
+            && Merge(normal, Alter(normal, ("isFreeOrder", false))).IsFreeOrder == null
+            && Merge(normal, Alter(normal, ("orderLifecycleSequence", 21L))).IsFreeOrder == null
+            && Merge(Alter(normal, ("orderKey", ""))).IsFreeOrder == null,
+            "免单标志必须属于同一份可辨认订单；冲突、跨生命周期和无键快照都应保留未知。");
         var priorityCopy = (NightBusinessOrder)typeof(RuntimeMissionRecipePriorityProjection)
             .GetMethod("CopyOrder", BindingFlags.NonPublic | BindingFlags.Static)!
             .Invoke(null, new object?[] { rare, null })!;
@@ -247,14 +252,23 @@ internal static class OrderPatienceTests
     private static void CheckSnapshotsAndRecommendationPayload()
     {
         var signature = typeof(StewardOverlayController).GetMethod("BuildLocalApiSnapshotContentSignature", BindingFlags.NonPublic | BindingFlags.Static)!;
-        LocalApiSnapshot Snapshot(double? rare, double? normal) => new() {
+        LocalApiSnapshot Snapshot(double? rare, double? normal, bool? free = null) => new() {
             NightBusiness = new() { OrdersReadComplete = true, Orders = new() { new() { TraceId = "R-0001", OrderLifecycleSequence = 1,
                 GuestId = 30, FoodTagId = 1, BeverageTagId = 2, PatienceRemainingRatio = rare } } },
             NormalBusiness = new() { OrdersReadComplete = true, Orders = new() { new() { TraceId = "N-0002", OrderLifecycleSequence = 2,
-                OrderKey = "ptr:2", FoodId = 1, BeverageId = 2, PatienceRemainingRatio = normal } } },
+                OrderKey = "ptr:2", FoodId = 1, BeverageId = 2, PatienceRemainingRatio = normal, IsFreeOrder = free } } },
         };
         string Sign(LocalApiSnapshot value) => (string)signature.Invoke(null, new object[] { value })!;
-        JsonObject Payload(JsonObject value) => BusinessQueries.BuildOrderPayload(value, new(), new(), new(), new(), new());
+        JsonObject Payload(JsonObject value) => BusinessQueries.BuildOrderPayload(value, new(), new(), new(), new());
+        var freeSignatures = new HashSet<string>();
+        foreach (var free in new bool?[] { null, false, true })
+        {
+            var snapshot = Snapshot(.5, .5, free);
+            freeSignatures.Add(Sign(snapshot));
+            var payload = Payload(JsonSerializer.SerializeToNode(snapshot, JsonOptions)!.AsObject());
+            Check((bool?)payload["normalOrders"]![0]!["isFreeOrder"] == free, "原生是否免单在 Worker 输入中丢失。");
+        }
+        Check(freeSignatures.Count == 3, "免费、付费和未知没有独立的快照失效签名。");
         foreach (var isRare in new[] { true, false })
         {
             var signatures = new List<string>(); var payloads = new List<string>();

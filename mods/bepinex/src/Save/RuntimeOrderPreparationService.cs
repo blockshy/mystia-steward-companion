@@ -256,16 +256,6 @@ internal static partial class RuntimeOrderPreparationService
             return Finish(result);
         }
 
-        if (request.RecipeFavoritesOnly && request.AutoStartCooking && !request.RecipeFavorite)
-        {
-            return Fail(result, "收藏料理限定已开启，但当前订单没有匹配的收藏料理。");
-        }
-
-        if (request.BeverageFavoritesOnly && request.AutoTakeBeverage && !request.BeverageFavorite)
-        {
-            return Fail(result, "收藏酒水限定已开启，但当前订单没有匹配的收藏酒水。");
-        }
-
         result.Steps.Add(new OrderPreparationStep
         {
             Name = "选择订单",

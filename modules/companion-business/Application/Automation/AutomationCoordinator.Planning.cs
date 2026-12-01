@@ -69,7 +69,7 @@ public sealed partial class AutomationCoordinator
         }
     }
 
-    /// <summary>稀客只消费唯一主方案；收藏限定、特殊目标和物理容量均在准入前核验。</summary>
+    /// <summary>稀客只消费唯一主方案；特殊目标和物理容量均在准入前核验。</summary>
     private void PlanRare(List<JsonObject> commands, long nowMs)
     {
         if (_pending.Values.Any(p => p.Action is "prepare-rare" or "complete-rare")) return;
@@ -97,13 +97,7 @@ public sealed partial class AutomationCoordinator
             // 与原候选处理一致：新开锅不能用另一份宽松候选补齐当前主方案缺少的必要部分。
             if (targets.Recipe is null && needsRecipe || targets.Beverage is null && needsBeverage)
             {
-                // 沿用原客户端“任务优先不能绕过仅用收藏”的规则。特殊成品没有可收藏配方，
-                // 必须说明配置冲突，不能长期只显示缺少普通推荐而让用户猜测。
-                var darkFavoriteConflict = needsRecipe && J.Bool(preferences["autoPrepRecipeFavoritesOnly"])
-                    && J.Str(J.Obj(J.Objects(item["executionPlans"]).FirstOrDefault()?["food"])["productKind"]) == "dark-cuisine";
-                AutomationMachine.Waiting(state, "match-order", darkFavoriteConflict
-                    ? "黑暗料理无法收藏；请关闭“仅用收藏料理”或手动完成此任务订单。"
-                    : RareMissingTargetReason(item), nowMs);
+                AutomationMachine.Waiting(state, "match-order", RareMissingTargetReason(item), nowMs);
                 continue;
             }
             state["recipeTarget"] ??= J.Clone(targets.Recipe);
@@ -167,7 +161,7 @@ public sealed partial class AutomationCoordinator
 
     /// <summary>
     /// 没有主方案时直接传递推荐端首要阻断原因，避免合法的评分/资源等待长期只显示“下一轮匹配”。
-    /// 已有方案却不满足收藏或动作设置时仍使用原说明，不能用另一份候选或诊断绕过用户配置。
+    /// 已有方案却不满足当前动作设置时仍使用原说明，不能用另一份候选或诊断绕过用户配置。
     /// 文本仅用于状态与日志，不参与准入，也不更改失败重试、目标寿命或当前身份验证。
     /// </summary>
     private static string RareMissingTargetReason(JsonObject item)
@@ -184,7 +178,7 @@ public sealed partial class AutomationCoordinator
                 return message.Length <= 512 ? message : message[..512];
             }
         }
-        return "当前唯一主方案没有满足推荐与收藏限定的完整执行目标。";
+        return "当前唯一主方案没有满足推荐条件的完整执行目标。";
     }
 
     /// <summary>跨普客调度间隔预留其本轮开锅需求，稀客不会抢走同一周期的单个物理槽位。</summary>
@@ -441,23 +435,15 @@ public sealed partial class AutomationCoordinator
             return (null, null);
         var drink = beverageCandidate is null ? null : J.Obj(beverageCandidate["beverage"]);
         var extras = food is null ? Array.Empty<double>() : J.Objects(food["extraIngredients"]).Select(x => J.Num(x["id"])).ToArray();
-        var order = J.Obj(item["order"]);
-        var customerId = J.Num(J.Obj(item["customer"])["id"], -1);
-        var favorites = _input.Favorites;
-        var recipeFavorite = recipe is not null && J.Objects(favorites["recipes"]).Any(x => J.Num(x["customerId"], -1) == customerId
-            && J.Str(x["foodTag"]) == J.Str(order["foodTag"]) && J.Num(x["recipeId"], -1) == J.Num(recipe["id"], -2)
-            && NormalizedIds(J.Numbers(x["extraIngredientIds"])).SequenceEqual(NormalizedIds(extras)));
-        var beverageFavorite = drink is not null && J.Objects(favorites["beverages"]).Any(x => J.Num(x["customerId"], -1) == customerId
-            && J.Str(x["beverageTag"]) == J.Str(order["beverageTag"]) && J.Num(x["beverageId"], -1) == J.Num(drink["id"], -2));
-        if (needRecipe && (recipe is null || J.Bool(preferences["autoPrepRecipeFavoritesOnly"]) && !recipeFavorite)
-            || needBeverage && (drink is null || J.Bool(preferences["autoPrepBeverageFavoritesOnly"]) && !beverageFavorite)) return (null, null);
+        // 主方案缺少本轮动作所需的任一部分时停止，保留原有完整性约束。
+        if ((needRecipe && recipe is null) || (needBeverage && drink is null)) return (null, null);
         var target = needRecipe && recipe is not null ? J.Object(("recipeId", recipe["recipeId"]), ("foodId", recipe["id"]),
             ("recipeName", recipe["name"]), ("cookerName", recipe["cooker"]), ("extraIngredientIds", J.Array(extras)),
             ("foodTags", food!["activeTags"]), ("foodProductionKind", food["productKind"]), ("foodSupplySource", food["supplySource"]),
             ("productionFoodId", J.Obj(food["productionRecipe"])["id"]),
-            ("favorite", recipeFavorite), ("preferenceFallback", !J.Bool(food["meetsRequiredFood"]))) : null;
+            ("preferenceFallback", !J.Bool(food["meetsRequiredFood"]))) : null;
         if (target is not null) CopyPolicy(target, SpecialBusinessRules.EmptyWirePolicy());
-        return (target, needBeverage && drink is not null ? J.Object(("beverageId", drink["id"]), ("beverageName", drink["name"]), ("favorite", beverageFavorite)) : null);
+        return (target, needBeverage && drink is not null ? J.Object(("beverageId", drink["id"]), ("beverageName", drink["name"])) : null);
     }
 
     /// <summary>显示和自动化复用同一订单排序规则，特殊角色优先级不得由客户端再次推导。</summary>

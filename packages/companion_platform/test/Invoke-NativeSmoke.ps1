@@ -78,6 +78,7 @@ function Send-Control([string]$Frame) {
 }
 
 $process = $null
+$lifetime = $null
 try {
     # 首次启动也必须在争用端口及创建Flutter窗口前拒绝不完整凭据。
     # 每次均保留Process句柄，绝不按名称结束用户或其它测试进程。
@@ -93,6 +94,9 @@ try {
             if (-not $invalid.WaitForExit(5000) -or $invalid.ExitCode -ne 1) { throw '不完整启动凭据没有在创建窗口前明确拒绝。' }
         } finally { if (-not $invalid.HasExited) { $invalid.Kill() }; $invalid.Dispose() }
     }
+    # 客户端绑定本次创建的短期测试进程，覆盖游戏退出时的正常关闭，避免占用真实游戏。
+    $lifetime = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 600' -WindowStyle Hidden -PassThru
+    $arguments += "--game-pid=$($lifetime.Id)"
     $process = Start-Process -FilePath $executablePath -ArgumentList $arguments -WorkingDirectory $evidenceRoot -WindowStyle Hidden -PassThru
     $created = $process.StartTime.ToUniversalTime().ToFileTimeUtc()
     $nativeFile = Join-Path $evidenceRoot 'platform-native-evidence.json'
@@ -113,15 +117,15 @@ try {
         if (-not $second.WaitForExit(5000) -or $second.ExitCode -ne 0) { throw '次实例没有转发激活并正常退出。' }
     } finally { if (-not $second.HasExited) { $second.Kill() }; $second.Dispose() }
     $reply = Send-Control "mystia-companion-v2:exit`n"
-    $expected = "mystia-companion-v2:ok:$($process.Id):$created"
-    if ($reply -cne $expected) { throw '退出 ACK 的进程 PID/创建时间不匹配。' }
-    if (-not $process.WaitForExit(5000)) { throw 'ACK 后客户端没有按期退出。' }
+    if ($reply -cne 'mystia-companion-v2:rejected') { throw '旧更新器退出指令仍然可用。' }
+    $lifetime.Kill(); $lifetime.WaitForExit()
+    if (-not $process.WaitForExit(5000)) { throw '绑定的测试进程退出后客户端未正常关闭。' }
     if ($process.ExitCode -ne 0) { throw '客户端异常退出。' }
     $summary = [ordered]@{
         result = 'passed'; isolationId = $isolation; controlPort = $testPort
         native = $native; invalidFrameRejected = $true; secondaryExited = $true
         invalidCredentialLaunchesRejected = $invalidLaunches.Count
-        identityHandshakeMatched = $true; exitIdentityMatched = $true; processExitObserved = $true
+        identityHandshakeMatched = $true; retiredExitRejected = $true; processExitObserved = $true
         restoredSyntheticGeometry = $true; isolatedStoragePath = $testStorage
         executableSha256 = (Get-FileHash -LiteralPath $executablePath -Algorithm SHA256).Hash.ToLowerInvariant()
     }
@@ -129,5 +133,6 @@ try {
     Write-Output "Native platform smoke PASS: $evidenceRoot"
 } finally {
     # 仅终止本次明确创建且仍持有句柄的测试子进程，不按名称枚举或结束其他客户端。
+    if ($null -ne $lifetime) { if (-not $lifetime.HasExited) { $lifetime.Kill() }; $lifetime.Dispose() }
     if ($null -ne $process) { if (-not $process.HasExited) { $process.Kill() }; $process.Dispose() }
 }

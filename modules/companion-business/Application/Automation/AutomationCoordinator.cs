@@ -51,7 +51,7 @@ public sealed partial class AutomationCoordinator
     private sealed record Continuation(string StateKey, string Action, JsonObject Payload, long Scope);
 
     /// <summary>
-    /// 对账快照并生成本轮命令。输入属性为 snapshot、preferences、recommendations、normalExecutionTargets、data、favorites、authority。
+    /// 对账快照并生成本轮命令。输入属性为 snapshot、preferences、recommendations、normalExecutionTargets、data、authority。
     /// authority 至少含 sessionId、businessGeneration、authorityRevision、automationEpoch、leaseOwned、allowed。
     /// </summary>
     public JsonObject Advance(JsonObject input, long nowMs)

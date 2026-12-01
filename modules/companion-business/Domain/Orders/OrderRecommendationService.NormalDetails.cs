@@ -12,7 +12,7 @@ public static partial class OrderRecommendationService
         BuildNormalDetail(new OrderRecommendationInput(payload), order, cache);
 
     private static JsonObject BuildNormalDetail(OrderRecommendationInput payload, JsonObject order, OrderCandidateCache? cache) =>
-        BuildNormalDetailFromSelection(payload, order, NormalTargetSelector.SelectOrder(payload, order, cache));
+        BuildNormalDetailFromSelection(payload, order, NormalTargetSelector.SelectOrder(payload, order, cache, includeAlternatives: true));
 
     /// <summary>
     /// 将本轮已求得的选择投影到详情；批量入口与执行目标共用该选择，独立详情入口仍自行求解。
@@ -32,7 +32,58 @@ public static partial class OrderRecommendationService
             executionFood = FoodDetail(data, runtime, recipe, Num(target["foodId"]), target["recipeId"], SpecialBusinessRules.TextOr(Str(target["recipeName"]), SpecialBusinessRules.TextOr(Str(recipe?["name"]), $"料理 #{Key(Num(target["foodId"]))}")), Arr(target["extraIngredientIds"]), target["foodTags"], target["specialTargetFoodTags"]);
             executionBeverage = BeverageDetail(data, runtime, beverage, Num(target["beverageId"]), SpecialBusinessRules.TextOr(Str(target["beverageName"]), SpecialBusinessRules.TextOr(Str(beverage?["name"]), $"酒水 #{Key(Num(target["beverageId"]))}")), target["beverageTags"]);
         }
-        return Object(("order", order), ("originalFood", originalFood), ("originalBeverage", originalDrink), ("executionFood", executionFood), ("executionBeverage", executionBeverage), ("executionReason", Str(target?["reason"])), ("selectionMessage", selection["message"]), ("usesSpecialExecution", target != null), ("hasExecutionOverride", target != null && (Num(executionFood["foodId"]) != Num(order["foodId"]) || Num(executionBeverage["beverageId"]) != Num(order["beverageId"]) || Count(target, "extraIngredientIds") > 0)));
+        var detail = Object(("order", order), ("originalFood", originalFood), ("originalBeverage", originalDrink), ("executionFood", executionFood), ("executionBeverage", executionBeverage), ("executionReason", Str(target?["reason"])), ("selectionMessage", selection["message"]), ("usesSpecialExecution", target != null), ("hasExecutionOverride", target != null && (Num(executionFood["foodId"]) != Num(order["foodId"]) || Num(executionBeverage["beverageId"]) != Num(order["beverageId"]) || Count(target, "extraIngredientIds") > 0)));
+        // 特殊经营只发布已在同一次评分中核验的组合；固定点单直接使用原菜酒。
+        // 目录残缺、等待阶段线索或阻断时维持已有提示，不依据菜名伪造另一份套餐。
+        OrderDisplayResult? display = null;
+        if (selection["displayGroups"] is JsonArray groups && selection["displayPlans"] is JsonArray plans)
+        {
+            selection.Remove("displayGroups");
+            selection.Remove("displayPlans");
+            display = new(groups, plans);
+        }
+        else if (target == null && !Bool(payload["specialBusiness"]?["active"]) && Str(selection["message"]).Length == 0
+            && originalRecipe != null && originalBeverage != null && OrderDisplayStock.HasFood(originalFood, runtime)
+            && OrderDisplayStock.HasBeverage(runtime, Num(originalBeverage["id"])))
+        {
+            var fixedOrder = new OrderDisplayGroups<int>(Comparer<int>.Default);
+            display = fixedOrder.Build(0, _ => originalFood, _ => originalBeverage, _ => originalFood,
+                _ => Num(originalRecipe["price"]) + Num(originalBeverage["price"]), _ => "complete", _ => "按原订单提供料理与酒水。");
+        }
+        // 特殊经营的候选可在相同规则下复用。用当前这桌的付款事实标注其展示副本，
+        // 避免上一桌或上轮候选的额度进入本单；固定点单同样显示合价，保留原指定菜酒。
+        if (display != null)
+        {
+            AnnotateDisplayBudget(display, order["fund"], !Bool(order["isFreeOrder"]) && Bool(order["willPayMoney"], true)
+                && Str(payload["preferences"]?["recommendationBudgetPolicy"], "block") != "ignore");
+            detail["displayGroups"] = display.Groups;
+            detail["displayPlans"] = display.Plans;
+        }
+        else if (Str(selection["message"]).Length == 0 && Str(payload["preferences"]?["recommendationBudgetPolicy"], "block") is "warn" or "block"
+            && Bool(order["willPayMoney"]) && !Bool(order["isFreeOrder"], true) && NullableNumber(order["fund"]) is >= 0 and double fund)
+        {
+            // 幽幽子前两阶段沿用当前点单，不生成分组候选。只有本桌明确会付款、不是免单且有余额时，
+            // 才对显示中的执行菜酒做预算标注。等待阶段信息或选择受阻时，原单占位不能被标作已确认的套餐。
+            // 此处只写展示字段，不改变选择结果、库存资格、评分、扣费或自动化执行路径。
+            var foodPrice = ExecutionPrice(executionFood, "foodId", "recipe");
+            var drinkPrice = ExecutionPrice(executionBeverage, "beverageId", "beverage");
+            if (foodPrice + drinkPrice is double total && double.IsFinite(total) && DisplayOverBudget(total, fund) is double excess)
+            {
+                detail["estimatedPrice"] = total;
+                detail["overBudget"] = excess;
+            }
+        }
+        return detail;
+    }
+
+    /// <summary>仅从执行目标绑定的确切商品读取标价，缺失、负价及料理/配方身份不符均保留未知。</summary>
+    private static double? ExecutionPrice(JsonObject target, string idKey, string entityKey)
+    {
+        var entity = target[entityKey];
+        if (NullableNumber(target[idKey]) is not (>= 0 and double id) || NullableNumber(entity?["id"]) != id) return null;
+        if (idKey == "foodId" && target["recipeId"] != null
+            && (NullableNumber(target["recipeId"]) is not (>= 0 and double recipeId) || NullableNumber(entity?["recipeId"]) != recipeId)) return null;
+        return NullableNumber(entity?["price"]) is >= 0 and double price ? price : null;
     }
     private static JsonObject? ResolveRecipe(JsonObject data, double foodId, double? recipeId) => Objects(data["recipes"]).LastOrDefault(x => Num(x["id"]) == foodId) ?? (recipeId == null ? null : Objects(data["recipes"]).FirstOrDefault(x => Num(x["recipeId"]) == recipeId));
     /// <summary>

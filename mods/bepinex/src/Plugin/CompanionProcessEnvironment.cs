@@ -3,7 +3,7 @@ using System.Diagnostics;
 namespace MystiaStewardCompanion.Plugin;
 
 /// <summary>
-/// 为独立管家和更新器创建局部启动环境，避免将游戏的 Steam 关联身份传给工具窗口。
+/// 为独立管家创建局部启动环境，避免将游戏的 Steam 关联身份传给工具窗口。
 /// 所有修改仅作用于 ProcessStartInfo 的环境副本，绝不临时改写游戏进程的全局环境。
 /// </summary>
 /// <remarks>

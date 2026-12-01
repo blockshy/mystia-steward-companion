@@ -333,8 +333,6 @@ class PlatformHostApi {
   // 返回原生端是否接受或处理请求；焦点切换可能异步完成，true 不代表目标已成为前台。
   // 不支持的动作或明确拒绝返回 false；调用者不能据此推导游戏操作权限。
   virtual ErrorOr<bool> PerformWindowAction(const WindowAction& action) = 0;
-  // 仅打开本项目 GitHub 发布页。原生端再次校验 URL，不能启动任意协议或文件。
-  virtual ErrorOr<bool> OpenExternalUrl(const std::string& url) = 0;
   virtual ErrorOr<PlatformInput> PollInput() = 0;
   // 只接收受限键名；损坏数据必须报错且保留密文，不自动重置。
   virtual ErrorOr<std::optional<std::string>> ReadSecret(const std::string& key) = 0;

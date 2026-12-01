@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart';
@@ -13,10 +12,11 @@ import '../ui/page_toolbar.dart';
 import '../ui/steward_select.dart';
 import '../ui/steward_style.dart';
 import 'recommendation_item_content.dart';
+import 'recommendation_plan_results.dart';
+import 'service_order_plan_limit.dart';
 import 'custom_recipes.dart';
 import 'recommendation_preferences.dart';
 import 'recommendation_browser_support.dart';
-import 'favorites_selection.dart';
 
 /// 推荐页向 C# 提交最小选择条件；排序、预算和加料组合始终使用服务器计算结果。
 class RecommendationsPage extends StatefulWidget {
@@ -32,19 +32,20 @@ class _RecommendationsPageState extends State<RecommendationsPage>
   String tab = 'normal';
   String place = '妖怪兽道';
   bool _followPlace = true;
-  bool _favoriteBusy = false;
   int? customerId;
-  // 点单标签只能来自当前稀客目录。状态归页面所有，切到收藏后返回仍显示同一组选项。
+  // 点单标签只能来自当前稀客目录。状态归页面所有，切换页签后返回仍显示同一组选项。
   // 名称筛选仍使用控制器，避免输入框卸载重建后显示为空、实际却按旧文字过滤。
   String foodTag = '', beverageTag = '';
   final searchInput = TextEditingController();
   final controlsScroll = ScrollController();
   String get search => searchInput.text;
-  String category = 'recipes';
+  String _normalCategory = 'recipes', _rareCategory = 'plans';
+  String get category => tab == 'rare' ? _rareCategory : _normalCategory;
+  bool get _showPlans => tab == 'rare' && _rareCategory == 'plans';
   String? submittedQuery;
   String get queryKey => tab == 'normal'
       ? 'normal/$place'
-      : 'rare/$customerId/$foodTag/$beverageTag';
+      : 'rare/$customerId/$foodTag/$beverageTag/${_showPlans ? 'plans' : 'items'}';
   String? _scheduledQuery;
   Timer? _queryDebounce;
   int _queryGeneration = 0;
@@ -55,12 +56,12 @@ class _RecommendationsPageState extends State<RecommendationsPage>
       RecommendationSection.values.byName(tab);
   bool get _food => tab == 'custom' || category == 'recipes';
   // 普客与稀客的客人已由查询条件确定，结果框只筛选料理或酒水名称。
-  // 收藏与自定义配方同时包含多个客人的记录，保留额外的客人名称筛选。
-  bool get _filtersCustomer => tab == 'favorites' || tab == 'custom';
-  String get _searchHint => tab == 'favorites'
-      ? '筛选名称 / 标签 / 食材 / ID'
-      : _filtersCustomer
+  // 自定义配方同时包含多个客人的记录，保留额外的客人名称筛选。
+  bool get _filtersCustomer => tab == 'custom';
+  String get _searchHint => _filtersCustomer
       ? '筛选名称 / 客人'
+      : _showPlans
+      ? '筛选料理或酒水名称'
       : _food
       ? '筛选料理名称'
       : '筛选酒水名称';
@@ -153,7 +154,7 @@ class _RecommendationsPageState extends State<RecommendationsPage>
       update();
       _reconcileRareSelection();
     });
-    // 旧结果立即隐藏，下一帧按新条件启动防抖查询；切换过程中不可收藏旧结果。
+    // 旧结果立即隐藏，下一帧按新条件启动防抖查询。
   }
 
   /// 四个下拉共用完整的条件边界。另一个条件、连接或页面变化后，旧下拉立即
@@ -287,8 +288,6 @@ class _RecommendationsPageState extends State<RecommendationsPage>
   @override
   void loadActiveResource() {
     if (!widget.active) return;
-    // 稀客推荐需要同一权威收藏资源显示选中态并原地取消；不另建全局轮询。
-    if (tab == 'favorites' || tab == 'rare') model.readResource('/favorites');
     if (tab == 'custom') model.readResource('/custom-recipes');
   }
 
@@ -343,6 +342,7 @@ class _RecommendationsPageState extends State<RecommendationsPage>
         customerId: customerId,
         foodTag: foodTag,
         beverageTag: beverageTag,
+        includeDisplayPlans: _showPlans,
       );
     } catch (cause) {
       if (mounted && generation == _queryGeneration && desired == _desiredQuery)
@@ -359,18 +359,13 @@ class _RecommendationsPageState extends State<RecommendationsPage>
 
   void _retryQuery() => setState(() => _scheduledQuery = null);
 
-  /// 查询状态与完整诊断统一发布到页头；隐藏页和收藏/自定义页不发布旧查询。
+  /// 查询状态与完整诊断统一发布到页头；隐藏页和自定义页不发布旧查询。
   /// 重试保留在既有结果工具栏，沿用当前请求门闩，不让提示迁移改变重试权限。
   String get _currentQueryError =>
       _queryError.isNotEmpty ? _queryError : model.recommendationError;
 
   PageActivity? get _queryActivity {
     if (!widget.active) return null;
-    if (tab == 'favorites') {
-      return model.favoritesConfirmed
-          ? null
-          : const PageActivity(message: '等待确认收藏', details: '收藏状态未确认，刷新后可继续修改。');
-    }
     if (tab != 'normal' && tab != 'rare') return null;
     if (!model.connected) return const PageActivity(message: '连接断开，恢复后自动更新推荐。');
     if (_desiredQuery == null) {
@@ -413,20 +408,17 @@ class _RecommendationsPageState extends State<RecommendationsPage>
     final result = object(model.pageResult['result']).isNotEmpty
         ? object(model.pageResult['result'])
         : model.pageResult;
-    final source = tab == 'favorites'
-        ? model.resources['/favorites'] ?? const <String, Object?>{}
-        : tab == 'custom'
+    final source = tab == 'custom'
         ? model.resources['/custom-recipes'] ?? const <String, Object?>{}
         : submittedQuery == queryKey
         ? result
         : const <String, Object?>{};
     final rows = records(source[tab == 'custom' ? 'recipes' : category])
         .where(
-          (item) => tab == 'favorites'
-              ? favoriteMatchesSearch(model, item, search, food: _food)
-              : _name(item).contains(search) ||
-                    (_filtersCustomer &&
-                        label(item['customerName'], '').contains(search)),
+          (item) =>
+              _name(item).contains(search) ||
+              (_filtersCustomer &&
+                  label(item['customerName'], '').contains(search)),
         )
         .toList();
     return PageActivityReporter(
@@ -439,7 +431,6 @@ class _RecommendationsPageState extends State<RecommendationsPage>
             items: const {
               'normal': '普客',
               'rare': '稀客',
-              'favorites': '收藏',
               'custom': '自定义配方',
               'preferences': '推荐偏好',
             },
@@ -533,6 +524,11 @@ class _RecommendationsPageState extends State<RecommendationsPage>
                                   ),
                                   onSearchChanged: (_) => setState(() {}),
                                   actions: [
+                                    if (_showPlans)
+                                      ServiceOrderPlanLimitButton(
+                                        model,
+                                        PlanDisplayScope.recommendation,
+                                      ),
                                     if (model.connected &&
                                         _desiredQuery != null &&
                                         _currentQueryError.isNotEmpty)
@@ -547,14 +543,25 @@ class _RecommendationsPageState extends State<RecommendationsPage>
                                       ? null
                                       : WorkspaceTabs<String>(
                                           horizontalScroll: true,
-                                          items: const {
-                                            'recipes': '料理',
-                                            'beverages': '酒水',
-                                          },
+                                          items: tab == 'rare'
+                                              ? const {
+                                                  'plans': '完整方案',
+                                                  'recipes': '料理参考',
+                                                  'beverages': '酒水参考',
+                                                }
+                                              : const {
+                                                  'recipes': '料理',
+                                                  'beverages': '酒水',
+                                                },
                                           inToolbar: true,
                                           value: category,
-                                          onChanged: (next) =>
-                                              setState(() => category = next),
+                                          onChanged: (next) => setState(() {
+                                            if (tab == 'rare') {
+                                              _rareCategory = next;
+                                            } else {
+                                              _normalCategory = next;
+                                            }
+                                          }),
                                         ),
                                 ),
                               ],
@@ -562,55 +569,48 @@ class _RecommendationsPageState extends State<RecommendationsPage>
                           ),
                         ),
                         Expanded(
-                          child: DenseListDetail(
-                            key: ValueKey('recommendations-$tab-$category'),
-                            richSummary: true,
-                            items: rows,
-                            identity: (item) =>
-                                '${item['id'] ?? object(item['recipe'])['id'] ?? object(item['beverage'])['id']}:${values(item['extraIngredientIds']).join(',')}:${records(item['extraIngredients']).map((e) => e['id']).join(',')}',
-                            title: _name,
-                            // 外层名称由公共图文组件绘制；summary继续不重复名称，
-                            // 缺少精确ID时仍保留同尺寸旧图标，不按名称猜图。
-                            titleContent: (item) => Row(
-                              children: [
-                                Expanded(
-                                  child: MenuItemName(
-                                    _itemView(item),
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                      height: 1.35,
+                          child: MenuRecipeColumns(
+                            child: _showPlans
+                                ? RecommendationPlanResults(
+                                    model,
+                                    source,
+                                    filter: search,
+                                    ready:
+                                        submittedQuery == queryKey &&
+                                        _queryActivity == null,
+                                  )
+                                : DenseListDetail(
+                                    key: ValueKey(
+                                      'recommendations-$tab-$category',
                                     ),
-                                  ),
-                                ),
-                                if (tab == 'rare' &&
-                                    _favoriteState(item).id != null)
-                                  Padding(
-                                    padding: const EdgeInsets.only(left: 6),
-                                    child: Semantics(
-                                      label: '已收藏',
-                                      child: Icon(
-                                        FLucideIcons.heart,
-                                        size: MediaQuery.textScalerOf(context)
-                                            .scale(15),
-                                        color: context.theme.colors.primary,
+                                    richSummary: true,
+                                    items: rows,
+                                    identity: (item) =>
+                                        '${item['id'] ?? object(item['recipe'])['id'] ?? object(item['beverage'])['id']}:${values(item['extraIngredientIds']).join(',')}:${records(item['extraIngredients']).map((e) => e['id']).join(',')}',
+                                    title: _name,
+                                    // 外层名称由公共图文组件绘制；summary继续不重复名称，
+                                    // 缺少精确ID时仍保留同尺寸旧图标，不按名称猜图。
+                                    titleContent: (item) => MenuItemHeading(
+                                      _itemView(item),
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.35,
                                       ),
                                     ),
+                                    // 标题已显示名称；统一内容只追加主体，避免料理名称出现两遍。
+                                    subtitle: (_) => '',
+                                    summary: (item) => MenuItemContent(
+                                      _itemView(item),
+                                      showName: false,
+                                      recipeLayout: true,
+                                    ),
+                                    detail: (item) => _details(context, item),
+                                    standaloneDetail: (item) => _details(
+                                      context,
+                                      item,
+                                      showRecipe: true,
+                                    ),
                                   ),
-                              ],
-                            ),
-                            onFavorite:
-                                tab == 'rare' &&
-                                    model.canEditFavorites &&
-                                    customerId != null
-                                ? _favoriteCallback
-                                : null,
-                            // 标题已显示名称；统一内容只追加主体，避免料理名称出现两遍。
-                            subtitle: (_) => '',
-                            summary: (item) => MenuItemContent(
-                              _itemView(item),
-                              showName: false,
-                            ),
-                            detail: (item) => _details(context, item),
                           ),
                         ),
                       ],
@@ -622,148 +622,45 @@ class _RecommendationsPageState extends State<RecommendationsPage>
     );
   }
 
-  String _name(DataMap item) => _itemView(item).name;
-  ({bool known, String? id}) _favoriteState(DataMap item) =>
-      recommendationFavorite(
-        model.resources['/favorites'] ?? const {},
-        item,
-        food: category == 'recipes',
-        customerId: customerId,
-        tag: category == 'recipes' ? foodTag : beverageTag,
-      );
-  Object get _favoriteBoundary => (
-    model,
-    _selectionBoundary,
-    category,
-    model.authority['registryId'],
-    model.authority['currentDeviceId'],
-    model.authority['primaryDeviceId'],
-    model.authority['authorityRevision'],
-    model.favoritesConfirmed,
-    // 轮询可能先更新模型、下一帧才重绘按钮。此时不能把用户看到的“加入收藏”
-    // 偷换成“取消收藏”；只比较本类别内容，忽略另一类别及读取时间的变化。
-    jsonEncode(model.resources['/favorites']?[category]),
-  );
-
-  /// 行快捷键和详情按钮共用渲染时的条件与设备身份，不能借后来条件执行旧操作。
-  ValueChanged<DataMap> get _favoriteCallback {
-    final boundary = _favoriteBoundary;
-    return (item) => _favorite(item, boundary);
+  /// 区域、稀客候选的名称已在返回实体中。筛选数百条时只读取名称，
+  /// 无需为每个可能没有进入视口的候选联结库存、拍平配方和构建标签。
+  String _name(DataMap item) {
+    final name = object(item[_food ? 'recipe' : 'beverage'])['name'];
+    return name is String && name.trim().isNotEmpty
+        ? name
+        : _itemView(item).name;
   }
 
-  Future<void> _favorite(DataMap item, Object boundary) async {
-    if (!mounted ||
-        !widget.active ||
-        !TickerMode.valuesOf(context).enabled ||
-        tab != 'rare' ||
-        !model.canEditFavorites ||
-        _favoriteBusy ||
-        boundary != _favoriteBoundary)
-      return;
-    final saved = _favoriteState(item);
-    if (!saved.known) return;
-    final entity = object(item[category == 'recipes' ? 'recipe' : 'beverage']);
-    setState(() => _favoriteBusy = true);
-    try {
-      await model.mutate(
-        saved.id != null
-            ? category == 'recipes'
-                  ? '/favorites/remove-recipe'
-                  : '/favorites/remove-beverage'
-            : category == 'recipes'
-            ? '/favorites/add-recipe'
-            : '/favorites/add-beverage',
-        query: saved.id != null
-            ? {'id': saved.id!}
-            : {
-                'customerId': '$customerId',
-                'customerName': model.itemName('rareCustomers', customerId),
-                if (category == 'recipes') ...{
-                  'foodTag': foodTag,
-                  'recipeId': '${entity['id']}',
-                  'extraIngredientIds': safeFavoriteExtraIds(
-                    item['extraIngredients'],
-                    entities: true,
-                  )!.join(','),
-                } else ...{
-                  'beverageTag': beverageTag,
-                  'beverageId': '${entity['id']}',
-                },
-              },
-      );
-    } finally {
-      if (mounted) setState(() => _favoriteBusy = false);
-    }
-  }
-
-  /// 收藏列表的移除也绑定渲染时身份，防止断线恢复或新列表到达后旧闭包删除新状态。
-  Future<void> _removeFavorite(DataMap item, Object boundary) async {
-    if (!mounted ||
-        !widget.active ||
-        tab != 'favorites' ||
-        !TickerMode.valuesOf(context).enabled ||
-        !model.canEditFavorites ||
-        boundary != _favoriteBoundary)
-      return;
-    final id = item['id'];
-    if (id is! String || id.isEmpty) return;
-    final matches = records(model.resources['/favorites']?[category])
-        .where((entry) => entry['id'] == id)
-        .toList();
-    if (matches.length != 1 || jsonEncode(matches.single) != jsonEncode(item))
-      return;
-    await model.mutate(
-      category == 'recipes'
-          ? '/favorites/remove-recipe'
-          : '/favorites/remove-beverage',
-      query: {'id': id},
-    );
-  }
-
-  Widget _details(BuildContext context, DataMap item) {
+  Widget _details(
+    BuildContext context,
+    DataMap item, {
+    bool showRecipe = false,
+  }) {
     final view = _itemView(item);
-    final favorite = _favoriteState(item);
-    final toggleFavorite = _favoriteCallback;
-    final favoriteBoundary = _favoriteBoundary;
     return Section(
-      _name(item),
+      view.name,
       [
         RecommendationItemExplanation(
           model,
           item,
           section: _section,
           food: _food,
+          summaryAlreadyVisible: !showRecipe,
         ),
-        ToolRow([
-          if (tab == 'rare')
-            StewardButton(
-              favorite.id != null ? '取消收藏' : '加入收藏',
-              key: const ValueKey('recommendation-toggle-favorite'),
-              primary: favorite.id != null,
-              onPressed:
-                  widget.active &&
-                      model.canEditFavorites &&
-                      customerId != null &&
-                      favorite.known &&
-                      !_favoriteBusy
-                  ? () => toggleFavorite(item)
-                  : null,
-            ),
-          if (tab == 'favorites')
-            StewardButton(
-              '移除收藏',
-              onPressed: model.canEditFavorites
-                  ? () => _removeFavorite(item, favoriteBoundary)
-                  : null,
-            ),
-        ]),
+        // 窄屏列表已撤下，在增量解释后保留原做法，按需展开即可核对加料。
+        if (showRecipe &&
+            view.kind == MenuItemKind.food &&
+            !view.preparedSupply)
+          CollapsibleSection('制作配方', [MenuItemRecipe(view)]),
       ],
-      titleContent: MenuItemName(
-        view,
-        style: StewardText.sectionTitle.copyWith(
-          color: context.theme.colors.primary,
-        ),
-      ),
+      titleContent: showRecipe
+          ? MenuItemHeading(
+              view,
+              style: StewardText.sectionTitle.copyWith(
+                color: context.theme.colors.primary,
+              ),
+            )
+          : MenuItemName(view, style: StewardText.sectionTitle),
     );
   }
 }

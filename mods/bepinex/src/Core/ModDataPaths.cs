@@ -20,13 +20,11 @@ internal sealed class ModDataPaths
     internal string PluginConfigPath => Path.Combine(Root, PluginConfigFileName);
     internal string LegacyPluginConfigPath { get; }
     internal string GameMediaRoot => Path.Combine(Root, "cache", "game-media");
-    internal string FavoritesPath => Path.Combine(Root, "favorites.json");
     internal string CustomRecipesPath => Path.Combine(Root, "custom-recipes.json");
     internal string DeviceAuthorityPath => Path.Combine(Root, "companion-devices.json");
     internal string GameFocusOverlayPath => Path.Combine(Root, "game-focus-overlay.json");
     internal string AggregateLogPath => Path.Combine(Root, "aggregate-mod.log");
     internal string DiagnosticPackagesDirectory => Path.Combine(Root, "diagnostic-packages");
-    internal string UpdatesRoot => Path.Combine(Root, "updates");
     internal string LayoutStatePath => Path.Combine(Root, "layout-state.json");
     internal string MigrationBackupRoot => Path.Combine(Root, "migration-backups");
     internal string LegacyConfigCleanupPath => Path.Combine(Root, "legacy-cfg-cleanup.json");

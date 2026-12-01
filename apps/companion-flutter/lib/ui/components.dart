@@ -13,11 +13,6 @@ import 'steward_controls.dart';
 
 export 'steward_controls.dart' show stewardControlHeight;
 
-/// 手柄 X 的语义操作，由当前聚焦业务行实现；没有收藏能力的行不响应。
-class FavoriteIntent extends Intent {
-  const FavoriteIntent();
-}
-
 /// 用户确认只授权打开弹窗时的连接、场景和设备权威。等待期间发生切主、重连或换场景，
 /// 必须重新发起操作，不能把旧确认重新绑定到后来出现的订单、库存或更新目标。
 Future<bool> confirmCurrentAction(
@@ -899,11 +894,11 @@ class DenseListDetail extends StatefulWidget {
     required this.title,
     required this.subtitle,
     required this.detail,
+    this.standaloneDetail,
     this.titleContent,
     this.itemTint,
     this.summary,
     this.richSummary = false,
-    this.onFavorite,
     this.empty = '当前没有可展示的信息',
     super.key,
   });
@@ -921,14 +916,17 @@ class DenseListDetail extends StatefulWidget {
   final String Function(DataMap) subtitle;
 
   /// 多种独立信息（如点单、料理、酒水）可各占一行，避免尾部字段被总行数截断。
-  /// 默认仍使用两行摘要；自定义内容只负责展示，整行选择/收藏/焦点行为保持一致。
+  /// 默认仍使用两行摘要；自定义内容只负责展示，整行选择和焦点行为保持一致。
   final Widget Function(DataMap)? summary;
 
   /// 菜品摘要含材料、厨具与库存时给予约半幅空间；普通列表仍沿用原紧凑宽度。
   /// 只影响桌面分栏，窄屏的列表/详情导航、滚动与语义边界不变。
   final bool richSummary;
   final Widget Function(DataMap) detail;
-  final ValueChanged<DataMap>? onFavorite;
+
+  /// 列表在窄屏被详情替代时，可将关键摘要带入详情。宽屏摘要仍然可见，继续显示增量详情。
+  /// 分栏判定统一使用本组件实际可用宽度，调用页不另设整窗宽度阈值。
+  final Widget Function(DataMap)? standaloneDetail;
   final String empty;
   @override
   State<DenseListDetail> createState() => _DenseListDetailState();
@@ -967,6 +965,9 @@ class _DenseListDetailState extends State<DenseListDetail> {
           ),
         ]);
         final currentTint = widget.itemTint?.call(current);
+        final detailBuilder = wide
+            ? widget.detail
+            : widget.standaloneDetail ?? widget.detail;
         final details = DecoratedBox(
           // 可选订单底色保持低对比度，普通详情只画边界；两者均保留背景透明度设置。
           key: const ValueKey('dense-detail-surface'),
@@ -987,9 +988,9 @@ class _DenseListDetailState extends State<DenseListDetail> {
             child: !wide && short
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [returnToList, widget.detail(current)],
+                    children: [returnToList, detailBuilder(current)],
                   )
-                : widget.detail(current),
+                : detailBuilder(current),
           ),
         );
         if (!wide && showDetail && selected != null) {
@@ -1091,16 +1092,6 @@ class _DenseListDetailState extends State<DenseListDetail> {
                         selectedId = id;
                         showDetail = true;
                       }),
-                      actions: widget.onFavorite == null
-                          ? null
-                          : {
-                              FavoriteIntent: CallbackAction<FavoriteIntent>(
-                                onInvoke: (_) {
-                                  widget.onFavorite!(item);
-                                  return null;
-                                },
-                              ),
-                            },
                       child: Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,

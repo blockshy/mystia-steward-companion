@@ -17,7 +17,6 @@ namespace MystiaStewardCompanion.LocalApi
         private readonly object _automationLeaseLock = new();
         private readonly object _snapshotLock = new();
         private readonly CompanionDeviceAuthorityStore _deviceAuthorityStore;
-        private readonly FavoriteStore _favoriteStore;
         private readonly CustomRecipeStore _customRecipeStore;
         private readonly ManualLogSource _log;
         private readonly string _testRoot;
@@ -37,7 +36,6 @@ namespace MystiaStewardCompanion.LocalApi
         {
             _log = log; _testRoot = root;
             _deviceAuthorityStore = new(Path.Combine(root, "devices.json"), log);
-            _favoriteStore = new(Path.Combine(root, "favorites.json"), log);
             _customRecipeStore = new(Path.Combine(root, "custom.json"), log);
             _prepareOrder = _completeOrder = _completeNormalOrder = adapter;
         }
@@ -73,7 +71,6 @@ namespace MystiaStewardCompanion.LocalApi
                         Profile = JsonSerializer.SerializeToElement(profile),
                     }, DateTime.UtcNow);
                 }
-                if (input["favorites"] is JsonObject favorites) File.WriteAllText(Path.Combine(_testRoot, "favorites.json"), favorites.ToJsonString());
                 if (input["customRecipes"] is JsonObject custom) File.WriteAllText(Path.Combine(_testRoot, "custom.json"), custom.ToJsonString());
                 Publish(J.Obj(input["snapshot"]), J.Obj(input["catalog"]));
             }
@@ -151,7 +148,6 @@ namespace MystiaStewardCompanion.LocalApi
                 };
             }
         }
-        internal void AddFavorite() => _favoriteStore.AddRecipe(3, "测试稀客", "鲜", 101, Array.Empty<int>());
         internal void CheckFrameAuthorityDoesNotRenew()
         {
             var frame = CaptureBusinessFrame();

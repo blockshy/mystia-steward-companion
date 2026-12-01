@@ -102,8 +102,6 @@ class AutomationModule extends StatelessWidget {
           'autoPrepCompleteOrder': '完成订单',
           'autoPrepTakeBeverage': '取送酒水',
           'autoPrepCollectCooking': '收取料理',
-          'autoPrepRecipeFavoritesOnly': '仅收藏料理',
-          'autoPrepBeverageFavoritesOnly': '仅收藏酒水',
           'autoPrepStopOnError': '出错暂停',
         }.entries)
           _toggle(entry.key, entry.value),

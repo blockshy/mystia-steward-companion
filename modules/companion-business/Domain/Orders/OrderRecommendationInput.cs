@@ -18,7 +18,7 @@ public sealed class OrderRecommendationInput
     internal OrderRecommendationInput(JsonObject payload) => _payload = payload;
 
     internal OrderRecommendationInput(JsonObject snapshot, JsonObject data, JsonObject preferences,
-        JsonObject favorites, JsonObject customRecipes, JsonArray rejectedRecipeKeys)
+        JsonObject customRecipes, JsonArray rejectedRecipeKeys)
     {
         // 只有订单需要删除等待条，所以只复制这两组较小节点。不能对借用的快照Remove，
         // 也不能把data/runtime/preferences等完整树为参数包装再次深复制。
@@ -34,7 +34,7 @@ public sealed class OrderRecommendationInput
             ("normalOrders", Orders(Obj(snapshot["normalBusiness"])["orders"])),
             ("activeRareGuests", Obj(snapshot["nightBusiness"])["activeRareGuests"] ?? new JsonArray()),
             ("runtime", snapshot["recommendationState"]), ("specialBusiness", snapshot["specialBusiness"]),
-            ("favorites", favorites), ("customRecipes", customRecipes), ("preferences", preferences), ("data", data),
+            ("customRecipes", customRecipes), ("preferences", preferences), ("data", data),
             ("specialBusinessRejectedRecipeKeys", rejectedRecipeKeys),
             ("includeNormalOrderDetails", JsonValue.Create(true)), ("includeNormalExecutionTargets", JsonValue.Create(true)),
             ("usage", JsonValue.Create("display")),

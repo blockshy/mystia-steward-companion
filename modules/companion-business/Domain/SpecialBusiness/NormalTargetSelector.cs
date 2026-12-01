@@ -25,8 +25,8 @@ public static partial class NormalTargetSelector
     /// 订单组合根的内部只读入口。目录、运行时及订单只按引用读取，不能为了参数袋先深复制
     /// 整个目录；公共JsonObject入口、独立输出及当前订单重绑语义保持不变。
     /// </summary>
-    internal static JsonObject SelectOrder(OrderRecommendationInput payload, JsonObject order, OrderCandidateCache? cache = null)
-        => Select(new SelectionInput(payload, order), cache);
+    internal static JsonObject SelectOrder(OrderRecommendationInput payload, JsonObject order, OrderCandidateCache? cache, bool includeAlternatives)
+        => Select(new SelectionInput(payload, order, includeAlternatives), cache);
 
     private static JsonObject Select(SelectionInput args, OrderCandidateCache? cache)
     {
@@ -39,8 +39,8 @@ public static partial class NormalTargetSelector
         var challenge = Str(s["challengeType"]);
         if (!SpecialBusinessRules.IsRegistered(challenge)) return Empty($"{SpecialBusinessRules.TextOr(Str(s["displayName"]).Trim(), SpecialBusinessRules.TextOr(challenge, "当前特殊经营"))}尚未适配普客自动化执行目标，当前订单已暂停。");
         if (challenge == SpecialBusinessRules.WackyChallenge) return SelectWacky(args, cache);
-        if (SpecialBusinessRules.IsYuyuko(challenge)) return CachedSelection(cache, args.CacheInput(), Obj(args["order"]), () => SelectYuyuko(args, cache));
-        if (challenge == SpecialBusinessRules.YuumaChallenge) return CachedSelection(cache, args.CacheInput(), Obj(args["order"]), () => SelectYuuma(args, cache));
+        if (SpecialBusinessRules.IsYuyuko(challenge)) return CachedSelection(cache, args.CacheInput(), args, () => SelectYuyuko(args, cache));
+        if (challenge == SpecialBusinessRules.YuumaChallenge) return CachedSelection(cache, args.CacheInput(), args, () => SelectYuuma(args, cache));
         return Empty();
     }
     public static JsonObject Empty(string message = "") => Object(("target", null), ("message", message));
@@ -89,17 +89,6 @@ public static partial class NormalTargetSelector
             customer["beverageNegativeTags"] = Clone(source["beverageNegativeTags"]);
         return customer;
     }
-    /// <summary>
-    /// 各取排序后的有限候选进行组合比较，控制特殊经营计算量；结果不是无限候选空间的全局最优证明。
-    /// 同分保留首次遍历到的组合，调用方负责过滤硬性失败并复核特殊评价资格。
-    /// </summary>
-    private static (JsonObject Food, JsonObject Beverage)? BestPair(IEnumerable<JsonObject> foods, IEnumerable<JsonObject> beverages, Func<JsonObject, double> foodScore, Func<JsonObject, double> beverageScore, Func<JsonObject, JsonObject, double> pairScore)
-    {
-        var fs = foods.OrderByDescending(foodScore).Take(48).ToArray(); var bs = beverages.OrderByDescending(beverageScore).Take(32).ToArray();
-        (JsonObject Food, JsonObject Beverage)? best = null; double score = 0;
-        foreach (var f in fs) foreach (var b in bs) { var next = pairScore(f, b); if (best == null || next > score) { best = (f, b); score = next; } }
-        return best;
-    }
     /// <summary>同时保存原订单匹配编号和实际执行编号，使替代方案不能脱离触发它的原始订单。</summary>
     private static JsonObject Target(JsonObject order, JsonObject food, JsonObject beverage, string reason, JsonObject? options = null)
     {
@@ -124,9 +113,22 @@ public static partial class NormalTargetSelector
         private readonly OrderRecommendationInput? _payload;
         private readonly JsonObject? _order;
         private readonly JsonNode? _rejected;
-        internal SelectionInput(JsonObject source) { _source = source; _payload = null; _order = null; _rejected = source["rejectedRecipeKeys"]; }
-        internal SelectionInput(OrderRecommendationInput payload, JsonObject order)
-        { _source = null; _payload = payload; _order = order; _rejected = payload["specialBusinessRejectedRecipeKeys"] ?? new JsonArray(); }
+        internal bool IncludeAlternatives { get; }
+        // 执行专用调用维持原有输出和缓存；只有伴随窗口详情才需要有界的展示列表。
+        internal SelectionInput(JsonObject source) { _source = source; _payload = null; _order = null; _rejected = source["rejectedRecipeKeys"]; IncludeAlternatives = false; }
+        internal SelectionInput(OrderRecommendationInput payload, JsonObject order, bool includeAlternatives)
+        { _source = null; _payload = payload; _order = order; _rejected = payload["specialBusinessRejectedRecipeKeys"] ?? new JsonArray(); IncludeAlternatives = includeAlternatives; }
+        internal double? AlternativeBudget
+        {
+            get
+            {
+                var order = Obj(this["order"]);
+                if (!IncludeAlternatives || Bool(order["isFreeOrder"]) ||
+                    SpecialBusinessRules.TextOr(Str(this["preferences"]?["recommendationBudgetPolicy"]), "block") != "block")
+                    return null;
+                return Bool(order["willPayMoney"], true) ? KoishiEvaluation.NonNegativeInt(order["fund"]) : -1;
+            }
+        }
         internal JsonNode? this[string field] => _order == null ? _source![field] : field switch
         {
             "order" => _order,

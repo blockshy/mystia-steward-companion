@@ -22,7 +22,7 @@
 
 ## 配置与测试
 
-共享 profile 当前为 schema 10，`normalGameUiEnabled`、`rareGameUiEnabled` 默认开启，全局 `gameUiEnabled` 默认关闭。`rareOrderHighlightPalette`、`normalOrderHighlightPalette` 为两个独立数组（各1–3种不重复的大写 `#RRGGBB`），数组长度同时决定辅助上限。新配置默认各两色，添加第三组时从对应冷/暖预设中补色；各类选择器提供八个快捷预设，仍可自定义。
+共享 profile 当前为 schema 11，`normalGameUiEnabled`、`rareGameUiEnabled` 默认开启，全局 `gameUiEnabled` 默认关闭。`rareOrderHighlightPalette`、`normalOrderHighlightPalette` 为两个独立数组（各1–3种不重复的大写 `#RRGGBB`），数组长度同时决定辅助上限。新配置默认各两色，添加第三组时从对应冷/暖预设中补色；各类选择器提供八个快捷预设，仍可自定义。
 
 历史数据按原版本严格验证后一次性迁移，保留有效的自定义偏好，不自动打开全局辅助；具体版本转换由[设备配置权威](local-api.md#设备配置权威)统一定义，本文不维护第二份迁移规则。在线只接受当前协议，客户端与Mod必须成套升级。全局八位声明槽是稳定身份的实现容量，不代表可配置八笔辅助订单；每类最多三笔，合计最多六笔。
 

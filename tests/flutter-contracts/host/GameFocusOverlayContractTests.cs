@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MystiaStewardCompanion.Core;
+using MystiaStewardCompanion.Business.Application;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Ui;
 
@@ -29,9 +30,10 @@ internal static partial class GameFocusOverlayContractTests
 
 
 
-            Scenario("版本2设置仓库", () => Check(GameFocusOverlayStoreContractTests.Run() == 0, "设置仓库回归失败。"));
+            Scenario("版本5设置仓库", () => Check(GameFocusOverlayStoreContractTests.Run() == 0, "设置仓库回归失败。"));
             Scenario("主方案文本与占位", VerifyPlanText);
             Scenario("首笔普客与混合现场的同一张卡片", VerifyFirstNormalCard);
+            Scenario("特殊经营原菜酒的单项价格与身份", VerifyNormalExecutionPrices);
             Scenario("身份、代次、场景及目录隔离", VerifyIdentityAndContext);
             Scenario("需求指纹和非业务采样字段", VerifyDemandFingerprint);
             Scenario("重复身份与部分采集", VerifyIncompleteAndDuplicates);
@@ -119,14 +121,14 @@ internal static partial class GameFocusOverlayContractTests
         Check(frame.Visible && frame.Rows.Count == 2, "有效经营中的两类订单应可见。");
         Check(frame.Rows[0].Heading == "1 桌 · 测试普客" && frame.Rows[0].Badges.Last().Text == "待送达", "普客桌号与状态应位于标题行。");
         Check(frame.Rows[1].Heading == "2 桌 · 测试稀客" && frame.Rows[1].Badges.Last().Text == "待送达", "稀客桌号应由零基转为一基。");
-        Contains(frame.Rows[0].Text(), "料理 · 煎豆腐", "厨具 · 油锅", "配方 · 豆腐、鸡蛋", "加料 · 海苔", "酒水 · 绿茶");
-        Contains(frame.Rows[1].Text(), "料理 · 味噌汤", "厨具 · 煮锅", "配方 · 豆腐、海苔", "加料 · 蘑菇", "酒水 · 果汁");
+        Contains(frame.Rows[0].Text(), "方案 · 煎豆腐", "煎豆腐、油锅", "配方 · 豆腐|未知、鸡蛋|未知 + 海苔|未知", " + 绿茶、合计未知");
+        Contains(frame.Rows[1].Text(), "方案 · 味噌汤", "味噌汤、煮锅", "配方 · 豆腐|未知、海苔|未知 + 蘑菇|未知", " + 果汁、合计未知");
         // 捕获之后原始JSON可被后台调用者释放或修改；已发布短文本必须保持独立。
         result["normalOrderDetailPlans"]![0]!["executionFood"]!["name"] = "意外后写";
-        Check(Compose(snapshot, plans).Rows[0].Text().Contains("料理 · 煎豆腐"), "后台输入后写污染了已冻结方案。");
+        Check(Compose(snapshot, plans).Rows[0].Text().Contains("方案 · 煎豆腐"), "后台输入后写污染了已冻结方案。");
         var pending = Compose(snapshot, GameFocusOverlayPlans.Empty);
-        Check(pending.Rows.All(row => row.Text().Contains("料理 · 加载中…") && row.Text().Contains("酒水 · 加载中…")), "尚无方案时必须保留统一占位结构。");
-        Check(pending.Rows.All(row => row.Text().Split('\n').Length == 6), "占位行数与正式方案不一致，易造成界面跳动。");
+        Check(pending.Rows.All(row => row.Text().Contains("方案 · 加载中…") && row.Text().Contains("配方 · 加载中…")), "尚无方案时必须保留统一占位结构。");
+        Check(pending.Rows.All(row => row.Text().Split('\n').Length == 3), "占位行数与正式方案不一致，易造成界面跳动。");
         var empty = Results(snapshot);
         empty["recommendations"]![0]!["executionPlans"] = new JsonArray();
         empty["normalOrderDetailPlans"]![0]!["executionFood"] = null;
@@ -347,7 +349,7 @@ internal static partial class GameFocusOverlayContractTests
         var frame = Compose(paused, plans);
         Equal(Traces(frame), new[] { "N-0001", "R-0005", "R-0022", "R-0024", "R-0025" }, "同guestId四单不能按客人去重或因全部暂停消失。");
         Check(frame.Rows.Skip(1).All(row => row.Badges[0].Text == "调度暂停" && row.Badges.Count == 2
-            && row.Text().Contains("料理 · 味噌汤")), "暂停订单应保留阶段及当前只读方案。");
+            && row.Text().Contains("方案 · 味噌汤")), "暂停订单应保留阶段及当前只读方案。");
         var resumed = Compose(WithQueue(snapshot, "R-0024"), plans);
         Equal(Traces(resumed), new[] { "N-0001", "R-0024", "R-0005", "R-0022", "R-0025" }, "恢复一单应移到暂停订单前方，仍完整保留全部现场订单。");
         Check(resumed.Rows.Single(row => row.Identity.Contains(":R-0024:")).Badges[0].Text == "稀客"
@@ -376,8 +378,8 @@ internal static partial class GameFocusOverlayContractTests
             food["productionRecipe"] = new JsonObject { ["name"] = "凉拌豆腐", ["cooker"] = "料理台", ["ingredients"] = new JsonArray("豆腐") };
             food["extraIngredients"] = new JsonArray(new JsonObject { ["name"] = "蝉蜕" });
             var text = Compose(snapshot, Capture(snapshot, result)).Rows.Single(row => row.Identity.Contains(":True:")).Text();
-            if (stored) Contains(text, "料理 · 黑暗料理", "供给 · 保温箱成品");
-            else Contains(text, "料理 · 黑暗料理", "基底 · 凉拌豆腐", "厨具 · 料理台", "配方 · 豆腐", "加料 · 蝉蜕");
+            if (stored) Contains(text, "方案 · 黑暗料理", "黑暗料理、保温箱成品");
+            else Contains(text, "方案 · 黑暗料理", "基底 · 凉拌豆腐", "凉拌豆腐、料理台", "配方 · 豆腐|未知 + 蝉蜕|未知");
             Check(!text.Contains("料理 #-1") && !text.Contains("配方 · 待确认"), "黑暗料理不能回落到不存在的目录配方。");
         }
     }
@@ -400,13 +402,21 @@ internal static partial class GameFocusOverlayContractTests
         var plans = Capture(snapshot, fixture["result"]!.AsObject());
         var frame = Compose(snapshot, plans);
         Check(frame.Rows.Count == 2 && frame.Rows.All(row => !row.Text().Contains("加载中…")), "真实生产结果无法与当前DTO精确需求对应。");
-        foreach (var row in frame.Rows) Contains(row.Text(), "料理 · 测试料理", "厨具 · 煮锅", "配方 · 豆腐", "酒水 · 测试酒水");
+        foreach (var row in frame.Rows) Contains(row.Text(), "方案 · 测试料理", "测试料理、煮锅", "配方 · 豆腐", " + 测试酒水、合计");
+        // 同一份生产结果交给真实 Worker 裁剪，再进入游戏内投影。单套摘要与多套分组
+        // 两种传输形状都须保留方案所属的酒名及组合价；完整评分无须传入游戏。
+        var summary = WorkerExecutionProjection.Build(fixture["result"]!.AsObject());
+        var focused = Compose(snapshot, Capture(snapshot, summary));
+        for (var i = 0; i < frame.Rows.Count; i++)
+            Equal(focused.Rows[i].Groups.Where(group => group.Prefix == "方案").SelectMany(group => group.Tags.Select(tag => tag.Text)),
+                frame.Rows[i].Groups.Where(group => group.Prefix == "方案").SelectMany(group => group.Tags.Select(tag => tag.Text)),
+                "生产 Worker 摘要与完整结果给相同订单展示了不同酒款或组合金额。");
         // 生产业务层有些数字是值为整数的JsonValue<double>，HTTP序列化后Flutter读成int。
         // 游戏内投影直接消费内存结果，也必须保留相同精确图片身份，不能只测手写int夹具。
         foreach (var row in frame.Rows)
         {
-            Check(Tags(row, "料理").Single().IconKey == "food:101", "真实生产内存结果中的料理ID没有正确转为图片键。");
-            Check(Tags(row, "酒水").Single().IconKey == "beverage:21", "真实生产内存结果中的酒水ID没有正确转为图片键。");
+            Check(Tags(row, "方案").First().IconKey == "food:101", "真实生产内存结果中的料理ID没有正确转为图片键。");
+            Check(Tags(row, "方案", GameFocusOverlayTone.Beverage).Single().IconKey == "beverage:21", "真实生产内存结果中的酒水ID没有正确转为图片键。");
         }
     }
 
@@ -492,7 +502,7 @@ internal static partial class GameFocusOverlayContractTests
     }
 
     private static JsonNode? Clone(JsonNode? node) => node == null ? null : JsonNode.Parse(node.ToJsonString());
-    private static string Text(this GameFocusOverlayRow row) => string.Join("\n", row.Groups.Select(group => group.Prefix + " · " + string.Join("、", group.Tags.Select(tag => tag.Text))));
+    private static string Text(this GameFocusOverlayRow row) => string.Join("\n", row.Groups.Select(group => group.Prefix + " · " + string.Concat(group.Tags.Select((tag, i) => (i == 0 ? "" : tag.JoinPrevious ? " + " : "、") + tag.Text))));
     private static string[] Traces(GameFocusOverlayFrame frame) => frame.Rows.Select(row => row.Identity.Split(':')[2]).ToArray();
 
     private static GameFocusOverlayState Update(GameFocusOverlayStore store, string json)

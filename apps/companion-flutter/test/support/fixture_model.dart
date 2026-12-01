@@ -185,6 +185,7 @@ class FixtureModel extends WorkbenchModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {}
   @override
   Future<void> updateProfile(DataMap changes) async {

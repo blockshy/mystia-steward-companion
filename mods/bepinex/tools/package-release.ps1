@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-从当前四 DLL、自包含计算进程、独立 Rust updater 和完整 Flutter Windows Release 树生成唯一规范成套包。
+从当前四 DLL、自包含计算进程 和完整 Flutter Windows Release 树生成唯一规范成套包。
 .DESCRIPTION
 本脚本仅在仓库 mods/bepinex/dist 同级执行带备份的目录事务。任何输入缺失、链接或清单
 错误都在替换旧 dist 前拒绝；不执行载荷、不安装到游戏、不发布 GitHub Release。
@@ -11,7 +11,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Configuration = 'Release',
     [string]$CompanionDirectory,
     [string]$WorkerDirectory,
-    [string]$UpdaterPath,
+
     [string]$ReadyToRunDirectory,
     [string]$ReferenceDir = $env:MYSTIA_REFERENCE_DIR
 )
@@ -31,10 +31,6 @@ if (-not $ReferenceDir) { $ReferenceDir = Join-Path $modRoot 'References' }
 if (-not $ReadyToRunDirectory) { $ReadyToRunDirectory = Join-Path $modRoot "bin/$Configuration/ready-to-run" }
 if (-not $CompanionDirectory) { $CompanionDirectory = Join-Path $repository 'apps/companion-flutter/build/windows/x64/runner/Release' }
 if (-not $WorkerDirectory) { $WorkerDirectory = Join-Path $repository "apps/companion-worker/bin/$Configuration/publish/win-x64" }
-if (-not $UpdaterPath) {
-    $cargoOutput = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repository 'native/updater/target' }
-    $UpdaterPath = Join-Path $cargoOutput 'release/mystia-steward-companion-updater.exe'
-}
 function Assert-RealTree([string]$Root) {
     $full = [IO.Path]::GetFullPath($Root)
     $cursor = $full
@@ -92,14 +88,14 @@ if ($LASTEXITCODE -ne 0) { throw '自包含计算进程运行闭包验证失败�
 Assert-NoBundledGameMedia $CompanionDirectory
 & node $portableTool check-build-tree $CompanionDirectory | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Windows 构建树含运行数据或便携专用文件；拒绝打包。' }
-foreach ($artifactInput in @($UpdaterPath, (Join-Path $CompanionDirectory 'mystia-steward-companion.exe'), (Join-Path $CompanionDirectory 'flutter_windows.dll'))) {
+foreach ($artifactInput in @((Join-Path $CompanionDirectory 'mystia-steward-companion.exe'), (Join-Path $CompanionDirectory 'flutter_windows.dll'))) {
     $item = Get-Item -LiteralPath $artifactInput -Force
     if ($item.PSIsContainer -or $item.Length -le 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "组件不可用：$artifactInput" }
 }
 # 在创建 staging 前只读检查完整 VC 运行库、许可声明及真实 PE 导入。打包不静默修复输入，
-# updater 必须静态链接 CRT，避免复制到独立 runner 后依赖恰好安装过 VS 的开发机。
-& node (Join-Path $repository 'scripts/windows-runtime.mjs') verify $CompanionDirectory $UpdaterPath | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Windows 应用本地运行库或独立 updater CRT 验证失败。' }
+# 核验 Flutter 运行树的 PE 架构、依赖及应用本地 VC 运行库。
+& node (Join-Path $repository 'scripts/windows-runtime.mjs') verify $CompanionDirectory | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Windows 应用本地运行库 验证失败。' }
 foreach ($target in @($dist,$stage,$backup)) { Assert-Managed $target }
 $oldMoved = $false
 try {
@@ -126,7 +122,7 @@ try {
             }
         }
     }
-    Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $package 'mystia-steward-companion-updater.exe')
+
     Copy-Item -LiteralPath $CompanionDirectory -Destination (Join-Path $package 'companion') -Recurse
     Copy-Item -LiteralPath $WorkerDirectory -Destination (Join-Path $package 'worker') -Recurse
     # 相同源码经不同OutputPath构建时PE摘要也可不同。统一使用本包Mod实际加载的三库，

@@ -16,6 +16,7 @@ import 'package:mystia_steward_companion/ui/page_activity.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
+import 'support/service_group_fixture.dart';
 
 /// 主方案、候选、原订单、特殊执行使用不同名称，防止页面无意中把它们拼成一个方案。
 /// 所有动作只记录到内存；不连接游戏、不访问原生偏好，也不依赖推荐算法。
@@ -275,15 +276,15 @@ void main() {
       '主方案酒水',
       '特殊执行料理',
       '特殊执行酒水',
-      '豆腐',
-      '海苔',
-      '竹笋',
+      '豆腐|未知',
+      '海苔|未知',
+      '竹笋|未知',
     ]) {
       await revealFocus(tester, focusText(text));
       expect(focusText(text), findsOneWidget);
     }
-    await revealFocus(tester, focusText('蘑菇').first);
-    expect(focusText('蘑菇'), findsNWidgets(2));
+    await revealFocus(tester, focusText('蘑菇|3').first);
+    expect(focusText('蘑菇|3'), findsNWidgets(2));
     expect(focusText('不可误用的备选酒水'), findsNothing);
     expect(focusText('不可误用的独立酒水候选'), findsNothing);
     await revealFocus(tester, focusText('阻断 · 食材不足'));
@@ -306,12 +307,28 @@ void main() {
     ]);
     expect(model.writes, isEmpty);
     expect(model.localWrites, isEmpty);
-    expect(model.reads, [
-      '/favorites',
-      '/favorites',
-      '/ui/focus-overlay',
-    ], reason: '进入专注切换到收藏与宿主显示配置资源组；读取不会写游戏。');
+    expect(model.reads, ['/ui/focus-overlay'], reason: '只有专注页需要读取宿主浮窗配置。');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('专注隐藏库存只撤去库存后缀，重复材料及已发布方案仍按原顺序保留', (tester) async {
+    final model = _FocusModel();
+    addTearDown(model.dispose);
+    records(model.recommendations['recommendations']).first['displayPlans'] =
+        servicePlanFixture();
+    await open(tester, model);
+    await focus(tester);
+    expect(focusText('基础配料1|3'), findsOneWidget);
+    expect(focusText('方案1'), findsNothing);
+    await preferences(tester);
+    await tester.ensureVisible(toggle('serviceFocusShowStock'));
+    await tester.tap(toggle('serviceFocusShowStock'));
+    await tester.pumpAndSettle();
+    await revealFocus(tester, focusText('基础配料1'));
+    expect(focusText('基础配料1|3'), findsNothing);
+    expect(focusText('基础配料1'), findsOneWidget);
+    expect(focusText('方案1'), findsNothing);
+    expect(model.localWrites.last, {'serviceFocusShowStock': false});
   });
 
   testWidgets('调度暂停排在所有非暂停订单后且优先于稀客优先设置', (tester) async {
@@ -423,54 +440,54 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('专注收藏按钮可独立隐藏并持久恢复，不影响制作字段或共享配置', (tester) async {
+  testWidgets('专注卡片逐个配方显示实际酒水，隐藏字段继续生效', (tester) async {
     final model = _FocusModel();
     addTearDown(model.dispose);
     final item = records(model.recommendations['recommendations']).first;
-    item['customer'] = {'id': 7, 'name': '稀客甲'};
-    object(
-      object(records(item['executionPlans']).first['food'])['recipe'],
-    )['id'] = 11;
-    model.resources['/favorites'] = {
-      'recipes': <DataMap>[],
-      'beverages': <DataMap>[],
-    };
-    final profile = Map<String, Object?>.of(model.profile);
+    item['displayPlans'] = servicePlanFixture();
     await open(tester, model);
     await focus(tester);
-    await revealFocus(tester, focusText('收藏料理'));
-    expect(focusText('收藏料理'), findsOneWidget);
+    expect(focusText('主料理1'), findsOneWidget);
+    expect(focusText('配酒1'), findsOneWidget);
+    expect(focusText('主料理3'), findsNothing);
     await preferences(tester);
-    await tester.ensureVisible(toggle(serviceFocusFavoritesPreference));
-    expect(
-      tester.widget<FSwitch>(toggle(serviceFocusFavoritesPreference)).value,
-      isTrue,
-    );
-    await tester.tap(toggle(serviceFocusFavoritesPreference));
+    await tester.ensureVisible(toggle('serviceFocusShowBeverage'));
+    await tester.tap(toggle('serviceFocusShowBeverage'));
     await tester.pumpAndSettle();
-    expect(model.localWrites.single, {serviceFocusFavoritesPreference: false});
     await preferences(tester);
-    await revealFocus(tester, focusText('主方案料理'));
-    expect(focusText('收藏料理'), findsNothing);
-    expect(focusText('收藏酒水'), findsNothing);
-    expect(focusText('主方案料理'), findsOneWidget);
-    expect(focusText('制作信息已全部隐藏，可在“专注显示”中重新开启。'), findsNothing);
-    expect(model.profile, profile);
+    await revealFocus(tester, focusText('主料理1'));
+    expect(focusText('配酒1'), findsNothing);
+    expect(focusText('主料理1'), findsOneWidget);
     expect(model.writes, isEmpty);
-    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('专注只显示酒水也能定位做法，同名的不同酒水按真实身份保留', (tester) async {
+    final model = _FocusModel();
+    addTearDown(model.dispose);
+    for (final key in [
+      'serviceFocusShowFood',
+      'serviceFocusShowCooker',
+      'serviceFocusShowIngredients',
+      'serviceFocusShowExtras',
+    ]) {
+      model.localPreferences[key] = false;
+    }
+    model.localPreferences[PlanDisplayScope.focus.preferenceKey('dishLimit')] =
+        2;
+    final plans = servicePlanFixture().take(2).toList();
+    for (final (i, plan) in plans.indexed) {
+      plan['beverage'] = {'id': 87 + i, 'name': '同名酒'};
+    }
+    records(model.recommendations['recommendations']).first['displayPlans'] =
+        plans;
     await open(tester, model);
     await focus(tester);
-    await revealFocus(tester, focusText('主方案料理'));
-    expect(focusText('收藏料理'), findsNothing);
-    await preferences(tester);
-    await tester.ensureVisible(toggle(serviceFocusFavoritesPreference));
-    await tester.tap(toggle(serviceFocusFavoritesPreference));
-    await tester.pumpAndSettle();
-    await preferences(tester);
-    await revealFocus(tester, focusText('收藏料理'));
-    expect(focusText('收藏料理'), findsOneWidget);
-    expect(model.localWrites.last, {serviceFocusFavoritesPreference: true});
-    expect(model.writes, isEmpty);
+    expect(focusText('主料理1'), findsNothing);
+    expect(focusText('基础1'), findsNothing);
+    expect(focusText('方案2'), findsOneWidget);
+    expect(focusText('同名酒'), findsNWidgets(2));
+    expect(focusText('合计 40'), findsOneWidget);
+    expect(focusText('首选'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -782,7 +799,7 @@ void main() {
         expect(rect.bottom, lessThanOrEqualTo(viewport.bottom));
       }
       await preferences(tester);
-      await tester.ensureVisible(toggle('serviceFocusShowBeverage'));
+      await revealFocus(tester, toggle('serviceFocusShowBeverage'));
       await tester.tap(toggle('serviceFocusShowBeverage'));
       await tester.pumpAndSettle();
       expect(model.localPreferences['serviceFocusShowBeverage'], false);

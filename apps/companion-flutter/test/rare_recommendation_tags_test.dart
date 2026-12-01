@@ -90,6 +90,7 @@ class _TagModel extends RichPreviewWorkbenchModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     queries.add({
       'kind': kind,
@@ -441,19 +442,7 @@ void main() {
       'foodTag': '素',
       'beverageTag': '清爽',
     });
-    // 收藏键必须与刚提交的点单需求一致，不能落成标签序号或原自由文本字段的旧值。
-    await tester.tap(find.text('加入收藏'));
-    await tester.pumpAndSettle();
-    expect(model.mutations.last.$1, '/favorites/add-recipe');
-    expect(model.mutations.last.$2['customerId'], '301');
-    expect(model.mutations.last.$2['foodTag'], '素');
-    await tester.tap(find.text('酒水'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('加入收藏'));
-    await tester.pumpAndSettle();
-    expect(model.mutations.last.$1, '/favorites/add-beverage');
-    expect(model.mutations.last.$2['customerId'], '301');
-    expect(model.mutations.last.$2['beverageTag'], '清爽');
+    expect(model.mutations, isEmpty, reason: '选择需求和查看推荐只读，不发送写入');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -461,6 +450,8 @@ void main() {
   testWidgets('换稀客保留交集标签，不合法时取新客人首项并停止旧查询', (tester) async {
     final model = _TagModel();
     await open(tester, model);
+    await tester.tap(find.text('料理参考'));
+    await tester.pumpAndSettle();
     await choose(tester, 'rare-customer-selector', '合成稀客甲');
     await choose(tester, 'rare-food-tag-selector', '素');
     await choose(tester, 'rare-beverage-tag-selector', '清爽');
@@ -556,6 +547,8 @@ void main() {
   testWidgets('目录轮询移除所选标签后同步首项且撤销旧结果', (tester) async {
     final model = _TagModel();
     await open(tester, model);
+    await tester.tap(find.text('料理参考'));
+    await tester.pumpAndSettle();
     await choose(tester, 'rare-customer-selector', '合成稀客甲');
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pumpAndSettle();

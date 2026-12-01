@@ -69,6 +69,7 @@ foreach ($relative in $components + @('package-manifest.json')) {
 }
 Check ([IO.File]::ReadAllText((Join-Path $plugin 'user-data/update-status.json')) -ceq 'old-BepInEx/plugins/mystia-steward-companion/user-data/update-status.json') 'update-status 未保留。'
 Check ([IO.File]::ReadAllText((Join-Path $plugin 'logs/note.txt')) -ceq 'old-BepInEx/plugins/mystia-steward-companion/logs/note.txt') '原插件额外文件未保留。'
+Check (-not (Test-Path -LiteralPath (Join-Path $plugin 'mystia-steward-companion-updater.exe'))) '手工替换后旧更新器仍在活动目录。'
 Check (-not (Test-Path -LiteralPath (Join-Path $plugin 'worker/retired-component.dll'))) '旧Worker受管理文件错误地被当作用户文件保留。'
 Check ((Snapshot (Join-Path $record 'plugin-backup')) -ceq $beforePlugin) '工作区原件备份与完整原插件不一致。'
 Check ((Snapshot $saves) -ceq $saveBefore) '成功安装修改了存档。'

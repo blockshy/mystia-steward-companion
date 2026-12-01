@@ -29,7 +29,6 @@ try
                     ProtocolVersion = 1, ProfileSchemaVersion = CompanionDeviceAuthorityStore.ProfileSchemaVersion,
                     Platform = "windows", AppVersion = "test", Profile = JsonSerializer.SerializeToElement(input["profile"]),
                 }, DateTime.UtcNow);
-                File.WriteAllText(Path.Combine(directory, "favorites.json"), input["favorites"]!.ToJsonString());
                 File.WriteAllText(Path.Combine(directory, "custom.json"), input["customRecipes"]!.ToJsonString());
                 initialized = true;
             }

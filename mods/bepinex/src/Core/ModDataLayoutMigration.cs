@@ -37,6 +37,14 @@ internal static partial class ModDataLayoutMigration
     internal static void EnsureReady(ModDataPaths paths, Action<IReadOnlyList<ModConfigEntry>> validateConfig,
         Action<string>? checkpoint = null, Func<string, bool>? isLegacyCompanion = null)
     {
+        // prepared 状态可能仍依赖旧收藏的哈希。先完成原事务，再在同一把布局锁内退役该文件。
+        EnsureLayoutReady(paths, validateConfig, checkpoint, isLegacyCompanion);
+        RetireFavoriteFiles(paths);
+    }
+
+    private static void EnsureLayoutReady(ModDataPaths paths, Action<IReadOnlyList<ModConfigEntry>> validateConfig,
+        Action<string>? checkpoint, Func<string, bool>? isLegacyCompanion)
+    {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(validateConfig);
         RequireOrdinaryPath(paths.Root);
@@ -118,7 +126,6 @@ internal static partial class ModDataLayoutMigration
     {
         ["legacy-plugin.cfg"] = paths.LegacyPluginConfigPath,
         ["current-plugin.cfg"] = paths.PluginConfigPath,
-        ["favorites.json"] = paths.FavoritesPath,
         ["custom-recipes.json"] = paths.CustomRecipesPath,
         ["custom-recipes.json.v1.backup"] = paths.CustomRecipesPath + ".v1.backup",
         ["companion-devices.json"] = paths.DeviceAuthorityPath,
@@ -135,6 +142,66 @@ internal static partial class ModDataLayoutMigration
             if (bytes != null) result.Add(key, bytes);
         }
         return result;
+    }
+
+    /// <summary>
+    /// 只丢弃运行目录和本 Mod 创建的布局备份中的收藏。完成记录与备份清单分别原子去除收藏项，
+    /// 最后清理文件；任一步中断均可在下次启动重做。用户自行保存的归档与自定义配方不会被遍历。
+    /// </summary>
+    private static void RetireFavoriteFiles(ModDataPaths paths)
+    {
+        const string obsolete = "favorites.json";
+        var lockPath = Path.Combine(paths.Root, ".layout-migration.lock");
+        RequireOrdinaryPath(lockPath);
+        using var ownership = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var state = ReadState(paths.LayoutStatePath, out var stateHash);
+        if (state?.Status != "complete") throw new ModDataValidationException("布局迁移尚未完成，暂缓清理旧收藏。");
+        RequireOrdinaryPath(paths.MigrationBackupRoot);
+        // 已完成布局允许用户自行移走历史备份，仍须清理活动文件及状态中的旧引用。
+        foreach (var directory in Directory.Exists(paths.MigrationBackupRoot)
+            ? Directory.EnumerateDirectories(paths.MigrationBackupRoot) : Enumerable.Empty<string>())
+        {
+            // 正式目录与原版本生成的中断暂存目录共用同一 GUID；未知名称不属于迁移器。
+            var folder = Path.GetFileName(directory);
+            var staging = folder.StartsWith(".layout-v1-", StringComparison.Ordinal)
+                && folder.EndsWith(".pending", StringComparison.Ordinal);
+            var name = staging ? folder[1..^".pending".Length] : folder;
+            if (!name.StartsWith("layout-v1-", StringComparison.Ordinal)
+                || !Guid.TryParseExact(name["layout-v1-".Length..], "N", out _)) continue;
+            RequireOrdinaryPath(directory);
+            var saved = Path.Combine(directory, obsolete);
+            RequireOrdinaryPath(saved);
+            var manifestPath = Path.Combine(directory, "manifest.json");
+            var manifest = ReadState(manifestPath, out var manifestHash);
+            // 暂存可能在写清单前中断。只删除这个私有暂存命名空间内的已知收藏文件；
+            // 正式目录必须持有可验证的匹配清单，不能仅凭相似名称清理用户归档。
+            if (manifest == null && staging) { File.Delete(saved); continue; }
+            if (manifest?.Status != "prepared" || manifest.BackupDirectory != name) continue;
+            if (manifest.Files.Any(row => row.Key == obsolete))
+            {
+                manifest.Files = manifest.Files.Where(row => row.Key != obsolete).ToArray();
+                DurablePublish(manifestPath, JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions), manifestHash);
+            }
+            File.Delete(saved);
+        }
+        if (state.Files.Any(row => row.Key == obsolete))
+        {
+            state.Files = state.Files.Where(row => row.Key != obsolete).ToArray();
+            DurablePublish(paths.LayoutStatePath, JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions), stateHash);
+        }
+        var active = Path.Combine(paths.Root, obsolete);
+        RequireOrdinaryPath(active);
+        File.Delete(active);
+        // 旧收藏仓库的 AtomicFile 在写入中被终止时可能留下精确格式的暂存文件；
+        // 私人归档及相似文件名保留，不读取已经决定丢弃的收藏正文。
+        const string prefix = ".favorites.json.";
+        foreach (var pending in Directory.EnumerateFiles(paths.Root, prefix + "*.tmp"))
+        {
+            var file = Path.GetFileName(pending);
+            if (!Guid.TryParseExact(file[prefix.Length..^4], "N", out _)) continue;
+            RequireOrdinaryPath(pending);
+            File.Delete(pending);
+        }
     }
 
     private static byte[] PrepareConfiguration(IReadOnlyDictionary<string, byte[]> files,

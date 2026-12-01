@@ -177,7 +177,10 @@ class CompanionSession {
       if (!_active(epoch)) return;
       if (jsonInt(health, 'clientProtocolVersion', fallback: 0) !=
           interactionProtocolVersion) {
-        throw const ApiException('incompatible', '需要安装新客户端对应的成套 Mod。');
+        throw const ApiException(
+          'incompatible',
+          '客户端与 Mod 的协议版本不同，请手动安装同一版本的完整文件包。',
+        );
       }
       final authority = await api.register(
         platform: platform,

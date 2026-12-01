@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:mystia_steward_companion/app/steward_app.dart';
 import 'package:mystia_steward_companion/app/workbench_model.dart';
+import 'package:mystia_steward_companion/features/service_grouped_plans.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/steward_select.dart';
 
@@ -55,9 +56,11 @@ class _AutomaticModel extends FixtureModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) {
     requests.add({
       'kind': kind,
+      if (includeDisplayPlans) 'includeDisplayPlans': true,
       'place': selectedPlace,
       'customerId': customerId,
       'foodTag': foodTag,
@@ -157,6 +160,8 @@ void main() {
     for (final rare in [false, true]) {
       if (rare) {
         await tester.tap(find.text('稀客'));
+        await tester.pump();
+        await tester.tap(find.text('料理参考'));
         await settleQuery(tester);
       }
       // 故意混入同名客人字段，验证通用数据里即使存在该字段也不能扩大筛选范围。
@@ -183,7 +188,18 @@ void main() {
         of: field,
         matching: find.byType(EditableText),
       );
-      await tester.tap(find.text('料理'));
+      // 卡片也显示同名的左栏标题；点击导航控件本身才能验证类别切换。
+      final categories = find.byWidgetPredicate(
+        (widget) =>
+            widget is WorkspaceTabs<String> &&
+            widget.items.containsKey('recipes'),
+      );
+      await tester.tap(
+        find.descendant(
+          of: categories,
+          matching: find.text(rare ? '料理参考' : '料理'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(tester.widget<StewardField>(field).hint, '筛选料理名称');
       await tester.enterText(input, '专属客人');
@@ -198,7 +214,12 @@ void main() {
         tester.widget<DenseListDetail>(find.byType(DenseListDetail)).items,
         hasLength(1),
       );
-      await tester.tap(find.text('酒水'));
+      await tester.tap(
+        find.descendant(
+          of: categories,
+          matching: find.text(rare ? '酒水参考' : '酒水'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(tester.widget<StewardField>(field).hint, '筛选酒水名称');
       expect(
@@ -214,6 +235,76 @@ void main() {
       expect(model.requests.length, count);
     }
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('手动稀客默认显示完整配对，筛选酒水只留下确有该酒的做法', (tester) async {
+    final model = _AutomaticModel();
+    await open(tester, model);
+    model.pending.single.complete();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('稀客'));
+    await settleQuery(tester);
+    expect(model.requests.last['includeDisplayPlans'], isTrue);
+    final plans = [
+      for (var i = 1; i <= 2; i++)
+        {
+          'foodId': i,
+          'name': '料理$i',
+          'beverage': {'id': i, 'name': '酒$i'},
+          'estimatedPrice': 60 + i,
+          'variants': [
+            for (var j = 1; j <= 2; j++)
+              {
+                'recipeId': i,
+                'cooker': '煮锅',
+                'baseIngredients': [
+                  {'id': 1, 'name': '豆腐'},
+                ],
+                'extraIngredients': [
+                  {'id': j, 'name': '加料$j'},
+                ],
+              },
+          ],
+        },
+    ];
+    model.pageResult = {
+      'displayPlans': plans,
+      'recipes': [
+        {
+          'recipe': {'name': '未配对的单品'},
+        },
+      ],
+    };
+    model.pending.last.complete();
+    model.publish();
+    await tester.pumpAndSettle();
+    final cards = find.byType(ServiceGroupedPlans);
+    expect(find.text('手动试配 · 未关联桌位预算'), findsOneWidget);
+    expect(find.text('首选'), findsNothing);
+    expect(find.text('未配对的单品'), findsNothing);
+    final previous = model.requests.length;
+    final input = find.descendant(
+      of: find.byKey(const ValueKey('recommendation-name-filter')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(input, '酒2');
+    await tester.pumpAndSettle();
+    final matched = records(
+      tester.widget<ServiceGroupedPlans>(cards).item['displayPlans'],
+    );
+    expect(matched, [plans[1]], reason: '搜索保留原整套的酒水、标价与两种配方及其顺序');
+    expect(find.text('料理2'), findsOneWidget);
+    expect(
+      find.descendant(of: cards, matching: find.text('酒2')),
+      findsOneWidget,
+    );
+    expect(find.text('合计 62'), findsOneWidget);
+    expect(find.text('酒1'), findsNothing);
+    await tester.enterText(input, '不存在的酒水');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的方案'), findsOneWidget);
+    expect(model.requests.length, previous);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -308,6 +399,7 @@ void main() {
     await settleQuery(tester);
     expect(model.requests.last, {
       'kind': 'rare',
+      'includeDisplayPlans': true,
       'place': '地点乙',
       'customerId': 301,
       'foodTag': '鲜',

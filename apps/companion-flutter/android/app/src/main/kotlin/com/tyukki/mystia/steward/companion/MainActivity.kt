@@ -3,9 +3,7 @@ package com.tyukki.mystia.steward.companion
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
-import android.content.Intent
 import android.hardware.input.InputManager
-import android.net.Uri
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -190,14 +188,6 @@ class MainActivity : FlutterActivity(), PlatformHostApi, InputManager.InputDevic
         val input = controller.poll(focused)
         return PlatformInput(focused, input.connected, input.buttons, input.leftX, input.leftY,
             input.leftTrigger, input.rightTrigger, 0, initialize())
-    }
-    override fun openExternalUrl(url: String): Boolean {
-        // 仅本项目发布页可离开客户端；不能通过Pigeon绕过Dart的URL白名单。
-        require(Regex("https://github\\.com/blockshy/mystia-steward-companion/releases(?:/latest|/tag/[A-Za-z0-9._-]+)?").matches(url)) {
-            "只允许打开夜雀管家的 GitHub 发布页面。"
-        }
-        return try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))); true }
-        catch (_: android.content.ActivityNotFoundException) { false }
     }
     /** 密文信封为版本字节、12 字节 IV 和 GCM 密文；存储键作为 AAD 防止跨键置换。 */
     override fun readSecret(key: String): String? {

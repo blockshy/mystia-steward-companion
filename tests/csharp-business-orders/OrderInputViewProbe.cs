@@ -11,9 +11,9 @@ internal static class OrderInputViewProbe
     {
         var before = input.ToJsonString();
         var snapshot = Obj(input["snapshot"]); var data = Obj(input["data"]); var preferences = Obj(input["preferences"]);
-        var favorites = Obj(input["favorites"]); var custom = Obj(input["customRecipes"]); var rejected = Arr(input["rejected"]);
-        var original = BusinessQueries.BuildOrderPayload(snapshot, data, preferences, favorites, custom, rejected);
-        var view = BusinessQueries.BuildOrderInput(snapshot, data, preferences, favorites, custom, rejected);
+        var custom = Obj(input["customRecipes"]); var rejected = Arr(input["rejected"]);
+        var original = BusinessQueries.BuildOrderPayload(snapshot, data, preferences, custom, rejected);
+        var view = BusinessQueries.BuildOrderInput(snapshot, data, preferences, custom, rejected);
         if (original.ToJsonString() != view.ToJsonString()) throw new InvalidOperationException("只读视图改变了完整字段顺序、null或标量编码。");
         var expected = OrderRecommendationService.Evaluate(original).ToJsonString();
         var cache = new OrderCandidateCache();

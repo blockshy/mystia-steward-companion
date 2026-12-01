@@ -127,6 +127,29 @@ PlatformInput input({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('首次读取仅清除退役本机字段，保留其它设置，后续合并写入也不能恢复旧值', () async {
+    final host = MemoryHost()
+      ..contents =
+          '{"serviceFocusShowFavorites":true,"serviceOrderPlanLimit":3,"serviceBeverageLimit":3,"serviceDishLimit":2,"serviceVariantLimit":3,"updateReminderDeferred":true,"fontScalePercent":150}';
+    final platform = CompanionPlatform(host: host);
+    addTearDown(platform.dispose);
+    expect(await platform.readPreferences(), {'fontScalePercent': 150});
+    expect(jsonDecode(host.contents!), {'fontScalePercent': 150});
+    await Future.wait([
+      platform.writePreferences({'themeMode': 'dark'}),
+      platform.writePreferences({
+        'serviceFocusShowFavorites': false,
+        'serviceDishLimit': 3,
+        'serviceRareDishLimit': 8,
+      }),
+    ]);
+    expect(jsonDecode(host.contents!), {
+      'fontScalePercent': 150,
+      'themeMode': 'dark',
+      'serviceRareDishLimit': 8,
+    });
+  });
+
   test('历史偏好解析前置且保留原文字节形式，拒绝坏根和敏感字段', () async {
     final host = LegacyImportHost();
     final platform = CompanionPlatform(host: host);

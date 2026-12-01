@@ -184,8 +184,21 @@ JsonMap legacySortFixture(String preset) {
   };
 }
 
+/// 宿主 1～10 代和本机检查点具有相同四个旧字段；参照值由夹具独立指定。
+const legacyFavoritePreferences = <String, bool>{
+  'pinFavoriteRecipeEnabled': true,
+  'pinFavoriteBeverageEnabled': false,
+  'autoPrepRecipeFavoritesOnly': false,
+  'autoPrepBeverageFavoritesOnly': true,
+};
+
+JsonMap retainedPreferences(JsonMap input) =>
+    Map.of(input)
+      ..removeWhere((key, _) => legacyFavoritePreferences.containsKey(key));
+
 JsonMap legacyProfileFixture(int version, {JsonMap? sort}) {
   final profile = Map<String, Object?>.of(CompanionProfile.defaults().json)
+    ..addAll(legacyFavoritePreferences)
     ..removeWhere(
       (key, _) =>
           (CompanionProfile.gameUiKindFields.contains(key) ||
@@ -208,7 +221,15 @@ JsonMap legacyProfileFixture(int version, {JsonMap? sort}) {
 void validateModels() {
   final profile = CompanionProfile.defaults();
   // v9共享名单保持启用，但新规则必须由用户明确开启；不能因新增能力接管旧暂停单。
+  final v10 = {...profile.json, ...legacyFavoritePreferences};
+  check(
+    canonicalJson(CompanionProfile.fromCheckpoint(v10, 10).json) ==
+        canonicalJson(profile.json),
+    'v10 检查点只舍弃收藏偏好。',
+  );
+  expectFormat(() => CompanionProfile(v10));
   final v9 = Map<String, Object?>.of(profile.json)
+    ..addAll(legacyFavoritePreferences)
     ..removeWhere(
       (key, _) => CompanionProfile.autoResumeDefaults.containsKey(key),
     )
@@ -220,7 +241,10 @@ void validateModels() {
   check(canonicalJson(v9) == originalV9, 'v9迁移不能原地改写checkpoint。');
   check(
     canonicalJson(migratedV9.json) ==
-        canonicalJson({...v9, ...CompanionProfile.autoResumeDefaults}),
+        canonicalJson({
+          ...retainedPreferences(v9),
+          ...CompanionProfile.autoResumeDefaults,
+        }),
     'v9必须保留完整名单与辅助偏好，仅补默认关闭的等待条规则。',
   );
   for (final position in ['front', 'tail']) {
@@ -516,6 +540,7 @@ void validateModels() {
   final v5 =
       <String, Object?>{
           ...profile.json,
+          ...legacyFavoritePreferences,
           'orderHighlightPalette': oldColors,
           'rareGuestParticipationModuleEnabled': true,
           'managedRareGuestIds': [7, 8],
@@ -550,6 +575,7 @@ void validateModels() {
   final v6 =
       <String, Object?>{
         ...migratedV5.json,
+        ...legacyFavoritePreferences,
         'rareHighlightOrderCount': 1,
         'normalHighlightOrderCount': 8,
         'rareOrderHighlightPalette': ['#123456', '#234567'],
@@ -565,7 +591,7 @@ void validateModels() {
   check(
     canonicalJson(migratedV6.json) ==
         canonicalJson(
-          Map<String, Object?>.of(v6)
+          retainedPreferences(v6)
             ..remove('rareHighlightOrderCount')
             ..remove('normalHighlightOrderCount')
             ..addAll({
@@ -655,6 +681,7 @@ void validateModels() {
       final source =
           <String, Object?>{
             ...profile.json,
+            ...legacyFavoritePreferences,
             for (final kind in ['rare', 'normal'])
               '${kind}OrderHighlightPalette':
                   (customized ? oldColors : previousDefaults[kind]!)
@@ -707,6 +734,7 @@ void validateModels() {
   final v8 =
       <String, Object?>{
         ...savedCurrent.json,
+        ...legacyFavoritePreferences,
         'gameUiEnabled': false,
         'normalSeatHighlightEnabled': true,
         'rareGameUiPinningEnabled': true,
@@ -721,7 +749,7 @@ void validateModels() {
   check(
     canonicalJson(migratedV8.json) ==
         canonicalJson({
-          ...v8,
+          ...retainedPreferences(v8),
           ...CompanionProfile.autoResumeDefaults,
           'normalGameUiEnabled': true,
           'rareGameUiEnabled': true,
@@ -788,6 +816,15 @@ void validateModels() {
   expectFormat(() => profile.copyWith({'autoNormalTakeBeverage': true}));
   expectFormat(() => profile.copyWith({'rareTargetHighlightColor': '#abcdef'}));
   expectFormat(() => PageQuery.rare(-1));
+  check(
+    !PageQuery.rare(1).json.containsKey('includeDisplayPlans') &&
+        PageQuery.rare(
+              1,
+              includeDisplayPlans: true,
+            ).json['includeDisplayPlans'] ==
+            true,
+    '完整配对查询显式选择，旧单品查询保持原协议形状',
+  );
   expectFormat(() => PageQuery.normal('x' * 101));
   for (final invalid in [
     'https://127.0.0.1:32145',
@@ -1148,7 +1185,8 @@ Future<void> validateLiveOrdersBeforeBusiness() async {
   Completer<JsonMap>? response;
   final entered = Completer<void>();
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices') return authority;
     if (path == '/snapshot') return snapshot;
     if (path == '/business/status') {
@@ -1260,7 +1298,8 @@ Future<void> validateOrderDisplayContinuity() async {
   };
   var reply = result('stable-old', original);
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices') return authority;
     if (path == '/snapshot') return snapshot;
     if (path == '/business/status') return reply;
@@ -1390,7 +1429,8 @@ Future<void> validateSnapshotPresentationToken() async {
   };
   var unchanged = false;
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices') return authority;
     if (path == '/snapshot')
       return unchanged
@@ -1467,7 +1507,8 @@ Future<void> validateSession() async {
   var writes = 0;
   var resetRequests = 0;
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices') return authority;
     if (path == '/snapshot') {
       if (failSnapshot) throw const ApiException('offline', '合成连接中断');
@@ -1695,7 +1736,8 @@ Future<void> validateSessionResources() async {
     },
   };
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices')
       return authorityJson();
     if (path == '/snapshot') return snapshotJson();
@@ -1886,7 +1928,8 @@ Future<void> validateQueryLifecycle() async {
     },
   };
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices')
       return authorityJson();
     if (path == '/snapshot') return snapshotJson();
@@ -1994,7 +2037,8 @@ Future<void> validatePageSubscriptionRaces() async {
   Completer<void>? openGate, openEntered, updateGate, updateEntered;
   var failCancellation = false;
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': 2};
+    if (path == '/health')
+      return {'clientProtocolVersion': interactionProtocolVersion};
     if (path == '/devices/register' || path == '/devices')
       return authorityJson();
     if (path == '/snapshot') return snapshotJson();
@@ -2148,7 +2192,10 @@ Future<void> validateHandshakeAndResume() async {
   var compatible = false;
   Completer<JsonMap>? delayedSnapshot;
   final transport = FakeTransport((method, path, body, revision) async {
-    if (path == '/health') return {'clientProtocolVersion': compatible ? 2 : 1};
+    if (path == '/health')
+      return {
+        'clientProtocolVersion': compatible ? interactionProtocolVersion : 1,
+      };
     if (path == '/devices/register' || path == '/devices')
       return authorityJson();
     if (path == '/snapshot') return delayedSnapshot?.future ?? snapshotJson();
@@ -2320,7 +2367,8 @@ Future<void> validateRealHost() async {
     final primary = api('p0-old-device-00000001');
     final secondary = api('flutter-secondary-00001');
     check(
-      (await primary.read('/health'))['clientProtocolVersion'] == 2,
+      (await primary.read('/health'))['clientProtocolVersion'] ==
+          interactionProtocolVersion,
       '服务端没有新版协议握手。',
     );
     var p = await primary.register(
@@ -2801,10 +2849,6 @@ class RecordingHttpTransport extends DartIoTransport {
 
 /// 与产品手工写表一致的拒绝矩阵；每条端点验证查看设备、缺失修订和过期修订。
 const manualWritePaths = [
-  '/favorites/add-recipe',
-  '/favorites/remove-recipe',
-  '/favorites/add-beverage',
-  '/favorites/remove-beverage',
   '/custom-recipes/upsert',
   '/custom-recipes/remove',
   '/custom-recipes/settings',
@@ -2822,8 +2866,6 @@ const manualWritePaths = [
   '/logs/packages/delete',
   '/diagnostics/automation-decision',
   '/local-api/config',
-  '/updates/download',
-  '/updates/install-on-exit',
 ];
 
 /// 正向资源测试固定使用调用前已读取的修订，绝不遇到拒绝后自动读取新修订重放写入。
@@ -2862,74 +2904,30 @@ Future<void> validateResources(CompanionApi source) async {
       (await source.devices()).authorityRevision,
     ),
   );
-  final initialUpdate = await api.updateStatus();
-  check(initialUpdate['state'] == 'disabled', '隔离宿主不应启动真实更新网络请求。');
-  await expectApiError(() => api.write('/updates/check'), 'business-rejected');
-  final failedUpdate = await api.updateStatus();
-  check(
-    failedUpdate['ok'] == true &&
-        jsonString(failedUpdate, 'error').isNotEmpty &&
-        failedUpdate['staged'] == false,
-    '更新读取应保留历史错误及完整资源事实，而不能把读取错误混同为新的安装写入。',
-  );
+  final manualSession = await api.openPageSession();
   final rare = (await api.updatePageSession(
-    await api.openPageSession(),
+    manualSession,
     1,
     PageQuery.rare(1, foodTag: '甜', beverageTag: '低酒精'),
   ))!;
   check(rare.json['protocolVersion'] == 1, '稀客页面查询协议不匹配。');
-  final initial = await api.read('/favorites');
-  check(
-    jsonObjects(initial['recipes']).isEmpty &&
-        jsonObjects(initial['beverages']).isEmpty,
-    '合成宿主意外读取了真实收藏。',
+  // 用真实回环 HTTP 验证完整方案开关从 Dart 查询到生产请求路由；合成宿主的运行时目录为空。
+  // 有库存时的 Worker 实际菜酒返回另由宿主页面订阅用例覆盖。
+  final manualPlans = await api.updatePageSession(
+    manualSession,
+    2,
+    PageQuery.rare(
+      1,
+      foodTag: '甜',
+      beverageTag: '低酒精',
+      includeDisplayPlans: true,
+    ),
   );
-  final addRecipe = await api.write(
-    '/favorites/add-recipe',
-    query: {
-      'customerId': '1',
-      'customerName': '合成稀客',
-      'foodTag': '甜',
-      'recipeId': '5',
-      'extraIngredientIds': '3,2,3',
-    },
-  );
-  final recipe = jsonObjects(jsonMap(addRecipe['favorites'])['recipes']).single;
-  check(
-    recipe['customerName'] == '合成稀客' &&
-        canonicalJson(recipe['extraIngredientIds']) == '[2,3]',
-    '收藏中文参数或服务端配料规范化丢失。',
-  );
-  final addBeverage = await api.write(
-    '/favorites/add-beverage',
-    query: {
-      'customerId': '1',
-      'customerName': '合成稀客',
-      'beverageTag': '低酒精',
-      'beverageId': '7',
-    },
-  );
-  final beverage = jsonObjects(jsonMap(addBeverage['favorites'])['beverages'])
-      .single;
-  check(beverage['beverageId'] == 7, '饮料收藏未经过真实 store。');
-  await api.write(
-    '/favorites/remove-recipe',
-    query: {'id': jsonString(recipe, 'id')},
-  );
-  await api.write(
-    '/favorites/remove-beverage',
-    query: {'id': jsonString(beverage, 'id')},
-  );
-  final removed = await api.read('/favorites');
-  check(
-    jsonObjects(removed['recipes']).isEmpty &&
-        jsonObjects(removed['beverages']).isEmpty,
-    '收藏删除未落盘。',
-  );
-  await expectApiError(
-    () => api.write('/favorites/add-recipe', query: {'customerId': 'invalid'}),
-    'business-rejected',
-  );
+  check(manualPlans?.json['protocolVersion'] == 1, 'HTTP 路由未接受手动完整方案请求。');
+  await api.updatePageSession(manualSession, 3, null);
+  // 已连接的主设备和由服务端鉴权的实际读写协议都应将历史接口视为不存在。
+  await expectApiError(() => api.read('/favorites'), 'http-404');
+  await expectApiError(() => api.write('/favorites/add-recipe'), 'http-404');
 
   final upsert = await api.write(
     '/custom-recipes/upsert',

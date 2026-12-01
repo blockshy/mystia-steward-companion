@@ -90,8 +90,6 @@ try {
         return { ...fn(raw.runtime, a.runtimeSets, raw.preferences, raw.data, raw.options),
           storedDarkCuisineCount: raw.runtime?.storedDarkCuisineCount ?? null };
       }
-      if (name === 'buildRecommendationPlanSortContext') return fn(raw.favorites, raw.customerId, raw.foodTag, raw.beverageTag, raw.preferences);
-      if (name === 'buildPrimaryExecutionPlanPolicy') return fn(raw.preferences, raw.automationAllowed);
       if (name === 'normalizePrimaryExecutionPlans') return fn(raw.plans, a.sortContext, raw.policy);
       if (name === 'getPrimaryExecutionPlan') return fn(raw.plans);
       return fn(a);
@@ -197,7 +195,7 @@ try {
   const plans = encode(invoke('buildRareOrderPlansFromCandidates', { data, customer, requiredFoodTag: '鲜', requiredBeverageTag: '水果', context, foodCandidates: foods.slice(0, 12), beverageCandidates: drinks }));
   plans[2].food.customRecipePinned = true; plans[2].food.customRecipeSortOrder = 2;
   plans[4].food.customRecipePinned = true; plans[4].food.customRecipeSortOrder = 1;
-  const contexts = [{}, { pinFavoriteRecipe: true, favoriteRecipeKeys: ['11:7'], pinFavoriteBeverage: true, favoriteBeverageIds: [24] }, { missionRecipeFoodId: 11, missionRecipeId: 111 }, { specialTargetFoodTags: ['鲜', '大份'], specialTargetBeverageTags: ['低酒精'] }, { specialPreferHighFoodLevel: true, specialPreferHighBeverageLevel: true }, { specialPreferDamageLevel: true }, { specialPreferDamageLevel: true, specialKoishiRemainingScore: 12, specialKoishiRemainingOrderCount: 2 }];
+  const contexts = [{}, { missionRecipeFoodId: 11, missionRecipeId: 111 }, { specialTargetFoodTags: ['鲜', '大份'], specialTargetBeverageTags: ['低酒精'] }, { specialPreferHighFoodLevel: true, specialPreferHighBeverageLevel: true }, { specialPreferDamageLevel: true }, { specialPreferDamageLevel: true, specialKoishiRemainingScore: 12, specialKoishiRemainingOrderCount: 2 }];
   for (const preset of ['balanced', 'resources', 'profit', 'simple']) for (const sortContext of contexts) add('sortRareOrderPlans', { plans, sortProfile: { preset }, sortContext });
   for (const remainingScore of [null, 0, 1, 12]) for (const remainingBudget of [null, 0, 100, 300]) for (const remainingOrderCount of [null, 0, 2]) {
     add('buildKoishiFeedPlanningInfo', { remainingScore, remainingBudget, remainingOrderCount });
@@ -250,11 +248,10 @@ try {
     add('support.buildAutomationCookerPool', { runtime: { ...runtime, ...patch } });
   }
   for (const value of ['煮锅', ' 烤架 ', '锅', '炸锅', 'unknown', '']) add('support.resolveCookerTypeId', { value });
-  const favorites = { recipes: [{ customerId: 31, foodTag: '鲜', recipeId: 11, extraIngredientIds: [7, 7, 8] }, { customerId: 31, foodTag: '甜', recipeId: 12, extraIngredientIds: [] }], beverages: [{ customerId: 31, beverageTag: '水果', beverageId: 24 }] };
-  const favoriteContext = add('support.buildRecommendationPlanSortContext', { favorites, customerId: 31, foodTag: '鲜', beverageTag: '水果', preferences });
-  for (const enabled of [true, false]) for (const allowed of [true, false]) for (const recipeOnly of [true, false]) for (const beverageOnly of [true, false]) {
-    const policy = add('support.buildPrimaryExecutionPlanPolicy', { preferences: { automationEnabled: enabled, autoRareOrderEnabled: true, autoPrepStartCooking: true, autoPrepTakeBeverage: true, autoPrepRecipeFavoritesOnly: recipeOnly, autoPrepBeverageFavoritesOnly: beverageOnly }, automationAllowed: allowed });
-    add('support.normalizePrimaryExecutionPlans', { plans, sortContext: { ...favoriteContext, missionRecipeFoodId: 11, missionRecipeId: 111 }, policy });
+  // 冻结参照仍接受旧策略形参；关掉两项限制后只验证任务提升及其余候选的稳定顺序。
+  for (const sortContext of [{}, { missionRecipeFoodId: 11, missionRecipeId: 111 }]) {
+    add('support.normalizePrimaryExecutionPlans', { plans, sortContext,
+      policy: { requireRecipeFavorite: false, requireBeverageFavorite: false } });
   }
   add('support.getPrimaryExecutionPlan', { plans });
   add('support.getPrimaryExecutionPlan', { plans: [] });

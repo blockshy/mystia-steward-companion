@@ -26,7 +26,6 @@
     <Compile Include="$(SourceRoot)/mods/bepinex/src/Core/AtomicFile.cs" />
     <Compile Include="$(SourceRoot)/mods/bepinex/src/Core/ModDataPaths.cs" />
     <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/JsonFileStore.cs" />
-    <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/FavoriteStore.cs" />
     <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/CustomRecipeStore.cs" />
     <Compile Include="$(SourceRoot)/mods/bepinex/src/LocalApi/CompanionDeviceAuthorityStore.cs" />
     <Reference Include="MystiaStewardCompanion.Business"><HintPath>$(BusinessAssemblyDirectory)/MystiaStewardCompanion.Business.dll</HintPath><Private>true</Private></Reference>

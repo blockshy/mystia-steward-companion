@@ -738,7 +738,7 @@ void main() {
       );
       expect(navigation, findsOneWidget, reason: '宽屏不得改成左侧 FButton 目录。');
       final settingsRect = tester.getRect(find.byType(SettingsPage));
-      for (final title in ['连接与设备', '外观', '更新', '诊断', '帮助']) {
+      for (final title in ['连接与设备', '外观', '诊断', '帮助']) {
         final target = find.descendant(
           of: navigation,
           matching: find.text(title),
@@ -753,7 +753,7 @@ void main() {
             ? find.byType(HelpBrowser)
             : find.byKey(
                 PageStorageKey(
-                  'settings-${const {'连接与设备': 'connection', '外观': 'appearance', '更新': 'updates', '诊断': 'diagnostics'}[title]}',
+                  'settings-${const {'连接与设备': 'connection', '外观': 'appearance', '诊断': 'diagnostics'}[title]}',
                 ),
               );
         expect(
@@ -946,7 +946,7 @@ void main() {
       expect(find.text('按客人'), findsNothing);
       expect(model.profile.containsKey('serviceOrderSortMode'), isFalse);
       final toggle = find.byWidgetPredicate(
-        (widget) => widget is SettingToggle && widget.title == '收藏酒水优先',
+        (widget) => widget is SettingToggle && widget.title == '任务料理优先',
       );
       final switchRect = tester.getRect(
         find.descendant(of: toggle, matching: find.byType(FSwitch)),

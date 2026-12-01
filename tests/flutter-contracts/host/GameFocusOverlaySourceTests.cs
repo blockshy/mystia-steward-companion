@@ -5,7 +5,6 @@ using MystiaStewardCompanion.Business.Application;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Save;
 using MystiaStewardCompanion.Ui;
-using MystiaStewardCompanion.Updates;
 
 internal static partial class GameFocusOverlayContractTests
 {
@@ -145,8 +144,6 @@ internal static partial class GameFocusOverlayContractTests
             Check(failed && ReferenceEquals(initialAuthority, authority.DisplayScope), "未成功落盘的配置发布了新展示身份。");
             Check(new CompanionDeviceAuthorityStore(Path.Combine(path, "devices.json"), log).DisplayScope == initialAuthority,
                 "原子写失败改变了原设备文件。");
-            using var update = new UpdateService(new UpdateServiceSettings { Enabled = false, AutoCheck = false }, log,
-                Path.Combine(path, "updates"), () => DateTime.UtcNow, _ => throw Forbidden());
             using var server = new LocalApiServer(false, "auto", 19877, "focus-test", "synthetic-focus-token",
                 () => throw Forbidden(), (_, _) => throw Forbidden(), _ => throw Forbidden(),
                 () => throw Forbidden(), _ => throw Forbidden(), _ => throw Forbidden(),
@@ -154,7 +151,6 @@ internal static partial class GameFocusOverlayContractTests
                 _ => throw Forbidden(), _ => throw Forbidden(), _ => throw Forbidden(), 1, _ => 0, _ => throw Forbidden(),
                 () => throw Forbidden(), () => RuntimeAvailableMissionSnapshot.Unavailable(0, 0, RuntimeAvailableMissionSnapshot.NotAttachedStatus, "synthetic"),
                 (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(),
-                update, new FavoriteStore(Path.Combine(path, "favorites.json"), log),
                 new CustomRecipeStore(Path.Combine(path, "custom.json"), log), authority, log);
             Update(server.FocusOverlayStore, "{\"enabled\":true}");
             var snapshot = Fixture();
@@ -217,8 +213,8 @@ internal static partial class GameFocusOverlayContractTests
         var fields = new[] { "automationEnabled", "gameUiEnabled", "rareGameUiEnabled", "normalGameUiEnabled", "rareGuestParticipationModuleEnabled",
             "autoRareOrderEnabled", "autoNormalOrderEnabled", "autoNormalTakeBeverage", "autoNormalStartCooking", "autoNormalDeliverFood",
             "autoNormalCompleteOrder", "autoNormalStopOnError", "autoPrepCompleteOrder", "autoPrepTakeBeverage", "autoPrepStartCooking",
-            "autoPrepCollectCooking", "autoPrepRecipeFavoritesOnly", "autoPrepBeverageFavoritesOnly", "autoPrepStopOnError", "filterMissingCookers",
-            "missionRecipePriorityEnabled", "pinFavoriteRecipeEnabled", "pinFavoriteBeverageEnabled", "rareGameUiPinningEnabled", "normalGameUiPinningEnabled",
+            "autoPrepCollectCooking", "autoPrepStopOnError", "filterMissingCookers",
+            "missionRecipePriorityEnabled", "rareGameUiPinningEnabled", "normalGameUiPinningEnabled",
             "rareRecipeVariantEnabled", "normalRecipeVariantEnabled", "rareCookerHighlightEnabled", "normalCookerHighlightEnabled",
             "rareSeatHighlightEnabled", "normalSeatHighlightEnabled", "rareOrderHighlightEnabled", "normalOrderHighlightEnabled" };
         var profile = new JsonObject(); foreach (var field in fields) profile[field] = false;

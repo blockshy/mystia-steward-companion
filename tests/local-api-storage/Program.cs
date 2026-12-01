@@ -12,10 +12,6 @@ var log = Logger.CreateLogSource("local-api-storage-smoke");
 
 try
 {
-    VerifyCorruptFavoriteIsPreserved(root, log);
-    VerifyNullableFavoriteExtras(root, log);
-    VerifyMutationJsonEscaping(root, log);
-    VerifyFavoriteManagementMutations(root, log);
     VerifyCustomRecipeReadDoesNotWrite(root, log);
     VerifyCustomRecipeManagement(root, log);
     VerifyCustomRecipeModes(root, log);
@@ -29,6 +25,7 @@ try
     VerifyThreeColorPaletteMigration(root, log);
     VerifyKindGameUiSwitchMigration(root, log);
     VerifyPatienceAutoResumeMigration(root, log);
+    VerifyFavoriteRetirement(root, log);
     VerifyScoringModes(root, log);
     VerifyCorruptDeviceAuthorityIsPreserved(root, log);
     Console.WriteLine("PASS: local API file stores and companion device configuration authority passed storage, CAS and corruption checks.");
@@ -46,7 +43,7 @@ finally
 }
 
 /// <summary>
-/// 新注册使用两类默认两色；已有 schema 10 文件只读重开必须原样保留自定义两色及单色，
+/// 新注册使用两类默认两色；已有 schema 11 文件只读重开必须原样保留自定义两色及单色，
 /// 不能因为产品默认更新而补齐、重排、重算修订或要求一次新的同步确认。
 /// </summary>
 static void VerifyDefaultAndSavedHighlightPalettes(string root, ManualLogSource log)
@@ -57,7 +54,7 @@ static void VerifyDefaultAndSavedHighlightPalettes(string root, ManualLogSource 
         checks++;
         if (!condition) throw new InvalidOperationException(message);
     }
-    Check(CompanionDeviceAuthorityStore.ProfileSchemaVersion == 10, "类别辅助开关必须通过 schema 10 显式迁移。");
+    Check(CompanionDeviceAuthorityStore.ProfileSchemaVersion == 11, "类别辅助开关必须通过 schema 11 显式迁移。");
     Check(CompanionDeviceAuthorityStore.DefaultRareHighlightPalette.SequenceEqual(
         new[] { "#F2CA5C", "#EF856D" }), "稀客默认暖色或顺序错误。");
     Check(CompanionDeviceAuthorityStore.DefaultNormalHighlightPalette.SequenceEqual(
@@ -84,14 +81,14 @@ static void VerifyDefaultAndSavedHighlightPalettes(string root, ManualLogSource 
     }, now);
     var savedFile = File.ReadAllText(path);
     var reopened = new CompanionDeviceAuthorityStore(path, log).Read(id, now);
-    Check(File.ReadAllText(path) == savedFile, "读取 schema 10 已有颜色改写了存储文件。");
+    Check(File.ReadAllText(path) == savedFile, "读取 schema 11 已有颜色改写了存储文件。");
     // 内存序列化与磁盘缩进可能不同，按夹具独立规范化比较内容，不把空白差异当成值改变。
     Check(CanonicalFixtureHash(reopened.CurrentDeviceProfile) == CanonicalFixtureHash(state.CurrentDeviceProfile),
         "已有自定义颜色被新版默认替换。");
     Check(reopened.CurrentDeviceProfileRevision == state.CurrentDeviceProfileRevision
         && reopened.CurrentDeviceProfileHash == state.CurrentDeviceProfileHash
         && reopened.PendingSyncId == state.PendingSyncId, "读取已有颜色不应推进修订或制造新的同步。");
-    Console.WriteLine($"PASS default and saved highlight palettes: {checks} assertions; exact new defaults and unchanged schema 10 reload.");
+    Console.WriteLine($"PASS default and saved highlight palettes: {checks} assertions; exact new defaults and unchanged schema 11 reload.");
 }
 
 /// <summary>
@@ -104,7 +101,7 @@ static void VerifyPatienceAutoResumeMigration(string root, ManualLogSource log)
     void Check(bool value, string message) { checks++; if (!value) throw new InvalidOperationException(message); }
     const string id = "88888888-8888-8888-8888-888888888888";
     var now = DateTime.UtcNow;
-    var old = JsonNode.Parse(BuildSharedProfile(true, 2).GetRawText())!.AsObject();
+    var old = LegacyProfileWithFavorites(true, 2);
     old.Remove("rareGuestParticipationAutoResumeEnabled");
     old.Remove("rareGuestParticipationAutoResumeThresholdPercent");
     old.Remove("rareGuestParticipationAutoResumePosition");
@@ -124,13 +121,13 @@ static void VerifyPatienceAutoResumeMigration(string root, ManualLogSource log)
     File.WriteAllText(path, JsonSerializer.Serialize(data, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
     var store = new CompanionDeviceAuthorityStore(path, log);
     var state = store.Read(id, now);
-    Check(state.ProfileSchemaVersion == 10 && state.CurrentDeviceProfileRevision == 6
+    Check(state.ProfileSchemaVersion == 11 && state.CurrentDeviceProfileRevision == 6
         && state.AuthorityRevision == 8 && state.StateRevision == 13, "等待条策略迁移必须只推进一次修订。");
     var profile = state.CurrentDeviceProfile;
     Check(!profile.GetProperty("rareGuestParticipationAutoResumeEnabled").GetBoolean()
         && profile.GetProperty("rareGuestParticipationAutoResumeThresholdPercent").GetInt32() == 30
         && profile.GetProperty("rareGuestParticipationAutoResumePosition").GetString() == "tail", "升级不得擅自启用暂停订单。");
-    foreach (var field in oldProfile.EnumerateObject())
+    foreach (var field in oldProfile.EnumerateObject().Where(field => !field.Name.Contains("Favorite", StringComparison.Ordinal)))
         Check(CanonicalFixtureHash(field.Value) == CanonicalFixtureHash(profile.GetProperty(field.Name)),
             "迁移改写了已有共享偏好：" + field.Name);
     Check(!string.IsNullOrEmpty(state.PendingSyncId) && state.CurrentDeviceProfileHash != data.Devices[0].ProfileHash,
@@ -158,7 +155,7 @@ static void VerifyPatienceAutoResumeMigration(string root, ManualLogSource log)
         updated["rareGuestParticipationAutoResumeThresholdPercent"] = threshold;
         updated["rareGuestParticipationAutoResumePosition"] = position;
         state = store.UpdatePrimaryProfile(id, new() {
-            ProtocolVersion = 1, ProfileSchemaVersion = 10, ExpectedAuthorityRevision = state.AuthorityRevision,
+            ProtocolVersion = 1, ProfileSchemaVersion = CompanionDeviceAuthorityStore.ProfileSchemaVersion, ExpectedAuthorityRevision = state.AuthorityRevision,
             ExpectedProfileRevision = state.CurrentDeviceProfileRevision, Profile = JsonSerializer.SerializeToElement(updated),
         }, now);
         var stored = new CompanionDeviceAuthorityStore(path, log).Read(id, now).CurrentDeviceProfile;
@@ -177,7 +174,7 @@ static void VerifyPatienceAutoResumeMigration(string root, ManualLogSource log)
         var broken = JsonNode.Parse(state.CurrentDeviceProfile.GetRawText())!.AsObject(); broken[field] = invalid;
         var before = File.ReadAllText(path);
         ExpectAuthorityError(400, () => store.UpdatePrimaryProfile(id, new() {
-            ProtocolVersion = 1, ProfileSchemaVersion = 10, ExpectedAuthorityRevision = state.AuthorityRevision,
+            ProtocolVersion = 1, ProfileSchemaVersion = CompanionDeviceAuthorityStore.ProfileSchemaVersion, ExpectedAuthorityRevision = state.AuthorityRevision,
             ExpectedProfileRevision = state.CurrentDeviceProfileRevision, Profile = JsonSerializer.SerializeToElement(broken),
         }, now));
         Check(File.ReadAllText(path) == before, "无效策略写入不得覆盖已有文件。");
@@ -207,7 +204,7 @@ static void VerifyThreeColorPaletteMigration(string root, ManualLogSource log)
     foreach (var count in new[] { 1, 2, 3, 4 })
     foreach (var isDefault in new[] { false, true })
     {
-        var profile = JsonNode.Parse(BuildSharedProfile(true, 3).GetRawText())!.AsObject();
+        var profile = LegacyProfileWithFavorites(true, 3);
         profile.Remove("rareGameUiEnabled"); profile.Remove("normalGameUiEnabled");
     profile.Remove("rareGuestParticipationAutoResumeEnabled"); profile.Remove("rareGuestParticipationAutoResumeThresholdPercent"); profile.Remove("rareGuestParticipationAutoResumePosition");
         profile["rareOrderHighlightPalette"] = JsonSerializer.SerializeToNode((isDefault ? oldRare : custom).Take(count));
@@ -235,7 +232,7 @@ static void VerifyThreeColorPaletteMigration(string root, ManualLogSource log)
             Check(state.CurrentDeviceProfile.GetProperty(kind + "OrderHighlightPalette").EnumerateArray()
                 .Select(item => item.GetString()).SequenceEqual(source.Take(Math.Min(count, 3))), "颜色迁移没有保持同数量/自定义优先级。");
         }
-        foreach (var field in oldProfile.EnumerateObject().Where(item => !item.Name.EndsWith("OrderHighlightPalette", StringComparison.Ordinal)
+        foreach (var field in oldProfile.EnumerateObject().Where(field => !field.Name.Contains("Favorite", StringComparison.Ordinal)).Where(item => !item.Name.EndsWith("OrderHighlightPalette", StringComparison.Ordinal)
             && item.Name is not "rareHighlightOrderCount" and not "normalHighlightOrderCount"))
             Check(field.Value.GetRawText() == state.CurrentDeviceProfile.GetProperty(field.Name).GetRawText(), "颜色迁移修改了无关偏好。");
         Check(state.PendingSyncId != null && !store.TryAuthorizePrimary(id, state.AuthorityRevision, now, out _), "迁移不能沿用旧ACK授权。");
@@ -271,7 +268,7 @@ static void VerifyKindGameUiSwitchMigration(string root, ManualLogSource log)
     var now = DateTime.UtcNow;
     foreach (var master in new[] { false, true })
     {
-        var profile = JsonNode.Parse(BuildSharedProfile(false, 2).GetRawText())!.AsObject();
+        var profile = LegacyProfileWithFavorites(false, 2);
         profile.Remove("rareGameUiEnabled"); profile.Remove("normalGameUiEnabled");
     profile.Remove("rareGuestParticipationAutoResumeEnabled"); profile.Remove("rareGuestParticipationAutoResumeThresholdPercent"); profile.Remove("rareGuestParticipationAutoResumePosition");
         profile["gameUiEnabled"] = master;
@@ -293,11 +290,11 @@ static void VerifyKindGameUiSwitchMigration(string root, ManualLogSource log)
         File.WriteAllText(path, JsonSerializer.Serialize(data, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         var store = new CompanionDeviceAuthorityStore(path, log);
         var state = store.Read(id, now);
-        Check(state.ProfileSchemaVersion == 10 && state.CurrentDeviceProfileRevision == 6
+        Check(state.ProfileSchemaVersion == 11 && state.CurrentDeviceProfileRevision == 6
             && state.AuthorityRevision == 8 && state.StateRevision == 13, "类别开关迁移没有推进一次完整修订。");
         foreach (var kind in new[] { "rare", "normal" })
             Check(state.CurrentDeviceProfile.GetProperty(kind + "GameUiEnabled").GetBoolean(), "迁移必须默认允许原类别行为。");
-        foreach (var field in oldProfile.EnumerateObject())
+        foreach (var field in oldProfile.EnumerateObject().Where(field => !field.Name.Contains("Favorite", StringComparison.Ordinal)))
             Check(CanonicalFixtureHash(field.Value) == CanonicalFixtureHash(state.CurrentDeviceProfile.GetProperty(field.Name)),
                 "类别开关迁移改写了原有字段：" + field.Name);
         Check(state.CurrentDeviceProfileHash != data.Devices[0].ProfileHash
@@ -306,7 +303,7 @@ static void VerifyKindGameUiSwitchMigration(string root, ManualLogSource log)
         var migrated = File.ReadAllText(path);
         var reopened = new CompanionDeviceAuthorityStore(path, log).Read(id, now);
         Check(File.ReadAllText(path) == migrated && reopened.PendingSyncId == state.PendingSyncId,
-            "读取schema10不得重复迁移或更新待确认标识。");
+            "读取schema11不得重复迁移或更新待确认标识。");
         state = store.AcknowledgeSync(id, new CompanionDeviceSyncAckRequest {
             ProtocolVersion = 1, SyncId = state.PendingSyncId!, ProfileRevision = state.CurrentDeviceProfileRevision,
             ProfileHash = state.CurrentDeviceProfileHash,
@@ -322,7 +319,7 @@ static void VerifyKindGameUiSwitchMigration(string root, ManualLogSource log)
             var saved = new CompanionDeviceAuthorityStore(path, log).Read(id, now).CurrentDeviceProfile;
             Check(saved.GetProperty("rareGameUiEnabled").GetBoolean() == toggles.Rare
                 && saved.GetProperty("normalGameUiEnabled").GetBoolean() == toggles.Normal, "两类总开关无法独立保存并重载。");
-            foreach (var field in oldProfile.EnumerateObject())
+            foreach (var field in oldProfile.EnumerateObject().Where(field => !field.Name.Contains("Favorite", StringComparison.Ordinal)))
                 Check(CanonicalFixtureHash(field.Value) == CanonicalFixtureHash(saved.GetProperty(field.Name)),
                     "切换类别总开关破坏原分项或配色：" + field.Name);
         }
@@ -584,7 +581,7 @@ static void VerifyDeviceAuthorityLegacyMigration(string root, ManualLogSource lo
     {
         var state = before.DeviceId == primaryId ? primary : secondary;
         Check(!state.CurrentDeviceProfile.TryGetProperty("serviceOrderSortMode", out _), "迁移后仍保留已删除的订单排序字段。");
-        foreach (var field in before.Profile.EnumerateObject().Where(field => field.Name is not "serviceOrderSortMode" and not "recommendationSortProfile" and not "rareTargetHighlightColor" and not "normalTargetHighlightColor"))
+        foreach (var field in before.Profile.EnumerateObject().Where(field => !field.Name.Contains("Favorite", StringComparison.Ordinal) && field.Name is not "serviceOrderSortMode" and not "recommendationSortProfile" and not "rareTargetHighlightColor" and not "normalTargetHighlightColor"))
             Check(field.Value.GetRawText() == state.CurrentDeviceProfile.GetProperty(field.Name).GetRawText(), "迁移改写了既有偏好：" + field.Name);
         var oldSort = before.Profile.GetProperty("recommendationSortProfile");
         var newSort = state.CurrentDeviceProfile.GetProperty("recommendationSortProfile");
@@ -730,7 +727,7 @@ static void VerifyDeviceAuthorityLegacyMigration(string root, ManualLogSource lo
         checks++;
         Check(File.ReadAllText(corruptPath, Encoding.UTF8) == contents, "迁移覆盖了异常原文件：" + corruption);
     }
-    Console.WriteLine($"PASS shared profile v{legacyVersion} to current v10 migration: {checks} assertions; explicit scoring mode, exact old hashes, preserved values, pending ACK and idempotent reload.");
+    Console.WriteLine($"PASS shared profile v{legacyVersion} to current v11 migration: {checks} assertions; explicit scoring mode, exact old hashes, preserved values, pending ACK and idempotent reload.");
 }
 
 /// <summary>
@@ -812,7 +809,7 @@ static void VerifyIndependentHighlightPalettes(string root, ManualLogSource log,
     const string id = "66666666-6666-6666-6666-666666666666";
     var now = DateTime.UtcNow;
     var colors = new[] { "#112233", "#223344", "#334455", "#445566", "#556677", "#667788", "#778899", "#8899AA" };
-    var profile = JsonNode.Parse(BuildSharedProfile(true, 3).GetRawText())!.AsObject();
+    var profile = LegacyProfileWithFavorites(true, 3);
     profile.Remove("rareGameUiEnabled"); profile.Remove("normalGameUiEnabled");
     profile.Remove("rareGuestParticipationAutoResumeEnabled"); profile.Remove("rareGuestParticipationAutoResumeThresholdPercent"); profile.Remove("rareGuestParticipationAutoResumePosition");
     if (legacyVersion == 5)
@@ -852,7 +849,7 @@ static void VerifyIndependentHighlightPalettes(string root, ManualLogSource log,
         && state.CurrentDeviceProfileRevision == 6, "历史配置必须仅推进一次迁移修订。");
     Check(state.CurrentDeviceProfileHash == CanonicalFixtureHash(state.CurrentDeviceProfile)
         && state.CurrentDeviceProfileHash != data.Devices[0].ProfileHash, "调色板迁移必须重算精确哈希。");
-    foreach (var field in oldProfile.EnumerateObject().Where(field => field.Name is not "orderHighlightPalette" and not "rareHighlightOrderCount" and not "normalHighlightOrderCount"))
+    foreach (var field in oldProfile.EnumerateObject().Where(field => !field.Name.Contains("Favorite", StringComparison.Ordinal)).Where(field => field.Name is not "orderHighlightPalette" and not "rareHighlightOrderCount" and not "normalHighlightOrderCount"))
         Check(field.Value.GetRawText() == state.CurrentDeviceProfile.GetProperty(field.Name).GetRawText(), "调色板迁移改写其他偏好：" + field.Name);
     foreach (var kind in new[] { "rare", "normal" })
     {
@@ -970,6 +967,45 @@ static CompanionDeviceRegisterRequest RegisterRequest(string platform, JsonEleme
     };
 }
 
+static JsonObject LegacyProfileWithFavorites(bool automationEnabled, int rareConcurrency)
+{
+    var result = JsonNode.Parse(BuildSharedProfile(automationEnabled, rareConcurrency).GetRawText())!.AsObject();
+    // 混合启停覆盖旧值的两种取值；升级后四个键应彻底消失。
+    result["pinFavoriteRecipeEnabled"] = true;
+    result["pinFavoriteBeverageEnabled"] = false;
+    result["autoPrepRecipeFavoritesOnly"] = false;
+    result["autoPrepBeverageFavoritesOnly"] = true;
+    return result;
+}
+
+/// <summary>从最后一代含收藏的主设备注册表实际读盘，验证只舍弃四个字段和旧 ACK。</summary>
+static void VerifyFavoriteRetirement(string root, ManualLogSource log)
+{
+    var now = DateTime.UtcNow;
+    const string id = "18888888-8888-8888-8888-888888888888";
+    var original = JsonSerializer.SerializeToElement(LegacyProfileWithFavorites(true, 2));
+    var data = new DeviceAuthorityData {
+        Version = 10, RegistryId = "0123456789abcdef0123456789abcdef", AuthorityRevision = 7,
+        StateRevision = 12, PrimaryDeviceId = id, Devices = new() { new() {
+            DeviceId = id, Label = "旧设备", Platform = "windows", AppVersion = "v10-test",
+            Profile = original, ProfileHash = CanonicalFixtureHash(original), ProfileRevision = 5,
+            AppliedProfileRevision = 5, CreatedAtUtc = now.AddDays(-2), UpdatedAtUtc = now.AddDays(-1),
+        } },
+    };
+    var path = Path.Combine(root, "retire-favorites-v10.json");
+    File.WriteAllText(path, JsonSerializer.Serialize(data, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+    var state = new CompanionDeviceAuthorityStore(path, log).Read(id, now);
+    if (state.CurrentDeviceProfileHash != CanonicalFixtureHash(BuildSharedProfile(true, 2))
+        || state.CurrentDeviceProfileRevision != 6 || string.IsNullOrEmpty(state.PendingSyncId))
+        throw new InvalidOperationException("v10 迁移没有生成仅去除收藏字段的新配置与确认。");
+    var saved = File.ReadAllText(path);
+    var reopened = new CompanionDeviceAuthorityStore(path, log).Read(id, now);
+    if (saved.Contains("Favorite", StringComparison.Ordinal) || saved != File.ReadAllText(path)
+        || reopened.PendingSyncId != state.PendingSyncId)
+        throw new InvalidOperationException("四个旧字段必须彻底丢弃，重复启动不得再次推进。");
+    Console.WriteLine("PASS v10 favorite retirement: exact retained profile, revision, pending ACK and repeat startup.");
+}
+
 static JsonElement BuildSharedProfile(bool automationEnabled, int rareConcurrency)
 {
     var booleanFields = new[]
@@ -978,9 +1014,9 @@ static JsonElement BuildSharedProfile(bool automationEnabled, int rareConcurrenc
         "autoNormalTakeBeverage", "autoNormalStartCooking", "autoNormalDeliverFood",
         "autoNormalCompleteOrder", "autoNormalStopOnError", "autoPrepCompleteOrder",
         "autoPrepTakeBeverage", "autoPrepStartCooking", "autoPrepCollectCooking",
-        "autoPrepRecipeFavoritesOnly", "autoPrepBeverageFavoritesOnly", "autoPrepStopOnError",
-        "filterMissingCookers", "missionRecipePriorityEnabled", "pinFavoriteRecipeEnabled",
-        "pinFavoriteBeverageEnabled", "rareGameUiPinningEnabled", "normalGameUiPinningEnabled",
+        "autoPrepStopOnError",
+        "filterMissingCookers", "missionRecipePriorityEnabled",
+        "rareGameUiPinningEnabled", "normalGameUiPinningEnabled",
         "rareRecipeVariantEnabled", "normalRecipeVariantEnabled", "rareCookerHighlightEnabled",
         "normalCookerHighlightEnabled", "rareSeatHighlightEnabled", "normalSeatHighlightEnabled",
         "rareOrderHighlightEnabled", "normalOrderHighlightEnabled",
@@ -1031,7 +1067,7 @@ static JsonElement BuildSharedProfile(bool automationEnabled, int rareConcurrenc
 /// <summary>明确构造历史九项/双颜色结构，不能仅把当前 schema 的版本号改旧。</summary>
 static JsonObject BuildLegacySharedProfile(bool automationEnabled, int rareConcurrency, int version)
 {
-    var value = JsonNode.Parse(BuildSharedProfile(automationEnabled, rareConcurrency).GetRawText())!.AsObject();
+    var value = LegacyProfileWithFavorites(automationEnabled, rareConcurrency);
     value.Remove("rareGameUiEnabled"); value.Remove("normalGameUiEnabled");
     value.Remove("rareGuestParticipationAutoResumeEnabled"); value.Remove("rareGuestParticipationAutoResumeThresholdPercent"); value.Remove("rareGuestParticipationAutoResumePosition");
     foreach (var key in new[] { "rareOrderHighlightPalette", "normalOrderHighlightPalette", "rareHighlightOrderCount", "normalHighlightOrderCount", "rareGuestParticipationModuleEnabled", "managedRareGuestIds" }) value.Remove(key);
@@ -1063,86 +1099,6 @@ static void ExpectAuthorityError(int statusCode, Action action)
     }
     catch (CompanionDeviceAuthorityException ex) when (ex.StatusCode == statusCode)
     {
-    }
-}
-
-static void VerifyCorruptFavoriteIsPreserved(string root, ManualLogSource log)
-{
-    var path = Path.Combine(root, "favorites-corrupt.json");
-    const string corruptJson = "{ not valid json";
-    File.WriteAllText(path, corruptJson, Encoding.UTF8);
-    var store = new FavoriteStore(path, log);
-
-    ExpectInvalidData(store.GetJson);
-    ExpectInvalidData(() => store.AddRecipe(1, "guest", "tag", 2, Array.Empty<int>()));
-    AssertEqual(corruptJson, File.ReadAllText(path, Encoding.UTF8), "A failed favorite read changed the source file.");
-}
-
-static void VerifyNullableFavoriteExtras(string root, ManualLogSource log)
-{
-    var path = Path.Combine(root, "favorites-null-extras.json");
-    File.WriteAllText(
-        path,
-        "{\"version\":1,\"recipes\":[{\"id\":\"r\",\"customerId\":1,\"customerName\":\"g\",\"foodTag\":\"t\",\"recipeId\":2,\"extraIngredientIds\":null}],\"beverages\":[]}",
-        Encoding.UTF8);
-
-    using var document = JsonDocument.Parse(new FavoriteStore(path, log).GetJson());
-    var extras = document.RootElement.GetProperty("recipes")[0].GetProperty("extraIngredientIds");
-    AssertEqual(0, extras.GetArrayLength(), "Null favorite extraIngredientIds was not normalized.");
-}
-
-static void VerifyMutationJsonEscaping(string root, ManualLogSource log)
-{
-    var path = Path.Combine(root, "favorites-roundtrip.json");
-    var response = new FavoriteStore(path, log).AddRecipe(3, "guest \"quoted\"\nline", "tag\\name", 4, new[] { 9, 9, -1 });
-    using var document = JsonDocument.Parse(response);
-    var rootElement = document.RootElement;
-    AssertEqual(true, rootElement.GetProperty("ok").GetBoolean(), "Mutation response did not report success.");
-    var recipe = rootElement.GetProperty("favorites").GetProperty("recipes")[0];
-    AssertEqual("guest \"quoted\"\nline", recipe.GetProperty("customerName").GetString(), "Customer name did not round-trip through JSON.");
-    AssertEqual("tag\\name", recipe.GetProperty("foodTag").GetString(), "Food tag did not round-trip through JSON.");
-    AssertEqual(1, recipe.GetProperty("extraIngredientIds").GetArrayLength(), "Extra ingredient IDs were not normalized.");
-}
-
-static void VerifyFavoriteManagementMutations(string root, ManualLogSource log)
-{
-    var path = Path.Combine(root, "favorites-management.json");
-    var store = new FavoriteStore(path, log);
-    using var firstRecipeResponse = JsonDocument.Parse(store.AddRecipe(3, "guest", "sweet", 4, new[] { 9 }));
-    var firstRecipeId = firstRecipeResponse.RootElement
-        .GetProperty("favorites")
-        .GetProperty("recipes")[0]
-        .GetProperty("id")
-        .GetString() ?? throw new InvalidOperationException("The first recipe favorite has no ID.");
-    using var secondRecipeResponse = JsonDocument.Parse(store.AddRecipe(3, "guest", "fresh", 5, Array.Empty<int>()));
-    var secondRecipeId = secondRecipeResponse.RootElement
-        .GetProperty("favorites")
-        .GetProperty("recipes")
-        .EnumerateArray()
-        .Single(entry => entry.GetProperty("recipeId").GetInt32() == 5)
-        .GetProperty("id")
-        .GetString() ?? throw new InvalidOperationException("The second recipe favorite has no ID.");
-    using var beverageResponse = JsonDocument.Parse(store.AddBeverage(3, "guest", "fruit", 6));
-    var beverageId = beverageResponse.RootElement
-        .GetProperty("favorites")
-        .GetProperty("beverages")[0]
-        .GetProperty("id")
-        .GetString() ?? throw new InvalidOperationException("The beverage favorite has no ID.");
-
-    using (var removedRecipe = JsonDocument.Parse(store.RemoveRecipe(firstRecipeId)))
-    {
-        var favorites = removedRecipe.RootElement.GetProperty("favorites");
-        var recipes = favorites.GetProperty("recipes");
-        AssertEqual(1, recipes.GetArrayLength(), "Removing one recipe favorite changed the wrong number of recipes.");
-        AssertEqual(secondRecipeId, recipes[0].GetProperty("id").GetString(), "Removing one recipe favorite changed an unrelated recipe.");
-        AssertEqual(beverageId, favorites.GetProperty("beverages")[0].GetProperty("id").GetString(), "Removing a recipe favorite changed the beverage favorite.");
-    }
-
-    using (var removedBeverage = JsonDocument.Parse(store.RemoveBeverage(beverageId)))
-    {
-        var favorites = removedBeverage.RootElement.GetProperty("favorites");
-        AssertEqual(0, favorites.GetProperty("beverages").GetArrayLength(), "Removing the beverage favorite did not remove its exact entry.");
-        AssertEqual(secondRecipeId, favorites.GetProperty("recipes")[0].GetProperty("id").GetString(), "Removing a beverage favorite changed the recipe favorite.");
     }
 }
 
@@ -1410,18 +1366,6 @@ static void VerifyCorruptCustomRecipeIsPreserved(string root, ManualLogSource lo
 
 static void VerifyFutureSchemasArePreserved(string root, ManualLogSource log)
 {
-    var favoritePath = Path.Combine(root, "favorites-future.json");
-    const string futureFavorites = "{\"version\":2,\"recipes\":[],\"beverages\":[],\"futureField\":true}";
-    File.WriteAllText(favoritePath, futureFavorites, Encoding.UTF8);
-    ExpectInvalidData(new FavoriteStore(favoritePath, log).GetJson);
-    AssertEqual(futureFavorites, File.ReadAllText(favoritePath, Encoding.UTF8), "A future favorites schema was rewritten.");
-
-    var invalidFavoritePath = Path.Combine(root, "favorites-invalid-version.json");
-    const string invalidFavorites = "{\"version\":0,\"recipes\":[],\"beverages\":[]}";
-    File.WriteAllText(invalidFavoritePath, invalidFavorites, Encoding.UTF8);
-    ExpectInvalidData(new FavoriteStore(invalidFavoritePath, log).GetJson);
-    AssertEqual(invalidFavorites, File.ReadAllText(invalidFavoritePath, Encoding.UTF8), "An invalid favorites schema was rewritten.");
-
     var customPath = Path.Combine(root, "custom-future.json");
     const string futureCustom = "{\"version\":3,\"recipes\":[],\"futureField\":true}";
     File.WriteAllText(customPath, futureCustom, Encoding.UTF8);

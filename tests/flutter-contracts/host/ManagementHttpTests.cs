@@ -9,7 +9,6 @@ using BepInEx.Logging;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Plugin;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 
 /// <summary>
 /// 连接与诊断管理的生产 HTTP/文件边界回归。仅使用新建临时目录、合成密码与空闲回环端口；
@@ -47,7 +46,7 @@ internal static class ManagementHttpTests
             var packages = new DiagnosticPackageStore(Path.Combine(root, "packages"));
             VerifyPackages(root, packages, Check, Reject);
             VerifyHttp(root, packages, profile, log, Check);
-            Console.WriteLine($"PASS: management {checks} assertions (connection/password handoff, HTTP authority and update origin, diagnostic ZIP scope and exact deletion).");
+            Console.WriteLine($"PASS: management {checks} assertions (connection/password handoff, HTTP authority and retired update routes, diagnostic ZIP scope and exact deletion).");
             return 0;
         }
         catch (Exception exception)
@@ -154,8 +153,6 @@ internal static class ManagementHttpTests
         Action<bool, string> check)
     {
         var store = new CompanionDeviceAuthorityStore(Path.Combine(root, "devices.json"), log);
-        using var update = new UpdateService(new UpdateServiceSettings { Enabled = false, AutoCheck = false }, log,
-            Path.Combine(root, "updates"), () => DateTime.UtcNow, _ => throw Forbidden());
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
         var currentToken = "original-password"; var changes = 0; var logChanges = 0; var maxFiles = 30;
@@ -175,8 +172,8 @@ internal static class ManagementHttpTests
             _ => throw Forbidden(), (_, _, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(),
             _ => throw Forbidden(), _ => throw Forbidden(), _ => throw Forbidden(), 1, _ => 0, _ => throw Forbidden(),
             () => throw Forbidden(), () => RuntimeAvailableMissionSnapshot.Unavailable(0, 0, RuntimeAvailableMissionSnapshot.NotAttachedStatus, "synthetic"),
-            (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), update,
-            new FavoriteStore(Path.Combine(root, "favorites.json"), log), new CustomRecipeStore(Path.Combine(root, "custom.json"), log),
+            (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(),
+            new CustomRecipeStore(Path.Combine(root, "custom.json"), log),
             store, log, diagnosticPackages: packages);
         using var server = CreateServer(false);
         active = server; server.Start();
@@ -199,10 +196,10 @@ internal static class ManagementHttpTests
             platform = "windows", appVersion = "1.3.1", profile };
         Send("/devices/register", registration);
         Send("/devices/register", registration, device: "management-observer-0002");
-        // 第二实例只构造策略，不调用 Start，因此不会开放真实 LAN 监听。
-        // 合成来源复用已注册权威及关闭的更新服务，既验证 HTTP 路由又禁止启动更新进程。
-        using var originServer = CreateServer(true);
-        VerifyUpdateRequestOrigin(originServer, Path.Combine(root, "updates", "update-state.json"), currentToken, check);
+        // 删除的更新端点在主设备请求时也必须正常返回 404，且不会产生下载状态或启动程序。
+        Send("/updates/status", expected: HttpStatusCode.NotFound);
+        foreach (var removed in new[] { "/updates/check", "/updates/download", "/updates/install-on-exit" })
+            Send(removed, new { }, expected: HttpStatusCode.NotFound);
         var config = Send("/local-api/config");
         check(config.GetProperty("availableLanEndpoints").ValueKind == JsonValueKind.Array
             && config.GetProperty("lanEndpoints").GetArrayLength() == 0, "LAN 关闭时缺少独立可选地址列表。");
@@ -275,72 +272,5 @@ internal static class ManagementHttpTests
     /// 不使用请求 Header 伪造测试来源，也不打开真正 LAN 监听。关闭的更新服务会在被调用时写状态，
     /// 因而可证明被拒绝的安装请求没有进入服务；本测试不证明真实安装或网络防火墙行为。
     /// </summary>
-    private static void VerifyUpdateRequestOrigin(LocalApiServer server, string statePath, string token,
-        Action<bool, string> check)
-    {
-        var handler = typeof(LocalApiServer).GetMethod("HandleClientCore", BindingFlags.Instance | BindingFlags.NonPublic,
-            null, new[] { typeof(TcpClient), typeof(IPEndPoint), typeof(bool) }, null)
-            ?? throw new InvalidOperationException("缺少 HTTP 传输处理入口。");
-        var productionHandler = typeof(LocalApiServer).GetMethod("HandleClient", BindingFlags.Instance | BindingFlags.NonPublic,
-            null, new[] { typeof(TcpClient) }, null)
-            ?? throw new InvalidOperationException("缺少 HTTP socket 处理入口。");
-        using (var closed = new TcpClient())
-        {
-            // 已关闭连接模拟关闭过程中的确定失败边界，生产入口不能在 try 之外读取 socket 而逃逸。
-            closed.Dispose();
-            productionHandler.Invoke(server, new object[] { closed });
-            check(true, "关闭连接的异常没有被生产请求边界吸收。");
-        }
-        (HttpStatusCode Code, JsonElement Body) Send(IPAddress origin, string route, string forwardedFor,
-            string device = "management-primary-0001")
-        {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            try
-            {
-                using var client = new TcpClient();
-                client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
-                using var accepted = listener.AcceptTcpClient();
-                listener.Stop();
-                var handling = Task.Run(() => handler.Invoke(server, new object[] { accepted, new IPEndPoint(origin, 43210), true }));
-                client.ReceiveTimeout = 5000;
-                using var stream = client.GetStream();
-                var request = $"POST {route} HTTP/1.1\r\nHost: localhost\r\n"
-                    + $"X-Mystia-Steward-Companion-Token: {token}\r\n"
-                    + $"X-Mystia-Steward-Companion-Client-Id: {device}\r\n"
-                    + "X-Mystia-Steward-Companion-Client-Label: Synthetic\r\n"
-                    + "X-Mystia-Steward-Companion-Authority-Revision: 1\r\n"
-                    + $"X-Forwarded-For: {forwardedFor}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}";
-                stream.Write(Encoding.UTF8.GetBytes(request));
-                using var reader = new StreamReader(stream, Encoding.UTF8);
-                var response = reader.ReadToEnd();
-                handling.GetAwaiter().GetResult();
-                var status = (HttpStatusCode)int.Parse(response.Split(' ', 3)[1]);
-                var bodyOffset = response.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                using var body = JsonDocument.Parse(response[(bodyOffset + 4)..]);
-                return (status, body.RootElement.Clone());
-            }
-            finally { listener.Stop(); }
-        }
-
-        var lan = IPAddress.Parse("192.168.8.25");
-        var denied = Send(lan, "/updates/install-on-exit", "127.0.0.1");
-        check(denied.Code == HttpStatusCode.Forbidden, "LAN 主设备借自报回环 Header 绕过安装来源检查。");
-        check(!File.Exists(statePath), "拒绝 LAN 安装后仍调用更新服务并写入状态。");
-        var download = Send(lan, "/updates/download", "127.0.0.1");
-        check(download.Code == HttpStatusCode.OK && !download.Body.GetProperty("ok").GetBoolean()
-            && download.Body.GetProperty("error").GetString() == "自动更新已关闭。",
-            "LAN 主设备下载未到达既有更新服务门禁。");
-        check(File.Exists(statePath), "下载用例未真正进入关闭的更新服务。");
-        var previous = File.ReadAllBytes(statePath);
-        check(Send(lan, "/updates/install-on-exit", "127.0.0.1").Code == HttpStatusCode.Forbidden
-            && previous.SequenceEqual(File.ReadAllBytes(statePath)), "拒绝 LAN 安装修改了既有更新状态。");
-        var local = Send(IPAddress.Loopback, "/updates/install-on-exit", "192.168.8.25");
-        check(local.Code == HttpStatusCode.OK && local.Body.GetProperty("error").GetString() == "自动更新已关闭。",
-            "本机安装被请求 Header 误判为 LAN 或绕过服务门禁。");
-        check(Send(lan, "/updates/download", "127.0.0.1", "management-observer-0002").Code == HttpStatusCode.Forbidden,
-            "LAN 查看设备绕过主设备下载权限。");
-    }
-
     private static Exception Forbidden() => new InvalidOperationException("隔离管理测试禁止游戏、更新或外部进程操作。");
 }

@@ -7,7 +7,6 @@ using BepInEx.Logging;
 using MystiaStewardCompanion.GameMedia;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 
 /// <summary>
 /// 真实生产 HTTP 服务的图片契约。只使用合成 PNG 和独占临时缓存，所有游戏委托拒绝；
@@ -27,8 +26,6 @@ internal static class GameMediaHttpTests
         {
             using var media = new GameMediaService(new GameMediaStore(Path.Combine(root, "media")));
             var extractor = new Extractor(); media.Configure(extractor);
-            using var update = new UpdateService(new UpdateServiceSettings { Enabled = false, AutoCheck = false }, log,
-                Path.Combine(root, "updates"), () => DateTime.UtcNow, _ => throw Forbidden());
             var reservation = new TcpListener(IPAddress.Loopback, 0); reservation.Start();
             var port = ((IPEndPoint)reservation.LocalEndpoint).Port; reservation.Stop();
             using var server = new LocalApiServer(false, "auto", port, "media-test", "synthetic-media-token",
@@ -45,7 +42,6 @@ internal static class GameMediaHttpTests
                 1, _ => 0, _ => throw Forbidden(), () => throw Forbidden(),
                 () => RuntimeAvailableMissionSnapshot.Unavailable(0, 0, RuntimeAvailableMissionSnapshot.NotAttachedStatus, "synthetic"),
                 (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(),
-                update, new FavoriteStore(Path.Combine(root, "favorites.json"), log),
                 new CustomRecipeStore(Path.Combine(root, "custom-recipes.json"), log),
                 new CompanionDeviceAuthorityStore(Path.Combine(root, "devices.json"), log), log, media);
             server.Start();

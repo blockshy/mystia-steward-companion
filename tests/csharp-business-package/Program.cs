@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using MystiaStewardCompanion.Updates;
+using MystiaStewardCompanion.Packaging;
 
 // 接受共享夹具目录时仅执行生产校验器，不执行/加载载荷，供 Node 跨语言矩阵比较退出码。
 if (args.Length == 2 && args[0] == "--validate")
@@ -28,7 +28,7 @@ void Reset()
     }
     File.WriteAllText(Path.Combine(root, "package-manifest.json"), JsonSerializer.Serialize(new {
         schemaVersion=1, product="mystia-steward-companion", version="1.3.1", sourceCommit=new string('a',40),
-        sourceDigest=new string('b',64), toolchainSha256=new string('c',64), businessProtocolVersion=1, clientProtocolVersion=2, files
+        sourceDigest=new string('b',64), toolchainSha256=new string('c',64), businessProtocolVersion=1, clientProtocolVersion=3, files
     }));
 }
 void Edit(Action<JsonNode> update)

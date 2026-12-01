@@ -385,9 +385,12 @@ public sealed class RuntimeNormalOrderSnapshotService
         // 依次采样六个财务字段、送达/评价和耐心。组间顺序与原生读取顺序相同，避免同步
         // 回调或换单时观察到不同状态。使用固定 getter 名，兼容读取不必按订单拼接字符串。
         int? fund, baseFund, maxFund, extraFund, remaining;
-        bool? willPay;
+        bool? willPay, freeOrder;
         using (RuntimePerformanceDiagnostics.MeasureFrameDetail("capture.normal.finance"))
         {
+            // FreeOrder 属于本笔 NormalOrder 继承的 OrderBase。仅接受当前已定型实例的原生
+            // bool 属性；不从同桌控制器、原点菜、客人预算或 getter 失败时的默认 false 推断。
+            freeOrder = SafeGet(readableOrder, "FreeOrder") as bool?;
             var financeSources = new[] { controller, orderingGuest, guest };
             fund = ReadNullableIntMember("GetFund", "get_GetFund", financeSources);
             baseFund = ReadNullableIntMember("BaseFundCarry", "get_BaseFundCarry", financeSources);
@@ -422,6 +425,7 @@ public sealed class RuntimeNormalOrderSnapshotService
             SpecialBusinessRoleLabel = classification.RoleLabel ?? "",
             FoodPreferenceTags = facts.FoodPreferenceTags.ToList(),
             BeveragePreferenceTags = facts.BeveragePreferenceTags.ToList(),
+            IsFreeOrder = freeOrder,
             Fund = fund,
             BaseFundCarry = baseFund,
             MaxFundCarry = maxFund,

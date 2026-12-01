@@ -12,7 +12,6 @@ $modRoot = Join-Path $fixture 'mods/bepinex'
 $output = Join-Path $modRoot 'bin/Release'
 $readyToRun = Join-Path $output 'ready-to-run'
 $runner = Join-Path $fixture 'apps/companion-flutter/build/windows/x64/runner/Release'
-$updater = Join-Path $fixture 'native/updater/target/release/mystia-steward-companion-updater.exe'
 $worker = Join-Path $fixture 'apps/companion-worker/bin/Release/publish/win-x64'
 function Write-Fixture([string]$Path, [string]$Content) {
     if (-not [IO.Path]::GetFullPath($Path).StartsWith($fixture + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw '拒绝写入夹具外。' }
@@ -29,7 +28,7 @@ $cli = @"
 import { createManifest, validatePackage } from '$module';
 export * from '$module';
 const [op,root]=process.argv.slice(2);
-const metadata={schemaVersion:1,product:'mystia-steward-companion',version:'1.3.1',sourceCommit:'a'.repeat(40),sourceDigest:'b'.repeat(64),toolchainSha256:'c'.repeat(64),businessProtocolVersion:1,clientProtocolVersion:2};
+const metadata={schemaVersion:1,product:'mystia-steward-companion',version:'1.3.1',sourceCommit:'a'.repeat(40),sourceDigest:'b'.repeat(64),toolchainSha256:'c'.repeat(64),businessProtocolVersion:1,clientProtocolVersion:3};
 if(process.argv[1].endsWith('package-manifest.mjs'))console.log(JSON.stringify(op==='create'?createManifest(root,metadata):validatePackage(root)));
 "@
 Write-Fixture (Join-Path $fixture 'scripts/package-manifest.mjs') $cli
@@ -83,13 +82,12 @@ $workerFiles = @(& node --input-type=module -e "import {workerRequiredFiles} fro
 if ($LASTEXITCODE -ne 0) { throw '读取Worker必需清单失败。' }
 foreach ($name in @($workerFiles) + @('System.Text.Json.dll')) { Write-Fixture (Join-Path $worker $name) "fixture-$name" }
 foreach ($name in @('mystia-steward-companion.exe','flutter_windows.dll','test_plugin.dll','data/icudtl.dat','data/flutter_assets/example.txt','data/flutter_assets/assets/help-content.json','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','THIRD-PARTY-NOTICES.txt','data/app.so','data/flutter_assets/AssetManifest.bin','data/flutter_assets/FontManifest.json','data/flutter_assets/NOTICES.Z')) { Write-Fixture (Join-Path $runner $name) "fixture-$name" }
-Write-Fixture $updater 'fixture-updater'
 Write-Fixture (Join-Path $output 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod'
 Write-Fixture (Join-Path $readyToRun 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod-r2r'
 Write-ReadyToRunProof
 $previous = Join-Path $modRoot 'dist/previous.txt'; Write-Fixture $previous 'previous-complete-package'
 $rejected = $false
-try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+try { & $script | Out-Null } catch { $rejected = $true }
 if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw '缺少业务 DLL 时未保留原 dist。' }
 foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) { Write-Fixture (Join-Path $output $name) "fixture-$name" }
 Write-ReadyToRunProof
@@ -100,7 +98,7 @@ foreach ($case in @('missing-proof','stale-input','stale-output')) {
     if ($case -eq 'stale-input') { Write-Fixture (Join-Path $output 'MystiaStewardCompanion.BepInEx.dll') 'changed-original-il' }
     if ($case -eq 'stale-output') { Write-Fixture (Join-Path $readyToRun 'MystiaStewardCompanion.BepInEx.dll') 'changed-r2r' }
     $rejected = $false
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    try { & $script | Out-Null } catch { $rejected = $true }
     if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package' -or
         @(Get-ChildItem -LiteralPath $modRoot -Directory | Where-Object Name -Match '^dist\.(staging|backup)-').Count) {
         throw "R2R $case 未在事务开始前拒绝，或未保留旧dist。"
@@ -113,7 +111,7 @@ foreach ($case in @('missing-proof','stale-input','stale-output')) {
 $raceMarker = Join-Path $readyToRun 'change-business-after-verify.fixture'
 Write-Fixture $raceMarker 'enabled'
 $raceRejection = ''
-try { & $script -UpdaterPath $updater | Out-Null } catch { $raceRejection = $_.Exception.Message }
+try { & $script | Out-Null } catch { $raceRejection = $_.Exception.Message }
 if ($raceRejection -notlike '*复制后的共享IL与ReadyToRun输入证明不一致*' -or
     [IO.File]::ReadAllText($previous) -cne 'previous-complete-package' -or
     @(Get-ChildItem -LiteralPath $modRoot -Directory | Where-Object Name -Match '^dist\.(staging|backup)-').Count) {
@@ -126,11 +124,11 @@ Write-ReadyToRunProof
 foreach ($name in $workerFiles) {
     Remove-Item -LiteralPath (Join-Path $worker $name)
     $rejected = $false
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    try { & $script | Out-Null } catch { $rejected = $true }
     if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw "缺少Worker $name 时未保留原 dist。" }
     Write-Fixture (Join-Path $worker $name) ''
     $rejected = $false
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    try { & $script | Out-Null } catch { $rejected = $true }
     if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw "空Worker $name 时未保留原 dist。" }
     Write-Fixture (Join-Path $worker $name) "fixture-$name"
 }
@@ -140,12 +138,12 @@ Write-Fixture (Join-Path $worker 'MystiaStewardCompanion.Business.dll') 'same-so
 foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','data/app.so','data/icudtl.dat','data/flutter_assets/AssetManifest.bin','data/flutter_assets/FontManifest.json','data/flutter_assets/NOTICES.Z','THIRD-PARTY-NOTICES.txt')) {
     Remove-Item -LiteralPath (Join-Path $runner $name)
     $rejected = $false
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    try { & $script | Out-Null } catch { $rejected = $true }
     if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw "遗漏 $name 时未拒绝并保留原 dist。" }
     Write-Fixture (Join-Path $runner $name) "fixture-$name"
     Write-Fixture (Join-Path $runner $name) ''
     $rejected = $false
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    try { & $script | Out-Null } catch { $rejected = $true }
     if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw "$name 为零长度时未拒绝并保留原 dist。" }
     Write-Fixture (Join-Path $runner $name) "fixture-$name"
 }
@@ -156,7 +154,7 @@ foreach ($name in @('images/food-1.png', 'manifest.json')) {
     $retiredFile = Join-Path $retiredRoot $name
     Write-Fixture $retiredFile 'retired-game-media-fixture'
     $rejection = ''
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejection = $_.Exception.Message }
+    try { & $script | Out-Null } catch { $rejection = $_.Exception.Message }
     if ($rejection -notlike '*已退役的 assets/game-media*' -or
         [IO.File]::ReadAllText($previous) -cne 'previous-complete-package' -or
         [IO.File]::ReadAllText($retiredFile) -cne 'retired-game-media-fixture') {
@@ -179,20 +177,20 @@ foreach ($name in @('client-data', 'data/Client-Data', 'preferences.json', 'wind
     if ($name -like '*client-data') { [void][IO.Directory]::CreateDirectory($contamination) }
     else { Write-Fixture $contamination 'synthetic private preference; must never enter ZIP' }
     $rejected = $false
-    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    try { & $script | Out-Null } catch { $rejected = $true }
     if (-not $rejected -or -not (Test-Path -LiteralPath $contamination) -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') {
         throw "污染输入 $name 未被拒绝或输入/旧产物遭改写。"
     }
     # 只移动本次人工添加的条目，不改动正式构建目录，也不递归清理来源。
     Move-Item -LiteralPath $contamination -Destination (Join-Path $fixture ('contamination-' + [Guid]::NewGuid().ToString('N')))
 }
-& $script -UpdaterPath $updater | Out-Null
+& $script | Out-Null
 if (Test-Path -LiteralPath $previous) { throw '旧 dist 未成套替换。' }
 $package = Join-Path $modRoot 'dist/mystia-steward-companion'
 if ([IO.File]::ReadAllText((Join-Path $package 'MystiaStewardCompanion.BepInEx.dll')) -cne 'fixture-mod-r2r' -or
     [IO.File]::ReadAllText((Join-Path $output 'MystiaStewardCompanion.BepInEx.dll')) -cne 'fixture-mod') { throw 'Mod未选择已验证R2R或改写了原IL。' }
 $manifest = Get-Content -LiteralPath (Join-Path $package 'package-manifest.json') -Raw | ConvertFrom-Json
-$expectedFiles = 19 + $workerFiles.Count + 1 # 原18项 + 根Worker库 + 完整Worker树（含非关键依赖）。
+$expectedFiles = 18 + $workerFiles.Count + 1 # 四个根 DLL、十四个客户端文件、完整 Worker 树及其额外依赖。
 if ($manifest.files.Count -ne $expectedFiles) { throw '完整清单遗漏插件、运行库、许可或资源。' }
 if (-not (Test-Path -LiteralPath (Join-Path $package 'worker/System.Text.Json.dll'))) { throw '只复制关键清单，遗漏完整Worker闭包。' }
 foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) {

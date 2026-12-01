@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Text.Json;
 using MystiaStewardCompanion.Business.Domain.Orders;
@@ -15,7 +17,14 @@ internal readonly record struct GameFocusOrderIdentity(bool Rare, string Trace, 
 }
 
 /// <summary>后台仅冻结展示标签和图片键，不跨线程传递可变JSON或Unity对象。</summary>
-internal sealed record GameFocusOverlayPlan(string DemandFingerprint, IReadOnlyList<GameFocusOverlayGroup> Groups);
+internal sealed record GameFocusOverlayPlan(string DemandFingerprint, IReadOnlyList<GameFocusOverlayGroup> Notes,
+    IReadOnlyList<GameFocusDish> Dishes);
+
+/// <summary>一个方案的成品和酒水已由服务端固定；这里只冻结该方案获准显示的做法和合价。</summary>
+internal sealed record GameFocusDish(GameFocusOverlayTag Name, GameFocusDrink Drink, IReadOnlyList<GameFocusVariant> Methods);
+internal sealed record GameFocusVariant(bool Stored, GameFocusOverlayTag? Supply, IReadOnlyList<GameFocusOverlayTag> Ingredients,
+    GameFocusOverlayTag? Cooker, IReadOnlyList<GameFocusOverlayTag> Extras);
+internal sealed record GameFocusDrink(GameFocusOverlayTag Tag, double? EstimatedPrice, double? OverBudget);
 
 /// <summary>
 /// 与外部专注页完全相同的展示来源，额外保留原始目录引用，防止目录先于快照签名更新的空隙。
@@ -56,9 +65,34 @@ internal sealed record GameFocusOverlayPlans(long Generation, string Scene, stri
     IReadOnlyDictionary<GameFocusOrderIdentity, GameFocusOverlayPlan> Details,
     IReadOnlyDictionary<GameFocusOrderIdentity, string> Colors, GameFocusOverlaySourceScope? SourceScope = null)
 {
+    /// <summary>后台从完整目录冻结唯一食材编号与名称，仅用于库存显示；不会据名称推断图片或执行身份。</summary>
+    public GameFocusIngredientCatalog IngredientCatalog { get; init; } = GameFocusIngredientCatalog.Empty;
     public static GameFocusOverlayPlans Empty { get; } = new(0, "", "", "",
         new ReadOnlyDictionary<GameFocusOrderIdentity, GameFocusOverlayPlan>(new Dictionary<GameFocusOrderIdentity, GameFocusOverlayPlan>()),
         new ReadOnlyDictionary<GameFocusOrderIdentity, string>(new Dictionary<GameFocusOrderIdentity, string>()));
+}
+
+/// <summary>冻结的食材身份索引。仅完整目录可用于确认稀疏库存中的零，或为只有名字的旧材料确认唯一编号。</summary>
+internal sealed class GameFocusIngredientCatalog
+{
+    private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
+    private readonly HashSet<int> _known = new();
+    internal static readonly GameFocusIngredientCatalog Empty = new(null);
+    internal GameFocusIngredientCatalog(JsonObject? catalog)
+    {
+        if (catalog?["isComplete"] is not JsonValue complete || !complete.TryGetValue<bool>(out var ready) || !ready ||
+            catalog["ingredients"] is not JsonArray items) return;
+        foreach (var item in items.OfType<JsonObject>())
+        {
+            var id = GameFocusOverlayProjection.EntityId(item["id"]);
+            if (id < 0) continue;
+            _known.Add(id);
+            if (item["name"] is JsonValue name && name.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text)
+                && !_ids.TryAdd(text, id)) _ids[text] = -1;
+        }
+    }
+    internal int ByName(string name) => _ids.TryGetValue(name, out var id) ? id : -1;
+    internal bool Contains(int id) => _known.Contains(id);
 }
 
 /// <summary>
@@ -68,11 +102,47 @@ internal sealed record GameFocusOverlayPlans(long Generation, string Scene, stri
 internal static class GameFocusOverlayProjection
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    // 快照和目录一经发布即不再修改。弱引用缓存随代次自然回收，设置/订单变更不会反复扫描同一份完整库存。
+    private static readonly ConditionalWeakTable<RecommendationStateSnapshot, VerifiedInventory> Inventories = new();
+    private static readonly ConditionalWeakTable<JsonObject, GameFocusIngredientCatalog> IngredientCatalogs = new();
+    private sealed class VerifiedInventory
+    {
+        private readonly RecommendationStateSnapshot _state;
+        private readonly bool _sparseComplete;
+        internal VerifiedInventory(RecommendationStateSnapshot state)
+        {
+            _state = state;
+            if (state.OwnedIngredientQty == null || state.AvailableIngredientIds == null) return;
+            var nonzero = new HashSet<int>();
+            foreach (var pair in state.OwnedIngredientQty)
+            {
+                if (pair.Key < 0 || pair.Value < -1) return;
+                if (pair.Value != 0) nonzero.Add(pair.Key);
+            }
+            _sparseComplete = nonzero.Count == state.AvailableIngredientIds.Count && nonzero.SetEquals(state.AvailableIngredientIds);
+        }
+        internal string Quantity(int id, GameFocusIngredientCatalog catalog)
+        {
+            if (id < 0) return "未知";
+            if (_state.OwnedIngredientQty?.TryGetValue(id, out var count) == true)
+                return count == -1 ? "无限" : count >= 0 ? count.ToString(CultureInfo.InvariantCulture) : "未知";
+            return _sparseComplete && catalog.Contains(id) ? "0" : "未知";
+        }
+    }
     private sealed record LiveOrder(GameFocusOrderIdentity Id, JsonObject Values, int Position = 0);
 
     public static GameFocusOverlayPlans Capture(JsonObject snapshot, JsonObject result, JsonObject? catalog = null,
         GameMediaManifest? media = null, JsonObject? targets = null, GameFocusOverlaySourceScope? sourceScope = null)
     {
+        // 相同料理的多个加料/酒水只需验证一次目录和媒体双键。命中和缺失均限于本次后台捕获，
+        // 切换资源代次或新目录时重新验证；主线程不会因排版或丢图重新遍历完整配方目录。
+        var dependencies = new Dictionary<(int Food, int Recipe), GameMediaRecipe?>();
+        GameMediaRecipe? Dependency(int food, int recipe)
+        {
+            if (!dependencies.TryGetValue((food, recipe), out var value))
+                dependencies[(food, recipe)] = value = RecipeDependency(food, recipe, catalog, media);
+            return value;
+        }
         var details = new Dictionary<GameFocusOrderIdentity, GameFocusOverlayPlan>();
         var colors = new Dictionary<GameFocusOrderIdentity, string>();
         var duplicates = new HashSet<GameFocusOrderIdentity>();
@@ -86,7 +156,7 @@ internal static class GameFocusOverlayProjection
                 var id = Identity(order, rare);
                 if (!id.IsValid) continue;
                 if (details.ContainsKey(id)) { duplicates.Add(id); continue; }
-                details[id] = new(Fingerprint(order), DescribePlan(row, rare, catalog, media));
+                details[id] = FreezePlan(row, rare, Fingerprint(order), Dependency, catalog);
             }
         }
         foreach (var id in duplicates) details.Remove(id);
@@ -113,7 +183,9 @@ internal static class GameFocusOverlayProjection
         return new(generation, Text(snapshot["activeSceneName"]), Text(snapshot["runtimeDataSignature"]), media?.Generation ?? "",
             new ReadOnlyDictionary<GameFocusOrderIdentity, GameFocusOverlayPlan>(details),
             new ReadOnlyDictionary<GameFocusOrderIdentity, string>(colors), sourceScope
-                ?? new(BusinessDisplayContext.Build(snapshot, "", 0, 0, "").ToJsonString(), ""));
+                ?? new(BusinessDisplayContext.Build(snapshot, "", 0, 0, "").ToJsonString(), "")) {
+            IngredientCatalog = catalog == null ? GameFocusIngredientCatalog.Empty : IngredientCatalogs.GetValue(catalog, static source => new(source)),
+        };
     }
 
     // 首行调度与实际投影必须使用同一来源门禁。不完整的读数、禁用的类型和旧方案均不能
@@ -199,10 +271,12 @@ internal static class GameFocusOverlayProjection
         }
         // 暂停分组始终最后，优先于用户的稀客优先选项；其余分组和点单/参与顺序不变。
         // 只读排序不会启用暂停单，也不会授予自动化或原生高亮资格。
+        var inventory = contextMatches && content.ShowStock && snapshot.RecommendationState is { InventoryReadReady: true } state
+            ? Inventories.GetValue(state, static source => new(source)) : null;
         var rows = ordered.OrderBy(order => paused.Contains(order.Id) ? 1 : 0)
             .ThenBy(order => content.RareFirst && !order.Id.Rare ? 1 : 0).ThenBy(order => order.Position)
             .Select(order => BuildRow(order, plans, content, snapshot.NightBusinessGeneration, contextMatches,
-                plans.MediaGeneration == mediaGeneration, paused.Contains(order.Id))).ToArray();
+                plans.MediaGeneration == mediaGeneration, paused.Contains(order.Id), inventory)).ToArray();
         return new(true, snapshot.NightBusinessGeneration, mediaGeneration, Array.AsReadOnly(rows));
     }
 
@@ -244,7 +318,7 @@ internal static class GameFocusOverlayProjection
             && plans.SourceScope == (sourceScope ?? GameFocusOverlaySourceScope.FromSnapshot(snapshot, CompanionAuthorityDisplayScope.Empty, ""));
 
     private static GameFocusOverlayRow BuildRow(LiveOrder live, GameFocusOverlayPlans plans, GameFocusOverlayContent content,
-        long generation, bool contextMatches, bool mediaMatches, bool schedulingPaused)
+        long generation, bool contextMatches, bool mediaMatches, bool schedulingPaused, VerifiedInventory? inventory)
     {
         var id = live.Id; var order = live.Values;
         var groups = new List<GameFocusOverlayGroup>();
@@ -254,16 +328,12 @@ internal static class GameFocusOverlayProjection
                 : Group("点单", Tag("料理 · " + Clean(Text(order["foodName"])), GameFocusOverlayTone.Recipe, Key("food", order["foodId"])),
                     Tag("酒水 · " + Clean(Text(order["beverageName"])), GameFocusOverlayTone.Beverage, Key("beverage", order["beverageId"]))));
         var matched = contextMatches && plans.Details.TryGetValue(id, out var known) && known.DemandFingerprint == Fingerprint(order);
-        var fields = matched ? plans.Details[id].Groups : Pending();
+        var plan = matched ? plans.Details[id] : null;
+        var fields = plan == null ? Pending(content) : CompactRows(plan.Dishes, content, inventory, plans.IngredientCatalog).Concat(plan.Notes);
         foreach (var field in fields)
         {
-            var visible = field.Prefix switch {
-                "料理" or "制作" or "供给" => content.ShowFood, "配方" => content.ShowIngredients,
-                "加料" => content.ShowExtras, "厨具" => content.ShowCooker, "酒水" => content.ShowBeverage, _ => true,
-            };
-            if (!visible) continue;
-            // 资源代次变化不能把旧配方图片依赖绑定新资源；已核实需求的文字仍可保留。
-            groups.Add(mediaMatches ? field : new(field.Prefix, Array.AsReadOnly(field.Tags.Select(tag => tag with { IconKey = null }).ToArray())));
+            // 资源代次变化时只撤回旧图片；保留已核实的配方归属、组合价和材料连接符。
+            groups.Add(mediaMatches ? field : field with { Tags = Array.AsReadOnly(field.Tags.Select(tag => tag with { IconKey = null }).ToArray()) });
         }
         var block = Text(order[id.Rare ? "automationBlockReason" : "actionBlockReason"]);
         if (order[id.Rare ? "automationAllowed" : "canAutomate"] is JsonValue allowed
@@ -285,51 +355,255 @@ internal static class GameFocusOverlayProjection
             contextMatches && plans.Colors.TryGetValue(id, out var color) ? color : "#929AA6", Array.AsReadOnly(groups.ToArray()));
     }
 
-    /// <summary>字段顺序及特殊成品说明与Flutter专注相同，不复制收藏等交互按钮。</summary>
-    private static IReadOnlyList<GameFocusOverlayGroup> DescribePlan(JsonObject row, bool rare, JsonObject? catalog, GameMediaManifest? media)
+    /// <summary>分组和旧单项均冻结为同一套展示模型。说明独立保留，分组展示时也不能丢失真实阻断原因。</summary>
+    private static GameFocusOverlayPlan FreezePlan(JsonObject row, bool rare, string fingerprint,
+        Func<int, int, GameMediaRecipe?> dependency, JsonObject? catalog)
     {
-        var plan = rare ? (row["executionPlans"] as JsonArray)?.FirstOrDefault() as JsonObject : null;
-        var food = (rare ? plan?["food"] : row["executionFood"]) as JsonObject;
-        var drink = (rare ? plan?["beverage"] : row["executionBeverage"]) as JsonObject;
-        if (food == null && drink == null) return Array.AsReadOnly(new[] { Group("说明", Tag("暂无主方案，请到订单页查看原因。", GameFocusOverlayTone.Warning)) });
+        var primary = rare ? (row["executionPlans"] as JsonArray)?.FirstOrDefault() as JsonObject : null;
+        var dishes = FreezeDishes(row, dependency);
+        var notes = new List<GameFocusOverlayGroup>();
+        if (dishes.Count == 0 && !row.ContainsKey("displayPlans"))
+        {
+            var single = FreezeSingle(row, rare, primary, dependency, catalog);
+            if (single != null) dishes.Add(single);
+        }
+        if (dishes.Count == 0) notes.Add(Group("说明", Tag("暂无主方案，请到订单页查看原因。", GameFocusOverlayTone.Warning)));
+        if (Text(primary?["bucket"]) == "blocked") notes.Add(Group("说明", Tag("当前主方案不可执行。", GameFocusOverlayTone.Warning)));
+        if (row["blockedMessages"] is JsonArray messages)
+            foreach (var message in messages.Take(8).Select(Text).Where(value => value.Length != 0))
+                notes.Add(Group("阻断", Tag(message, GameFocusOverlayTone.Warning)));
+        return new(fingerprint, notes.AsReadOnly(), dishes.AsReadOnly());
+    }
+
+    private static List<GameFocusDish> FreezeDishes(JsonObject row, Func<int, int, GameMediaRecipe?> findDependency)
+    {
+        var result = new List<GameFocusDish>();
+        // 新协议的数组是排序、归组与截取的唯一来源；显式空数组也代表本单未计算出可展示方案。
+        if (row.ContainsKey("displayPlans"))
+        {
+            if (row["displayPlans"] is not JsonArray plans) return result;
+            foreach (var plan in plans.OfType<JsonObject>().Take(GameFocusOverlayContent.MaximumLimit))
+            {
+                if (plan["beverage"] is not JsonObject drink || EntityId(drink["id"]) < 0) continue;
+                var methods = ChildRows(plan, "variants").Select(method => FreezeMethod(plan, method, findDependency)).ToArray();
+                if (methods.Length > 0)
+                    result.Add(new(Tag(Text(plan["name"]), GameFocusOverlayTone.Recipe, Key("food", plan["foodId"])),
+                        FreezeDrink(drink["id"], Text(drink["name"]), plan), Array.AsReadOnly(methods)));
+            }
+            return result;
+        }
+        // 只有历史摘要缺少 displayPlans 才使用旧格式。直接保留旧正式组中的一个已验证菜、配方、酒配对，
+        // 不独立排序或交换酒水，也不把其它做法或同名厨具借给这个旧配对。
+        if (row["displayGroups"] is JsonArray groups)
+            foreach (var dish in groups.OfType<JsonObject>().Take(3))
+                foreach (var method in ChildRows(dish, "variants"))
+                    foreach (var drink in ChildRows(method, "beverages"))
+                    {
+                        if (EntityId(drink["id"]) < 0) continue;
+                        result.Add(new(Tag(Text(dish["name"]), GameFocusOverlayTone.Recipe, Key("food", dish["foodId"])),
+                            FreezeDrink(drink["id"], Text(drink["name"]), drink),
+                            Array.AsReadOnly(new[] { FreezeMethod(dish, method, findDependency) })));
+                        return result;
+                    }
+        return result;
+    }
+
+    private static IEnumerable<JsonObject> ChildRows(JsonObject item, string key) =>
+        (item[key] as JsonArray)?.OfType<JsonObject>().Take(GameFocusOverlayContent.MaximumLimit) ?? Enumerable.Empty<JsonObject>();
+
+    private static GameFocusVariant FreezeMethod(JsonObject dish, JsonObject method, Func<int, int, GameMediaRecipe?> findDependency)
+    {
+        var stored = Text(method["supplySource"]) == "stored";
+        var special = Text(method["productKind"]) == "dark-cuisine";
+        var make = Text(method["productionName"]);
+        // 厨具实例编号不能用于取图。成品与真实基底各自按 FoodId / RecipeId 验证唯一媒体依赖。
+        var dep = stored ? null : findDependency(EntityId(special ? method["productionId"] : dish["foodId"]),
+            EntityId(special ? method["productionRecipeId"] : method["recipeId"]));
+        var supply = stored ? Tag("保温箱成品", GameFocusOverlayTone.Success) : make.Length == 0 ? null :
+            Tag("基底 · " + make, GameFocusOverlayTone.Recipe, Key("food", method["productionId"]));
+        return new(stored, supply, IngredientTags(method["baseIngredients"], false, null),
+            stored ? null : Cooker(Text(method["cooker"]), dep), IngredientTags(method["extraIngredients"], true, null));
+    }
+
+    /// <summary>显示设置只切已验证的方案及其配方两个前缀。酒固定在方案行，任何配方行都不重新配酒、查价。</summary>
+    private static IEnumerable<GameFocusOverlayGroup> CompactRows(IReadOnlyList<GameFocusDish> plans, GameFocusOverlayContent content,
+        VerifiedInventory? inventory, GameFocusIngredientCatalog catalog)
+    {
+        // 成品没有制作材料或厨具。在只显示这些字段时，可能有整套方案被隐藏；编号按真正可见的数量生成。
+        var visible = plans.Take(content.DishLimit).Where(plan => content.ShowFood || content.ShowBeverage ||
+            !plan.Methods[0].Stored && (content.ShowCooker || content.ShowIngredients || content.ShowExtras)).ToArray();
+        for (var i = 0; i < visible.Length; i++)
+        {
+            var plan = visible[i];
+            var first = plan.Methods[0];
+            var showRecipes = !first.Stored && (content.ShowIngredients || content.ShowExtras);
+            var heading = new List<GameFocusOverlayTag>();
+            if (content.ShowFood)
+            {
+                heading.Add(plan.Name);
+                if (first.Supply != null) heading.Add(first.Supply);
+            }
+            if (content.ShowCooker && first.Cooker != null) heading.Add(first.Cooker);
+            if (content.ShowBeverage) heading.Add(plan.Drink.Tag with { JoinPrevious = heading.Count > 0 });
+            if (heading.Count == 0 && !showRecipes) continue;
+            var amount = plan.Drink.EstimatedPrice?.ToString("G", CultureInfo.InvariantCulture);
+            var total = amount == null ? "合计未知" : "合计 " + amount;
+            // 金额和超额是同行的独立字段。提示可按预算事实出现或消失，合计标签本身始终只有一行。
+            var excess = plan.Drink.OverBudget is > 0
+                ? "超预算 " + plan.Drink.OverBudget.Value.ToString("G", CultureInfo.InvariantCulture) : null;
+            heading.Add(new(total, excess != null ? GameFocusOverlayTone.Warning : GameFocusOverlayTone.Neutral,
+                AlignEnd: true, BudgetNotice: excess));
+            yield return new(visible.Length == 1 ? "方案" : "方案" + (i + 1), heading.AsReadOnly());
+            if (!showRecipes) continue;
+            var count = Math.Min(plan.Methods.Count, content.VariantLimit);
+            for (var m = 0; m < count; m++)
+            {
+                var method = plan.Methods[m];
+                var tags = new List<GameFocusOverlayTag>();
+                if (content.ShowIngredients)
+                    foreach (var tag in method.Ingredients) tags.Add(WithStock(tag));
+                var separate = tags.Count > 0;
+                if (content.ShowExtras)
+                    for (var e = 0; e < method.Extras.Count; e++)
+                    {
+                        var tag = WithStock(method.Extras[e]);
+                        tags.Add(e == 0 && separate ? tag with { JoinPrevious = true } : tag);
+                    }
+                if (tags.Count == 0)
+                    tags.Add(content.ShowIngredients ? Tag("无基础材料", GameFocusOverlayTone.Ingredient) : Tag("不加料", GameFocusOverlayTone.Extra));
+                yield return new(count == 1 ? "配方" : "配方" + (m + 1), tags.AsReadOnly());
+            }
+        }
+        GameFocusOverlayTag WithStock(GameFocusOverlayTag tag)
+        {
+            // 未知配方、成品等占位没有材料身份，无需附库存。名称兜底只连接完整目录内唯一材料。
+            if (!content.ShowStock || tag.IngredientId is not int id) return tag;
+            if (id < 0) id = catalog.ByName(tag.Text);
+            return tag with { Text = tag.Text + "|" + (inventory?.Quantity(id, catalog) ?? "未知") };
+        }
+    }
+
+    /// <summary>组合价格直接来自当前方案，可为零；缺失时不使用单品价、资金或预期付款反推。</summary>
+    private static GameFocusDrink FreezeDrink(JsonNode? id, string name, JsonObject? pair)
+    {
+        var excess = Money(pair?["overBudget"]);
+        return new(Tag(name, GameFocusOverlayTone.Beverage, Key("beverage", id)), Money(pair?["estimatedPrice"]), excess is > 0 ? excess : null);
+    }
+
+    private static double? Money(JsonNode? node)
+    {
+        if (node is not JsonValue value) return null;
+        var integer = Long(node);
+        if (integer >= 0) return integer;
+        return value.TryGetValue<double>(out var amount) && double.IsFinite(amount) && amount >= 0 ? amount : null;
+    }
+
+    /// <summary>
+    /// 普客沿用原点单或等待替换方案时也有执行菜酒明细。与 Flutter 的 serviceNormalPairPrice
+    /// 共用同一口径：只采用明确的合计或两个有效的执行实体标价。标价与本桌预算、免单资格独立。
+    /// 解析仅发生在后台捕获本批推荐时，稳定帧绘制直接复用冻结的数值。
+    /// </summary>
+    private static double? NormalPairPrice(JsonObject row, JsonObject? food, JsonObject? drink, JsonObject? catalog)
+    {
+        if (row["estimatedPrice"] is { } explicitTotal) return Money(explicitTotal);
+        var foodPrice = Price(food, "foodId", "recipe", "recipes");
+        var beveragePrice = Price(drink, "beverageId", "beverage", "beverages");
+        var sum = foodPrice + beveragePrice;
+        return sum is double amount && double.IsFinite(amount) ? amount : null;
+
+        double? Price(JsonObject? target, string idKey, string entityKey, string catalogKey)
+        {
+            var id = EntityId(target?[idKey]);
+            if (id < 0) return null;
+            var recipeId = idKey == "foodId" ? target?["recipeId"] : null;
+            var expectedRecipe = EntityId(recipeId);
+            bool Matches(JsonObject entry) => EntityId(entry["id"]) == id && (recipeId == null
+                || expectedRecipe >= 0 && EntityId(entry["recipeId"]) == expectedRecipe);
+
+            // 嵌套实体明确指向另一件物品时，不能借同名或目录中的其它记录掩盖身份不一致。
+            if (target?[entityKey] is JsonObject { Count: > 0 } embedded)
+            {
+                if (!Matches(embedded)) return null;
+                if (Money(embedded["price"]) is double price) return price;
+            }
+            if (Text(catalog?["source"]) != "runtime" || catalog?[catalogKey] is not JsonArray entries) return null;
+            JsonObject? only = null;
+            foreach (var entry in entries.OfType<JsonObject>())
+            {
+                if (!Matches(entry)) continue;
+                if (only != null) return null;
+                only = entry;
+            }
+            return Money(only?["price"]);
+        }
+    }
+
+    /// <summary>解读仅有执行首选的订单，沿用真实供给和依赖身份，之后与多方案走同一渲染路径。</summary>
+    private static GameFocusDish? FreezeSingle(JsonObject row, bool rare, JsonObject? primary,
+        Func<int, int, GameMediaRecipe?> findDependency, JsonObject? catalog)
+    {
+        var food = (rare ? primary?["food"] : row["executionFood"]) as JsonObject;
+        var drink = (rare ? primary?["beverage"] : row["executionBeverage"]) as JsonObject;
+        if (food == null && drink == null) return null;
         var entity = food?["recipe"] as JsonObject;
         var special = Text(food?["productKind"]) == "dark-cuisine";
         var stored = special && Text(food?["supplySource"]) == "stored";
         var production = special ? food?["productionRecipe"] as JsonObject : entity;
-        var dependency = RecipeDependency(production, catalog, media);
+        var dependency = stored ? null : findDependency(EntityId(production?["id"]), EntityId(production?["recipeId"]));
         if (!rare && EntityId(food?["foodId"]) != EntityId(entity?["id"])) dependency = null;
-        var groups = new List<GameFocusOverlayGroup> {
-            Group("料理", Tag(Clean(Text(rare ? entity?["name"] : food?["name"])), GameFocusOverlayTone.Recipe,
-                Key("food", rare ? entity?["id"] : food?["foodId"]))),
-        };
-        if (stored) groups.Add(Group("供给", Tag("保温箱成品", GameFocusOverlayTone.Success)));
-        else
-        {
-            if (special) groups.Add(Group("制作", Tag("任务成品", GameFocusOverlayTone.Warning),
-                Tag("基底 · " + Clean(Text(production?["name"])), GameFocusOverlayTone.Recipe, Key("food", production?["id"]))));
-            var ingredients = special ? production?["ingredients"] : rare ? entity?["ingredients"] : food?["baseIngredientNames"];
-            // 普客候选在目录缺失时会带空材料数组；它代表尚未知晓配方，不能误写成
-            // 确认无需材料。与Flutter的recipe实体存在性判断保持相同语义。
-            if (!special && !rare && entity == null && ingredients is JsonArray { Count: 0 }) ingredients = null;
-            groups.Add(IngredientGroup("配方", ingredients, false, dependency?.IngredientIds));
-            groups.Add(IngredientGroup("加料", food?["extraIngredients"], true, null));
-            groups.Add(Group("厨具", Tag(Clean(Text(special ? production?["cooker"] : rare ? entity?["cooker"] : food?["cookerName"])),
-                GameFocusOverlayTone.Cooker, dependency?.CookerType is >= 1 and <= 5 ? "cooker:" + dependency.CookerType : null)));
-        }
+        var name = Tag(Clean(Text(rare ? entity?["name"] : food?["name"])), GameFocusOverlayTone.Recipe, Key("food", rare ? entity?["id"] : food?["foodId"]));
+        var ingredients = special ? production?["ingredients"] : rare ? entity?["ingredients"] : food?["baseIngredientNames"];
+        if (!special && !rare && entity == null && ingredients is JsonArray { Count: 0 }) ingredients = null;
+        var supply = stored ? Tag("保温箱成品", GameFocusOverlayTone.Success) : special
+            ? Tag("基底 · " + Clean(Text(production?["name"])), GameFocusOverlayTone.Recipe, Key("food", production?["id"])) : null;
         var beverage = rare ? drink?["beverage"] : drink;
-        groups.Add(Group("酒水", Tag(Clean(Text(beverage?["name"])), GameFocusOverlayTone.Beverage,
-            Key("beverage", beverage?[rare ? "id" : "beverageId"]))));
-        if (Text(plan?["bucket"]) == "blocked") groups.Add(Group("说明", Tag("当前主方案不可执行。", GameFocusOverlayTone.Warning)));
-        if (row["blockedMessages"] is JsonArray messages)
-            foreach (var message in messages.Take(8).Select(Text).Where(value => value.Length != 0))
-                groups.Add(Group("阻断", Tag(message, GameFocusOverlayTone.Warning)));
-        return Array.AsReadOnly(groups.ToArray());
+        var drinkId = beverage?[rare ? "id" : "beverageId"];
+        var pair = row["displayPair"] as JsonObject;
+        var exact = EntityId(drinkId) >= 0 && pair != null && EntityId(pair["id"]) == EntityId(drinkId);
+        if (!rare && exact)
+        {
+            // 历史原单摘要有时只带酒号。仅当原单与执行菜酒完全相同时才可沿用；
+            // 替换料理后的同一杯酒不足以确定组合价。带明确菜号的配对按执行菜号核实。
+            var foodId = EntityId(food?["foodId"]);
+            exact = foodId >= 0 && (pair!.ContainsKey("foodId") ? EntityId(pair["foodId"]) == foodId
+                : EntityId(row["order"]?["foodId"]) == foodId && EntityId(row["order"]?["beverageId"]) == EntityId(drinkId));
+        }
+        var fallback = FreezeDrink(drinkId, Clean(Text(beverage?["name"])), exact ? pair : primary);
+        if (!rare)
+        {
+            // 与独立窗口使用同一优先级。只有旧版未附行合计、也无法从执行实体取得价格时，
+            // 才读取上面已经核实身份的历史配对；超额提示必须属于同价组合且本桌确实付款。
+            var current = NormalPairPrice(row, food, drink, catalog);
+            var amount = current ?? (row["estimatedPrice"] == null ? fallback.EstimatedPrice : null);
+            var noPayment = row["order"]?["willPayMoney"] is JsonValue pay && pay.TryGetValue<bool>(out var willPay) && !willPay;
+            var excess = amount.HasValue && amount == fallback.EstimatedPrice ? fallback.OverBudget : null;
+            // 新摘要为这一单的执行菜酒成对携带合计与超额；未知或过期的历史金额仍按上方身份核验。
+            if (amount.HasValue && Money(row["estimatedPrice"]) == amount && Money(row["overBudget"]) is > 0 and double currentExcess)
+                excess = currentExcess;
+            fallback = fallback with { EstimatedPrice = amount, OverBudget = noPayment || Flag(row["order"]?["isFreeOrder"]) ? null : excess };
+        }
+        if (!exact && primary != null)
+        {
+            var budget = primary["budget"];
+            var excess = Money(budget?["overBudget"]);
+            var noPayment = budget?["willPayMoney"] is JsonValue pay && pay.TryGetValue<bool>(out var willPay) && !willPay;
+            var chargeable = !Flag(row["order"]?["isFreeOrder"]) && !noPayment;
+            if (chargeable && Text(budget?["policy"]) is ("warn" or "block") && excess is > 0)
+                fallback = fallback with { OverBudget = excess };
+        }
+        var method = new GameFocusVariant(stored, supply, IngredientTags(ingredients, false, dependency?.IngredientIds),
+            stored ? null : Cooker(Text(special ? production?["cooker"] : rare ? entity?["cooker"] : food?["cookerName"]), dependency),
+            IngredientTags(food?["extraIngredients"], true, null));
+        return new(name, fallback, Array.AsReadOnly(new[] { method }));
     }
 
+    private static GameFocusOverlayTag Cooker(string name, GameMediaRecipe? dependency) =>
+        Tag(name.Length == 0 ? "厨具未知" : name, GameFocusOverlayTone.Cooker,
+            dependency?.CookerType is >= 1 and <= 5 ? "cooker:" + dependency.CookerType : null);
+
     /// <summary>图片依赖必须同时命中唯一料理目录和FoodId/RecipeId双键，名称不参与联结。</summary>
-    private static GameMediaRecipe? RecipeDependency(JsonObject? entity, JsonObject? catalog, GameMediaManifest? media)
+    private static GameMediaRecipe? RecipeDependency(int foodId, int recipeId, JsonObject? catalog, GameMediaManifest? media)
     {
-        var foodId = EntityId(entity?["id"]); var recipeId = EntityId(entity?["recipeId"]);
         if (foodId < 0 || recipeId < 0 || catalog?["recipes"] is not JsonArray recipes || media == null
             || catalog["isComplete"] is JsonValue complete && complete.TryGetValue<bool>(out var ready) && !ready) return null;
         var matches = recipes.OfType<JsonObject>().Where(item => EntityId(item["id"]) == foodId).Take(2).ToArray();
@@ -338,19 +612,28 @@ internal static class GameFocusOverlayProjection
         return dependencies.Length == 1 ? dependencies[0] : null;
     }
 
-    private static GameFocusOverlayGroup IngredientGroup(string prefix, JsonNode? input, bool extra, int[]? ids)
+    private static IReadOnlyList<GameFocusOverlayTag> IngredientTags(JsonNode? input, bool extra, int[]? ids)
     {
         var tone = extra ? GameFocusOverlayTone.Extra : GameFocusOverlayTone.Ingredient;
-        if (input is not JsonArray items) return Group(prefix, Tag(extra ? "加料未知" : "基础配方未知", GameFocusOverlayTone.Warning));
-        if (items.Count == 0) return Group(prefix, Tag(extra ? "不加料" : "无基础材料", tone));
+        if (input is not JsonArray items) return Array.AsReadOnly(new[] { Tag(extra ? "加料未知" : "基础配方未知", GameFocusOverlayTone.Warning) });
+        if (items.Count == 0) return Array.Empty<GameFocusOverlayTag>();
         var exact = ids != null && ids.Length == items.Count && ids.All(id => id >= 0);
-        return new(prefix, Array.AsReadOnly(items.Take(16).Select((item, index) => Tag(
-            Clean(item is JsonObject entry ? Text(entry["name"]) : Text(item)), tone,
-            exact ? "ingredient:" + ids![index] : item is JsonObject entryId ? Key("ingredient", entryId["id"]) : null)).ToArray()));
+        return Array.AsReadOnly(items.Take(16).Select((item, index) =>
+        {
+            var explicitId = item is JsonObject entry ? EntityId(entry["id"]) : -1;
+            var id = explicitId >= 0 ? explicitId : exact ? ids![index] : -1;
+            return Tag(item is JsonObject named ? Text(named["name"]) : Text(item), tone, id < 0 ? null : "ingredient:" + id)
+                with { IngredientId = id };
+        }).ToArray());
     }
 
-    private static IReadOnlyList<GameFocusOverlayGroup> Pending() => Array.AsReadOnly(new[] { "料理", "配方", "加料", "厨具", "酒水" }
-        .Select(prefix => Group(prefix, Tag("加载中…", GameFocusOverlayTone.Neutral))).ToArray());
+    private static IEnumerable<GameFocusOverlayGroup> Pending(GameFocusOverlayContent content)
+    {
+        var waiting = Tag("加载中…", GameFocusOverlayTone.Neutral);
+        if (content.ShowFood || content.ShowCooker || content.ShowBeverage || content.ShowIngredients || content.ShowExtras)
+            yield return Group("方案", waiting);
+        if (content.ShowIngredients || content.ShowExtras) yield return Group("配方", waiting);
+    }
     private static GameFocusOverlayGroup Group(string prefix, params GameFocusOverlayTag[] tags) => new(prefix, Array.AsReadOnly(tags));
     private static GameFocusOverlayTag Tag(string text, GameFocusOverlayTone tone, string? key = null) => new(Clean(text), tone, key);
     private static string? Key(string kind, JsonNode? id) => EntityId(id) is var value && value >= 0 ? kind + ":" + value : null;
@@ -360,7 +643,7 @@ internal static class GameFocusOverlayProjection
     /// 不能依赖HTTP序列化后重新变成整数。只接受Int32范围的精确整数值，不接受字符串、
     /// 小数或非有限数；订单生命周期仍使用下方严格整数读取，避免放宽身份校验。
     /// </summary>
-    private static int EntityId(JsonNode? node)
+    internal static int EntityId(JsonNode? node)
     {
         var integer = Long(node);
         if (integer is >= 0 and <= int.MaxValue) return (int)integer;

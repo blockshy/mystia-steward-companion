@@ -21,8 +21,7 @@ Visual Studio x64 VC/Redist directory. These files are Microsoft software,
 copyright Microsoft Corporation, redistributed under the applicable Visual
 Studio license and its Distributable Code list; they are not licensed under
 this project's AGPL license. Windows system/UCRT files and debug runtimes
-are not redistributed by this project. The standalone updater statically
-links the Microsoft C/C++ runtime and does not require these companion DLLs.
+are not redistributed by this project.
 Distributable Code lists and license terms:
 https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution
 https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution

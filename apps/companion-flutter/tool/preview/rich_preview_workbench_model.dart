@@ -420,54 +420,6 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
           'layout': {'x': .7, 'y': .12, 'width': .28, 'height': .72},
         },
       },
-      '/favorites': {
-        'version': 1,
-        'recipes': [
-          {
-            'id': 'favorite-start',
-            // 收藏沿用既有字段名 recipeId，但这里指目录食物 id=101，绝非配方编号1001。
-            'recipeId': 101,
-            'customerId': 301,
-            'customerName': '博丽灵梦',
-            'foodTag': '家常',
-            'extraIngredientIds': [1],
-            'createdAtUtc': _fixtureTime,
-            'updatedAtUtc': _fixtureTime,
-          },
-          {
-            'id': 'favorite-catalog-missing',
-            'recipeId': 9901,
-            'customerId': 302,
-            'customerName': '雾雨魔理沙',
-            'foodTag': '清淡',
-            'extraIngredientIds': [9902],
-            'createdAtUtc': _fixtureTime,
-            'updatedAtUtc': _fixtureTime,
-          },
-        ],
-        // 收藏接口返回持久条目，不携带 recipeName、allTags 或满足点单的计算结果。
-        // 第二条有意缺目录，验证公共组件仍保留未知项 ID，而不是将其隐藏。
-        'beverages': [
-          {
-            'id': 'favorite-beverage-start',
-            'beverageId': 201,
-            'customerId': 301,
-            'customerName': '博丽灵梦',
-            'beverageTag': '无酒精',
-            'createdAtUtc': _fixtureTime,
-            'updatedAtUtc': _fixtureTime,
-          },
-          {
-            'id': 'favorite-beverage-missing',
-            'beverageId': 9903,
-            'customerId': 302,
-            'customerName': '雾雨魔理沙',
-            'beverageTag': '清爽',
-            'createdAtUtc': _fixtureTime,
-            'updatedAtUtc': _fixtureTime,
-          },
-        ],
-      },
       '/custom-recipes': {
         'version': 2,
         'activeMode': 'customer',
@@ -662,25 +614,6 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
             'fileName': 'diagnostics-preview-2.zip',
             'byteLength': 45678,
             'createdAtUtc': _fixtureTime,
-          },
-        ],
-      },
-      '/updates/status': {
-        'enabled': true,
-        'autoCheck': true,
-        'currentVersion': '1.3.1',
-        'latestVersion': '1.3.2-preview',
-        'state': '尚未检查',
-        'hasUpdate': false,
-        'staged': false,
-        'installMessage': '预览不会下载或执行更新程序。',
-        'releaseHistoryState': 'ready',
-        'availableReleases': [
-          {
-            'tag': 'v1.3.2-preview',
-            'title': '1.3.2 · 合成版本说明',
-            'publishedAtUtc': _fixtureTime,
-            'notesMarkdown': '## 离线验收样本\n\n- 优化信息组织。\n- 保留原有权限边界。\n\n**不是已发布版本**；检查和下载只改变预览内存。',
           },
         ],
       },
@@ -960,7 +893,7 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
     final guest = catalogItems('rareCustomers')[index % 6];
     return {
       // OrderRecommendationService 的生产结果带有规范目录 customer；现场 runtimeGuestId
-      // 仅识别订单实例，不能用它代替收藏 customerId。预览也必须覆盖这一真实契约。
+      // 仅识别订单实例，不能用它代替目录 customerId。预览也必须覆盖这一真实契约。
       'customer': Map<String, Object?>.of(guest),
       'order': {
         'deskCode': index,
@@ -1265,7 +1198,6 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
             '/devices/primary',
             '/devices/sync',
             '/devices/rename',
-            '/updates/check',
           ].contains(path)) {
         error = '查看设备不能执行此操作。';
         _publish();
@@ -1277,7 +1209,7 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
           .map(int.tryParse)
           .whereType<int>()
           .toList();
-      // 正式收藏/自定义存储会去重、过滤负数并排序 ID；预览输入仍可包含重复值，
+      // 正式自定义配方存储会去重、过滤负数并排序 ID；预览输入仍可包含重复值，
       // 但回显必须采用持久接口的形状，不能用非法重复输出误导公共组件验收。
       List<int> extraIds() =>
           ids('extraIngredientIds').where((id) => id >= 0).toSet().toList()
@@ -1364,32 +1296,6 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
               return;
             }
           }
-        case '/favorites/add-recipe':
-        case '/favorites/add-beverage':
-          final recipe = path.endsWith('recipe');
-          final key = recipe ? 'recipes' : 'beverages';
-          final id = number(recipe ? 'recipeId' : 'beverageId');
-          final rows = [...records(resources['/favorites']![key])];
-          rows.add({
-            'id': 'favorite-${_identity++}',
-            'customerId': number('customerId'),
-            'customerName': query['customerName'],
-            if (recipe) 'recipeId': id else 'beverageId': id,
-            if (recipe) ...{
-              'foodTag': query['foodTag'] ?? '',
-              'extraIngredientIds': extraIds(),
-            } else
-              'beverageTag': query['beverageTag'] ?? '',
-            'createdAtUtc': _fixtureTime,
-            'updatedAtUtc': _fixtureTime,
-          });
-          resources['/favorites']![key] = rows;
-        case '/favorites/remove-recipe':
-        case '/favorites/remove-beverage':
-          final key = path.endsWith('recipe') ? 'recipes' : 'beverages';
-          resources['/favorites']![key] = records(resources['/favorites']![key])
-              .where((item) => item['id'] != query['id'])
-              .toList();
         case '/custom-recipes/upsert':
           final rows = [...records(resources['/custom-recipes']!['recipes'])];
           final id = (query['id'] ?? '').isEmpty
@@ -1614,20 +1520,6 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
         case '/logs/console':
           resources['/logs/settings']!['bepInExConsoleVisible'] =
               query['visible'] == 'true';
-        case '/updates/check':
-          resources['/updates/status']!.addAll({
-            'hasUpdate': true,
-            'state': '发现合成更新',
-          });
-        case '/updates/download':
-          resources['/updates/status']!.addAll({
-            'staged': true,
-            'state': '合成包已就绪',
-            'installMessage': '未下载任何文件，仅切换预览状态。',
-          });
-        case '/updates/install-on-exit':
-          resources['/updates/status']!['installMessage'] =
-              '预览安装流程已确认，未退出进程或启动更新程序。';
         case '/orders/rare/dismiss':
           business['recommendations'] = {
             ...recommendations,
@@ -1663,8 +1555,7 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
       }
       _publish('预览操作已完成');
     } finally {
-      if (path != '/updates/status')
-        _recordOperation(workbenchOperationName(path));
+      _recordOperation(workbenchOperationName(path));
       _publish();
     }
   }
@@ -1724,9 +1615,10 @@ class RichPreviewWorkbenchModel extends WorkbenchModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     if (!connected) return;
-    // 固定合成候选只验证筛选/选择/收藏等界面流程，不冒充 C# 推荐计算或排序结果。
+    // 固定合成候选只验证筛选和选择等界面流程，不冒充 C# 推荐计算或排序结果。
     // 四类页面行分别遵循 BusinessQueries、RecommendationEngine.Normal 与
     // OrderRecommendationService.Rows 的输出字段；禁止把经营计划字段混入页面行。
     pageResult = {

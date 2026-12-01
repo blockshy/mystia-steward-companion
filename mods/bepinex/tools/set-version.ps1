@@ -15,8 +15,6 @@ if (-not $current.Success -or $AndroidBuildNumber -le [int]$current.Groups[1].Va
 $definitions = @(
     @{ Path='package.json'; Pattern='("version"\s*:\s*")[^"]+(")'; Value=$versionValue },
     @{ Path='apps/companion-flutter/pubspec.yaml'; Pattern='(?m)(^version:\s*)[^\r\n]+()'; Value="$versionValue+$AndroidBuildNumber" },
-    @{ Path='native/updater/Cargo.toml'; Pattern='(?m)(^version = ")[^"]+(")'; Value=$versionValue },
-    @{ Path='native/updater/Cargo.lock'; Pattern='(name = "mystia-steward-companion-updater"\s+version = ")[^"]+(")'; Value=$versionValue },
     @{ Path='mods/bepinex/src/Plugin/MystiaStewardCompanionPlugin.cs'; Pattern='(public const string PluginVersion = ")[^"]+(";)'; Value=$versionValue }
 )
 $updates = @()

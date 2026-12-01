@@ -17,8 +17,8 @@ namespace MystiaStewardCompanion.WorkerHost;
 public sealed class WorkerHostEngine
 {
     private readonly OrderCandidateCache _cache = new();
-    private readonly JsonObject?[] _components = new JsonObject?[4];
-    private readonly long[] _versions = new long[4];
+    private readonly JsonObject?[] _components = new JsonObject?[WorkerWireProtocol.ComponentNames.Length];
+    private readonly long[] _versions = new long[WorkerWireProtocol.ComponentNames.Length];
     private string? _lastOrderInput;
     private byte[] _lastSummary = Array.Empty<byte>();
     private long _resultRevision;
@@ -28,7 +28,7 @@ public sealed class WorkerHostEngine
         var started = Stopwatch.StartNew(); var allocated = GC.GetAllocatedBytesForCurrentThread();
         var gc0 = GC.CollectionCount(0); var gc1 = GC.CollectionCount(1); var gc2 = GC.CollectionCount(2);
         var header = frame.Header;
-        if (header.ComponentVersions == null || header.ComponentVersions.Length != 4 || frame.Sections.Length != header.Sections.Length)
+        if (header.ComponentVersions == null || header.ComponentVersions.Length != _versions.Length || frame.Sections.Length != header.Sections.Length)
             throw new WorkerProtocolException("worker-component-versions-invalid");
         var sectionMap = header.Sections.Select((name, index) => (name, index)).ToDictionary(row => row.name, row => row.index, StringComparer.Ordinal);
         var extraName = header.Kind == "orders" ? "rejected" : header.Kind == "page" ? "intent" : throw new WorkerProtocolException("worker-query-kind-invalid");
@@ -59,7 +59,7 @@ public sealed class WorkerHostEngine
             {
                 var rejected = JsonNode.Parse(frame.Sections[sectionMap["rejected"]]) as JsonArray
                     ?? throw new WorkerProtocolException("worker-rejected-array-invalid");
-                var payload = BusinessQueries.BuildOrderInput(snapshot, _components[0]!, _components[1]!, _components[2]!, _components[3]!, rejected);
+                var payload = BusinessQueries.BuildOrderInput(snapshot, _components[0]!, _components[1]!, _components[2]!, rejected);
                 var signature = payload.ToJsonString();
                 reused = _lastOrderInput == signature;
                 var calculation = Stopwatch.StartNew();
@@ -82,7 +82,7 @@ public sealed class WorkerHostEngine
             {
                 var intent = ParseObject(frame.Sections[sectionMap["intent"]]);
                 var calculation = Stopwatch.StartNew();
-                var result = BusinessQueries.EvaluatePage(intent, snapshot, _components[0]!, _components[1]!, _components[2]!, _components[3]!, _cache);
+                var result = BusinessQueries.EvaluatePage(intent, snapshot, _components[0]!, _components[1]!, _components[2]!, _cache);
                 calculationMs = calculation.Elapsed.TotalMilliseconds;
                 display = Encode(result, false); summary = Array.Empty<byte>();
             }

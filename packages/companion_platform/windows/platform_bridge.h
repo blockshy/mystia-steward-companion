@@ -27,7 +27,6 @@ class CompanionPlatformBridge final : public mystia_platform::PlatformHostApi {
       const std::string* expected_legacy_preferences) override;
   std::optional<mystia_platform::FlutterError> ApplyWindowPreferences(const mystia_platform::WindowPreferences&) override;
   mystia_platform::ErrorOr<bool> PerformWindowAction(const mystia_platform::WindowAction&) override;
-  mystia_platform::ErrorOr<bool> OpenExternalUrl(const std::string&) override;
   /// 返回当前输入及启动信息；控制器归属变化插入断开帧，避免继承旧设备的按住状态。
   mystia_platform::ErrorOr<mystia_platform::PlatformInput> PollInput() override;
   /// 密钥名受限，密文绑定当前用户 DPAPI；不存在与读取/解密失败分别返回空值和错误。

@@ -248,6 +248,7 @@ internal static class RuntimeOrderPatienceReader
     };
 
     private static NormalBusinessOrder Copy(NormalBusinessOrder order, double? ratio) => new() {
+        IsFreeOrder = order.IsFreeOrder,
         TraceId = order.TraceId, OrderKey = order.OrderKey, OrderLifecycleSequence = order.OrderLifecycleSequence, DeskCode = order.DeskCode,
         GuestId = order.GuestId, RuntimeGuestId = order.RuntimeGuestId, GuestName = order.GuestName,
         GuestImageKind = order.GuestImageKind, GuestImageId = order.GuestImageId,

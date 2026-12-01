@@ -90,7 +90,9 @@ void main() {
       expect(row['orderKey'], matches(r'^ptr:[0-9a-f]+$'));
     }
     expect(queue(model), ['R-1004', 'R-1003']);
-    expect(records(model.serviceOrders['recommendations']), hasLength(2));
+    // 经营展示跟随全部现场订单；队列的两笔可调度订单仅限制后续实际执行。
+    expect(records(model.serviceOrders['recommendations']).map((row) => object(row['order'])['traceId']).toSet(),
+        rare.map((row) => row['traceId']).toSet());
     final colors = records(
       object(model.business['gameUiTargets'])['orderColors'],
     );
@@ -494,40 +496,6 @@ void main() {
     expect(model.recommendationLoading, isFalse);
   });
 
-  test('合成推荐能够加入并移除收藏，重置恢复预览初始数据', () async {
-    final model = RichPreviewWorkbenchModel();
-    addTearDown(model.dispose);
-    await model.queryRecommendations(kind: 'rare', customerId: 301);
-    final candidate = records(object(model.pageResult['result'])['recipes'])
-        .first;
-    final count = records(model.resources['/favorites']!['recipes']).length;
-    await model.mutate(
-      '/favorites/add-recipe',
-      query: {
-        'customerId': '301',
-        'customerName': '博丽灵梦',
-        'recipeId': '${object(candidate['recipe'])['id']}',
-        'foodTag': '家常',
-        'extraIngredientIds': '1,3',
-      },
-    );
-    var entries = records(model.resources['/favorites']!['recipes']);
-    expect(entries, hasLength(count + 1));
-    expect(entries.last['extraIngredientIds'], [1, 3]);
-    await model.mutate(
-      '/favorites/remove-recipe',
-      query: {'id': '${entries.last['id']}'},
-    );
-    expect(
-      records(model.resources['/favorites']!['recipes']),
-      hasLength(count),
-    );
-    model.reset();
-    entries = records(model.resources['/favorites']!['recipes']);
-    expect(entries, hasLength(count));
-    expect(entries.first['id'], 'favorite-start');
-  });
-
   test('自定义配方编辑保留条目身份，排序和启用操作在同一内存集合中生效', () async {
     final model = RichPreviewWorkbenchModel();
     addTearDown(model.dispose);
@@ -698,32 +666,6 @@ void main() {
     expect(drinks[3]['meetsRequiredBev'], isFalse);
     for (final row in drinks) {
       expect(row.keys.toSet(), {'beverage', 'matchedTags', 'meetsRequiredBev'});
-    }
-  });
-
-  test('收藏只含持久字段，目录编号与游戏配方编号不同且缺目录可见', () {
-    final model = RichPreviewWorkbenchModel();
-    addTearDown(model.dispose);
-    final recipe = model.catalogItems('recipes').first;
-    expect(recipe['id'], 101);
-    expect(recipe['recipeId'], 1001);
-    expect(recipe.containsKey('positiveTags'), isTrue);
-    expect(recipe.containsKey('tags'), isFalse);
-    final favorites = model.resources['/favorites']!;
-    final foods = records(favorites['recipes']);
-    final drinks = records(favorites['beverages']);
-    expect(favorites['version'], 1);
-    expect(foods.first['recipeId'], recipe['id']);
-    expect(drinks.first['beverageId'], 201);
-    expect(drinks.first['beverageTag'], '无酒精');
-    expect(foods.last['recipeId'], 9901);
-    expect(foods.last['extraIngredientIds'], [9902]);
-    expect(drinks.last['beverageId'], 9903);
-    for (final row in [...foods, ...drinks]) {
-      expect(row.containsKey('recipeName'), isFalse);
-      expect(row.containsKey('allTags'), isFalse);
-      expect(row.containsKey('activeTags'), isFalse);
-      expect(DateTime.tryParse(row['updatedAtUtc']! as String), isNotNull);
     }
   });
 
@@ -992,24 +934,6 @@ void main() {
     );
     expect(model.error, contains('人工确认'));
     expect(model.automation['safetyBarriers'], barriers);
-  });
-
-  test('检查合成更新可触发全局提醒，说明为就绪Markdown且不调用宿主', () async {
-    var exits = 0;
-    final model = RichPreviewWorkbenchModel(onExit: () async => exits++);
-    addTearDown(model.dispose);
-    expect(model.resources['/updates/status']!['hasUpdate'], isFalse);
-    await model.mutate('/updates/check');
-    final updates = model.resources['/updates/status']!;
-    expect(updates['hasUpdate'], isTrue);
-    expect(updates['enabled'], isTrue);
-    expect(updates['releaseHistoryState'], 'ready');
-    expect(
-      records(updates['availableReleases']).single['notesMarkdown'],
-      contains('## 离线验收样本'),
-    );
-    expect(exits, 0);
-    expect(model.error, isEmpty);
   });
 
   test('仅明确退出调用注入的宿主动作，偏好和其他命令只改变内存', () async {

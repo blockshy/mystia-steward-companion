@@ -4,7 +4,6 @@ using System.Text.Json;
 using BepInEx.Logging;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 
 // 跨语言宿主的控制输出固定 UTF-8，避免 Windows 控制台代码页破坏中文诊断。
 Console.OutputEncoding = new System.Text.UTF8Encoding(false);
@@ -43,7 +42,7 @@ if (args.Length == 2 && args[0] == "--snapshot-presentation")
     using var presentationProfile = JsonDocument.Parse(File.ReadAllText(args[1]));
     return SnapshotPresentationTests.Run(presentationProfile.RootElement.Clone());
 }
-// 仅使用合成身份与独占临时目录。游戏/更新委托默认拒绝；指定 fixture 仅更新内存计数，
+// 仅使用合成身份与独占临时目录。游戏操作委托默认拒绝；指定 fixture 仅更新内存计数，
 // 用于验证排队许可的正反向路径，禁止读取用户凭据、存档或启动游戏。
 var withGameMedia = args.Length == 3 && args[2] == "--with-game-media";
 if ((!withGameMedia && args.Length != 2) || args[0] is not ("recovery" or "full" or "corrupt" or "future")) return 2;
@@ -88,8 +87,6 @@ try
             return action();
         });
     }
-    using var update = new UpdateService(new UpdateServiceSettings { Enabled = false, AutoCheck = false }, log,
-        Path.Combine(root, "updates"), () => DateTime.UtcNow, _ => throw Forbidden());
     var reservation = new TcpListener(IPAddress.Loopback, 0); reservation.Start();
     var port = ((IPEndPoint)reservation.LocalEndpoint).Port; reservation.Stop();
     // 合成连接设置只在临时宿主内存中修改；用于真实客户端改密回执后接续，不开启任何 LAN 监听。
@@ -134,7 +131,6 @@ try
         (_, _) => throw Forbidden(),
         (scope, _, _, permit) => ExecuteSyntheticWrite(permit, scope == "fixture-queued", () => new RareGuestInvitationResult { Ok = true }),
         (_, scope, _, permit) => ExecuteSyntheticWrite(permit, scope == "fixture-queued", () => new RareGuestInvitationResult { Ok = true }),
-        update, new FavoriteStore(Path.Combine(root, "favorites.json"), log),
         new CustomRecipeStore(Path.Combine(root, "custom-recipes.json"), log), store, log, gameMedia?.Service,
         new DiagnosticPackageStore(Path.Combine(root, "diagnostic-packages")));
     activeServer = server;
@@ -201,14 +197,14 @@ finally
     Directory.Delete(root, true);
 }
 
-static Exception Forbidden() => new InvalidOperationException("Game/update operation is outside the identity P0 fixture.");
+static Exception Forbidden() => new InvalidOperationException("Game operation is outside the identity P0 fixture.");
 
 // 纯值契约验证包含进程重启后 sequence 可重用的前提：会话不同即拒绝，不依赖事件序号。
 static void VerifyInteractionScope()
 {
     var snapshot = System.Text.Json.Nodes.JsonNode.Parse("{\"automationSessionId\":\"new-session\",\"nightBusinessGeneration\":2,\"nightBusinessLifecyclePhase\":\"Active\"}")!.AsObject();
-    MystiaStewardCompanion.Contracts.ClientProtocol.ValidateInteractionScope(2, "new-session", 2, snapshot);
-    foreach (var request in new[] { (1, "new-session", 2L), (2, "old-session", 2L), (2, "new-session", 1L) })
+    MystiaStewardCompanion.Contracts.ClientProtocol.ValidateInteractionScope(MystiaStewardCompanion.Contracts.ClientProtocol.Version, "new-session", 2, snapshot);
+    foreach (var request in new[] { (1, "new-session", 2L), (2, "new-session", 2L), (MystiaStewardCompanion.Contracts.ClientProtocol.Version, "old-session", 2L), (MystiaStewardCompanion.Contracts.ClientProtocol.Version, "new-session", 1L) })
     {
         var rejected = false;
         try { MystiaStewardCompanion.Contracts.ClientProtocol.ValidateInteractionScope(request.Item1, request.Item2, request.Item3, snapshot); }

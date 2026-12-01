@@ -162,8 +162,6 @@ void main() {
       'autoPrepCompleteOrder',
       'autoPrepTakeBeverage',
       'autoPrepCollectCooking',
-      'autoPrepRecipeFavoritesOnly',
-      'autoPrepBeverageFavoritesOnly',
       'autoPrepStopOnError',
     ]) {
       final expected = model.profile[key] != true;

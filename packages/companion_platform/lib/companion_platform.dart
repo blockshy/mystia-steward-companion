@@ -155,20 +155,6 @@ class CompanionPlatform {
   Future<bool> hide() => _host.performWindowAction(WindowAction.hide);
   Future<bool> exit() => _host.performWindowAction(WindowAction.exit);
 
-  /// 发布页以系统浏览器打开，不将网页嵌入具有本地 API 凭据的客户端。
-  /// 白名单只包含项目 releases/latest/tag 页面；原生层重复检查同一边界。
-  Future<bool> openExternalUrl(String url) {
-    if (!isProjectReleaseUrl(url)) {
-      throw const FormatException('只允许打开夜雀管家的 GitHub 发布页面。');
-    }
-    return _host.openExternalUrl(url);
-  }
-
-  static bool isProjectReleaseUrl(String url) =>
-      RegExp(
-        r'^https://github\.com/blockshy/mystia-steward-companion/releases(?:/latest|/tag/[A-Za-z0-9._-]+)?$',
-      ).hasMatch(url) &&
-      !url.contains(RegExp(r'[\r\n]'));
   Future<String?> readSecret(String key) => _host.readSecret(key);
 
   /// 状态仅留在内存及设置页面；位置不参与普通偏好、业务请求或操作记录。
@@ -212,14 +198,33 @@ class CompanionPlatform {
 
   Future<Map<String, Object?>> readPreferences() async {
     await _writeTail;
-    return _decode(await _host.readPreferences());
+    final preferences = _decode(await _host.readPreferences());
+    if (_retiredPreferences.any(preferences.containsKey)) {
+      // 旧更新提示、每单套数与收藏显示开关均已退役。
+      // 在已有串行写队列中重新读取后精确清理，避免覆盖并发写入的其它本机偏好。
+      await writePreferences(const {});
+      return _decode(await _host.readPreferences());
+    }
+    return preferences;
   }
+
+  static const _retiredPreferences = {
+    'serviceFocusShowFavorites',
+    'serviceOrderPlanLimit',
+    // 每套方案已经固定一款酒水。旧酒水数不参与新的两级显示限制。
+    'serviceBeverageLimit',
+    // 旧的两个全局数量没有所属页面。新旧键不共用，四处分别从自己的默认值开始。
+    'serviceDishLimit',
+    'serviceVariantLimit',
+    'updateReminderDeferred',
+  };
 
   /// 更新传入的顶层字段，其余字段保留。原子写入及逐字节回读成功才完成 Future。
   Future<void> writePreferences(Map<String, Object?> fields) =>
       _serialize(() async {
         final current = _decode(await _host.readPreferences());
         current.addAll(fields);
+        current.removeWhere((key, _) => _retiredPreferences.contains(key));
         // 连接 Token 和 clientId 必须进入原生安全存储，禁止误写普通配置。
         if (current.keys.any(
           (key) => {'token', 'apiToken', 'clientId'}.contains(key),

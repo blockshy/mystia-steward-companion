@@ -272,6 +272,7 @@ async function collectCandidates(root) {
   return candidates.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
+/** 识别旧版本留下的 Cargo 开发缓存，仅供工作区清理工具显式使用。 */
 async function discoverCargoBuckets(root) {
   const relativeTargetRoot = 'native/updater/target';
   const targetRoot = path.join(root, relativeTargetRoot);

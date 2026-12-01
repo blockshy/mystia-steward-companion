@@ -2,10 +2,10 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace MystiaStewardCompanion.Updates;
+namespace MystiaStewardCompanion.Packaging;
 
 /// <summary>
-/// 校验新版 Mod、Flutter 和独立更新器的唯一完整清单。清单覆盖全部托管载荷，
+/// 校验新版 Mod、Flutter 和计算进程的唯一完整清单。清单覆盖全部托管载荷，
 /// 自身由外层 ZIP 的来源与摘要保护；不接受旧五文件清单或部分客户端覆盖。
 /// </summary>
 internal static class BusinessPackageManifest
@@ -13,7 +13,7 @@ internal static class BusinessPackageManifest
     internal static readonly string[] Files =
     {
         "MystiaStewardCompanion.BepInEx.dll", "MystiaStewardCompanion.Contracts.dll",
-        "MystiaStewardCompanion.Business.dll", "MystiaStewardCompanion.Worker.dll", "mystia-steward-companion-updater.exe",
+        "MystiaStewardCompanion.Business.dll", "MystiaStewardCompanion.Worker.dll",
         "companion/mystia-steward-companion.exe", "companion/flutter_windows.dll",
         "companion/msvcp140.dll", "companion/vcruntime140.dll", "companion/vcruntime140_1.dll",
         "companion/data/app.so", "companion/data/icudtl.dat", "companion/data/flutter_assets/AssetManifest.bin",
@@ -52,7 +52,7 @@ internal static class BusinessPackageManifest
         AssertKeys(root, "schemaVersion", "product", "version", "sourceCommit", "sourceDigest", "toolchainSha256", "businessProtocolVersion", "clientProtocolVersion", "files");
         foreach (var name in new[] { "schemaVersion", "businessProtocolVersion", "clientProtocolVersion" }) RequireCanonicalInteger(root.GetProperty(name));
         Require(root.GetProperty("schemaVersion").GetInt32() == 1 && root.GetProperty("product").GetString() == "mystia-steward-companion", "不支持的包规范或产品。");
-        Require(root.GetProperty("businessProtocolVersion").GetInt32() == 1 && root.GetProperty("clientProtocolVersion").GetInt32() == 2, "成套协议版本不一致。");
+        Require(root.GetProperty("businessProtocolVersion").GetInt32() == 1 && root.GetProperty("clientProtocolVersion").GetInt32() == 3, "成套协议版本不一致。");
         Require(Regex.IsMatch(root.GetProperty("version").GetString() ?? "", @"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"), "产品版本无效。");
         Require(Regex.IsMatch(root.GetProperty("sourceCommit").GetString() ?? "", "^[0-9a-f]{40}$"), "源码提交无效。");
         foreach (var key in new[] { "sourceDigest", "toolchainSha256" }) Require(IsHash(root.GetProperty(key).GetString()), key + "无效。");
@@ -167,7 +167,7 @@ internal static class BusinessPackageManifest
         Require(names.Length == expected.Length && names.Distinct(StringComparer.Ordinal).Count() == names.Length && expected.All(name => names.Contains(name, StringComparer.Ordinal)), "清单字段集合无效。");
     }
     private static bool IsHash(string? value) => value != null && Regex.IsMatch(value, "^[0-9a-f]{64}$");
-    /// <summary>拒绝 1.0、1e0 和 -0 等 JSON 数值别名，与 Node/Rust 整数字段语义一致。</summary>
+    /// <summary>拒绝 1.0、1e0 和 -0 等 JSON 数值别名，与 Node 打包工具的整数字段语义一致。</summary>
     private static void RequireCanonicalInteger(JsonElement value) => Require(value.ValueKind == JsonValueKind.Number && Regex.IsMatch(value.GetRawText(), "^(0|[1-9][0-9]*)$"), "清单整数必须是规范非负十进制。");
     private static void Require(bool condition, string message) { if (!condition) throw new InvalidDataException(message); }
 }

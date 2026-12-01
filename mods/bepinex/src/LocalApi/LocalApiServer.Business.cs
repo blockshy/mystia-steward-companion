@@ -61,8 +61,8 @@ internal sealed partial class LocalApiServer
     /// 新快照只整体替换引用；公开可变 JSON 入口仍复制，宿主领域视图则借用这些冻结组件。
     /// </summary>
     private sealed record BusinessFrame(long Version, string SnapshotSignature, string SnapshotJson, string CatalogJson,
-        string FavoritesJson, string CustomRecipesJson, string ProfileJson, CompanionDeviceAuthorityStateDto Authority,
-        JsonObject Snapshot, JsonObject Data, JsonObject Preferences, JsonObject Favorites, JsonObject CustomRecipes,
+        string CustomRecipesJson, string ProfileJson, CompanionDeviceAuthorityStateDto Authority,
+        JsonObject Snapshot, JsonObject Data, JsonObject Preferences, JsonObject CustomRecipes,
         JsonObject SourceContext)
     {
         // 只在计算成功后复制到发布帧；原子失效通知会撤销活跃epoch，排队的旧命令随即失效。
@@ -77,11 +77,11 @@ internal sealed partial class LocalApiServer
         Ui.GameFocusOverlayPlans? FocusOverlayPlans);
 
     private sealed record BusinessOrderInput(JsonObject Snapshot, JsonObject Data, JsonObject Preferences,
-        JsonObject Favorites, JsonObject CustomRecipes, string[] RejectedRecipeKeys)
+        JsonObject CustomRecipes, string[] RejectedRecipeKeys)
     {
         internal bool Matches(BusinessFrame frame, string[] rejected) => ReferenceEquals(Snapshot, frame.Snapshot)
             && ReferenceEquals(Data, frame.Data) && ReferenceEquals(Preferences, frame.Preferences)
-            && ReferenceEquals(Favorites, frame.Favorites) && ReferenceEquals(CustomRecipes, frame.CustomRecipes)
+            && ReferenceEquals(CustomRecipes, frame.CustomRecipes)
             && RejectedRecipeKeys.SequenceEqual(rejected, StringComparer.Ordinal);
     }
 
@@ -106,7 +106,6 @@ internal sealed partial class LocalApiServer
                     if (!ReferenceEquals(prior.Snapshot, frame.Snapshot)) changes |= BusinessDiagnosticInputChanges.Snapshot;
                     if (!ReferenceEquals(prior.Data, frame.Data)) changes |= BusinessDiagnosticInputChanges.Catalog;
                     if (!ReferenceEquals(prior.Preferences, frame.Preferences)) changes |= BusinessDiagnosticInputChanges.Preferences;
-                    if (!ReferenceEquals(prior.Favorites, frame.Favorites)) changes |= BusinessDiagnosticInputChanges.Favorites;
                     if (!ReferenceEquals(prior.CustomRecipes, frame.CustomRecipes)) changes |= BusinessDiagnosticInputChanges.CustomRecipes;
                 }
                 _businessLoopDiagnostics.BeginCalculation(frame.Version, frame.Snapshot, changes);
@@ -166,7 +165,7 @@ internal sealed partial class LocalApiServer
             _businessOrderRevision = completed.ResultRevision;
         }
         _businessLastOrderResult = result;
-        _businessLastOrderInput = new(frame.Snapshot, frame.Data, frame.Preferences, frame.Favorites, frame.CustomRecipes, rejected);
+        _businessLastOrderInput = new(frame.Snapshot, frame.Data, frame.Preferences, frame.CustomRecipes, rejected);
         return result;
     }
 
@@ -181,7 +180,7 @@ internal sealed partial class LocalApiServer
         catch (SemaphoreFullException) { /* 并发发布已放入同一个通知，合并即可。 */ }
     }
     private static bool IsBusinessInputMutation(string path) => path.StartsWith("/devices/", StringComparison.Ordinal)
-        || path.StartsWith("/favorites/", StringComparison.Ordinal) || path.StartsWith("/custom-recipes/", StringComparison.Ordinal)
+        || path.StartsWith("/custom-recipes/", StringComparison.Ordinal)
         || path.StartsWith("/inventory/", StringComparison.Ordinal) || path == "/orders/rare/participation";
 
     private void StartBusinessHost()
@@ -375,12 +374,11 @@ internal sealed partial class LocalApiServer
                 snapshotJson = _snapshotJson; catalogJson = _runtimeDataJson; signature = _snapshotSignature;
                 version = Interlocked.Read(ref _businessInputVersion);
             }
-            var favoritesJson = _favoriteStore.GetJson();
             var customJson = _customRecipeStore.GetJson();
-            // 收藏文件亦可由合法外部编辑更新；发现内容变化时统一撤销旧结果，不以时间戳猜测。
+            // 自定义配方文件亦可由合法外部编辑更新；发现内容变化时统一撤销旧结果，不以时间戳猜测。
             var previous = _businessFrame;
             if (previous != null && previous.Version == version
-                && (previous.FavoritesJson != favoritesJson || previous.CustomRecipesJson != customJson))
+                && previous.CustomRecipesJson != customJson)
             {
                 version = Interlocked.Increment(ref _businessInputVersion);
             }
@@ -396,14 +394,12 @@ internal sealed partial class LocalApiServer
             // 私有只读树。业务版本、设备在线状态和权威对象每轮重新读取，不复用旧许可。
             var snapshot = captured?.SnapshotJson == snapshotJson ? captured.Snapshot : JsonNode.Parse(snapshotJson)!.AsObject();
             var preferences = captured?.ProfileJson == profileJson ? captured.Preferences : JsonNode.Parse(profileJson)!.AsObject();
-            var favorites = captured?.FavoritesJson == favoritesJson ? captured.Favorites : JsonNode.Parse(favoritesJson)!.AsObject();
             var custom = captured?.CustomRecipesJson == customJson ? captured.CustomRecipes : JsonNode.Parse(customJson)!.AsObject();
             if (!ReferenceEquals(snapshot, captured?.Snapshot)) MaterializeBusinessTree(snapshot);
             if (!ReferenceEquals(preferences, captured?.Preferences)) MaterializeBusinessTree(preferences);
-            if (!ReferenceEquals(favorites, captured?.Favorites)) MaterializeBusinessTree(favorites);
             if (!ReferenceEquals(custom, captured?.CustomRecipes)) MaterializeBusinessTree(custom);
-            var frame = new BusinessFrame(version, signature, snapshotJson, catalogJson, favoritesJson, customJson, profileJson, authority,
-                snapshot, _businessCatalog, preferences, favorites, custom, BuildBusinessSourceContext(snapshot, authority))
+            var frame = new BusinessFrame(version, signature, snapshotJson, catalogJson, customJson, profileJson, authority,
+                snapshot, _businessCatalog, preferences, custom, BuildBusinessSourceContext(snapshot, authority))
                 { WorkerEpoch = _businessWorker?.Epoch ?? "" };
             _businessCapturedFrame = frame;
             return frame;
@@ -531,7 +527,7 @@ internal sealed partial class LocalApiServer
     /// </summary>
     private JsonObject AdvanceBusinessAutomation(BusinessFrame frame, JsonObject result, JsonArray normalTargets, long now)
         => _businessCoordinator.AdvanceFrozen(AutomationInputView.FromFrozenComponents(
-            frame.Snapshot, frame.Preferences, frame.Data, frame.Favorites, BuildBusinessAutomationAuthority(frame),
+            frame.Snapshot, frame.Preferences, frame.Data, BuildBusinessAutomationAuthority(frame),
             new AutomationResultView(J.Arr(result["recommendations"]), true, false, null),
             new AutomationResultView(normalTargets, true, false, null)), now);
 

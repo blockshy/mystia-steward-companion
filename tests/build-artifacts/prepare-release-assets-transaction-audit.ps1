@@ -58,24 +58,20 @@ function New-TestTransaction {
     Write-TestFile -Path (Join-Path $DistRoot $script:MystiaReleasePackageName) -Content "package"
     Write-TestFile -Path (Join-Path $DistRoot $script:MystiaReleaseCompanionName) -Content "companion"
     foreach ($Name in @(
-        $script:MystiaReleaseCatalogName,
-        $script:MystiaReleaseManifestName,
+
+
         $script:MystiaReleaseChecksumsName
     )) {
         Write-TestFile -Path (Join-Path $DistRoot $Name) -Content "old-$Name"
     }
 
-    Write-TestFile -Path (Join-Path $StagingRoot $script:MystiaReleaseCatalogName) -Content '{"new":true}'
-    Write-TestFile -Path (Join-Path $StagingRoot $script:MystiaReleaseManifestName) -Content '{"new":true}'
+
     if (-not $OmitChecksums) {
         $Lines = @(
             Get-MystiaPayloadAssetNames -IncludeAndroid $false |
                 Sort-Object -CaseSensitive |
                 ForEach-Object {
-                    $AssetRoot = if ($_ -cin @(
-                        $script:MystiaReleaseCatalogName,
-                        $script:MystiaReleaseManifestName
-                    )) { $StagingRoot } else { $DistRoot }
+                    $AssetRoot = $DistRoot
                     $Hash = if ($ValidChecksums) {
                         (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AssetRoot $_)).Hash.ToLowerInvariant()
                     }
@@ -100,8 +96,8 @@ function Assert-OldMetadataPreserved {
     param([Parameter(Mandatory = $true)][string]$DistRoot)
 
     foreach ($Name in @(
-        $script:MystiaReleaseCatalogName,
-        $script:MystiaReleaseManifestName,
+
+
         $script:MystiaReleaseChecksumsName
     )) {
         $Actual = [System.IO.File]::ReadAllText((Join-Path $DistRoot $Name))
@@ -120,12 +116,6 @@ try {
         -DistRoot $Success.DistRoot `
         -TransactionRoot $Success.TransactionRoot `
         -IncludeAndroid $false
-    foreach ($Name in @($script:MystiaReleaseCatalogName, $script:MystiaReleaseManifestName)) {
-        $Actual = [System.IO.File]::ReadAllText((Join-Path $Success.DistRoot $Name))
-        if ($Actual -cne '{"new":true}') {
-            throw "Prepared metadata was not committed: $Name"
-        }
-    }
     Assert-MystiaPreparedChecksums -DistRoot $Success.DistRoot -IncludeAndroid $false
     if (Test-Path -LiteralPath (Join-Path $Success.TransactionRoot "backup")) {
         throw "Validated metadata commit retained the rollback backup."

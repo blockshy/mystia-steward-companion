@@ -7,7 +7,7 @@ namespace MystiaStewardCompanion.Worker;
 /// 只在本机父子进程之间使用的组件原文。CatalogJson 是 runtime-data 原始响应，由子进程
 /// 规范化一次；其余原文由 Mod 的权威存储提供，不接受客户端上传的候选或执行目标。
 /// </summary>
-public sealed record WorkerComponents(string CatalogJson, string PreferencesJson, string FavoritesJson, string CustomRecipesJson);
+public sealed record WorkerComponents(string CatalogJson, string PreferencesJson, string CustomRecipesJson);
 
 /// <summary>受控子进程启动选项。开发测试可指定 dotnet；正式安装直接启动同包中的 apphost。</summary>
 public sealed record WorkerProcessOptions(string WorkerPath, string ExpectedBusinessSha256, string ExpectedWorkerSha256)

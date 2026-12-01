@@ -22,6 +22,7 @@ class _LoadingModel extends FixtureModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) {
     pending = Completer<void>();
     return pending!.future;
@@ -210,6 +211,58 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('六个主页面的状态按钮和展开面板均贴内容区右缘', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final model = _LoadingModel(desktop: true);
+    addTearDown(model.dispose);
+    model.localPreferences = {'reduceMotion': true};
+    await tester.runAsync(() => rootBundle.loadString('pubspec.yaml'));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [workbenchProvider.overrideWithValue(model)],
+        child: const StewardApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final index in [0, 1, 2, 3, 5, 4]) {
+      await tester.tap(find.byKey(ValueKey('nav-$index')));
+      await tester.pumpAndSettle();
+      final scope = tester.widget<PageActivityScope>(
+        find.descendant(
+          of: find.byKey(ValueKey('workbench-page-semantics-$index')),
+          matching: find.byType(PageActivityScope),
+        ),
+      );
+      // 独立通道模拟同一错误，位置必须由整个工作台页头决定，与页面标题或正文宽度无关。
+      final owner = Object();
+      scope.channel.publish(
+        owner,
+        const PageActivity(message: '状态详情', error: true),
+      );
+      await tester.pumpAndSettle();
+      final button = find.byKey(
+        const ValueKey('workbench-page-activity-button'),
+      );
+      final trigger = tester.getRect(button);
+      expect(trigger.right, closeTo(1256, .1));
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      final panel = tester.getRect(
+        find.byKey(const ValueKey('workbench-page-activity-panel')),
+      );
+      expect(panel.right, closeTo(trigger.right, .1));
+      expect(panel.top, greaterThanOrEqualTo(trigger.bottom));
+      await tester.tap(find.text('关闭').last);
+      await tester.pumpAndSettle();
+      scope.channel.clear(owner);
+    }
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   for (final width in [360.0, 390.0, 624.0, 1280.0]) {
     for (final scale in [100, 150]) {
       testWidgets('页头等待与正文稳定，跨页不串状态 $width/$scale', (tester) async {
@@ -266,6 +319,11 @@ void main() {
           find.byKey(const ValueKey('workbench-page-activity-details')),
           findsOneWidget,
         );
+        final panel = tester.getRect(
+          find.byKey(const ValueKey('workbench-page-activity-panel')),
+        );
+        expect(panel.right, closeTo(width - (model.desktop ? 24 : 16), .1));
+        expect(panel.top, greaterThanOrEqualTo(status.bottom));
         model.pending!.complete();
         await tester.pumpAndSettle();
         expect(find.text('当前没有待处理的页面提示。'), findsOneWidget);
@@ -291,6 +349,25 @@ void main() {
           '未连接',
         );
         expect(find.textContaining('恢复后自动更新推荐'), findsNothing);
+        final settingsButton = find.byKey(
+          const ValueKey('workbench-page-activity-button'),
+        );
+        expect(
+          tester.getRect(settingsButton).right,
+          closeTo(width - (model.desktop ? 24 : 16), .1),
+        );
+        await tester.tap(settingsButton);
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .getRect(
+                find.byKey(const ValueKey('workbench-page-activity-panel')),
+              )
+              .right,
+          closeTo(width - (model.desktop ? 24 : 16), .1),
+        );
+        await tester.tap(find.text('关闭').last);
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       });

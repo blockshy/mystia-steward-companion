@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/widgets.dart';
 
 import '../app/workbench_model.dart';
@@ -33,10 +34,13 @@ class GameFocusOverlayControls extends StatelessWidget {
 
   /// 位置百分比表示剩余可移动空间中的比例，100%恰好贴右/下边缘。
   /// 改宽高时限制旧坐标，始终提交完整布局，禁止产生部分更新后出屏的中间状态。
-  Future<void> _saveLayout(String field, int percent) async {
+  Future<void> _saveLayout(String field, int percent, DataMap original) async {
     final state = model.resources[resourcePath] ?? const <String, Object?>{};
     if (!gameFocusOverlayConfirmed(state)) return;
     final layout = object(object(state['settings'])['layout']);
+    // 游戏内拖动也能提交位置和尺寸。过期滑条只代表手势开始时的矩形，不能取新修订号
+    // 再把旧草稿套到游戏刚保存的位置。单纯改透明度等无关字段不影响这次调整。
+    if (!mapEquals(layout, original)) return;
     var x = (layout['x']! as num).toDouble();
     var y = (layout['y']! as num).toDouble();
     var width = (layout['width']! as num).toDouble();
@@ -67,6 +71,15 @@ class GameFocusOverlayControls extends StatelessWidget {
     final editable = active && model.canEdit && confirmed;
     final recoverable = gameFocusOverlayCanReset(state);
     final boundary = (profileControlBoundary(model), active);
+    // 宿主的四个几何值一起决定各滑条的坐标系。订阅读到新布局时撤回旧草稿，
+    // 同一矩形的重复轮询、主题或透明度更新则不打断操作。
+    final geometryBoundary = (
+      boundary,
+      layout['x'],
+      layout['y'],
+      layout['width'],
+      layout['height'],
+    );
     Widget number(
       String title,
       String field,
@@ -97,9 +110,9 @@ class GameFocusOverlayControls extends StatelessWidget {
         min: 0,
         max: 100,
         unit: '%',
-        resetKey: boundary,
+        resetKey: geometryBoundary,
         onSave: editable && available > 0
-            ? (value) => _saveLayout(field, value)
+            ? (value) => _saveLayout(field, value, layout)
             : null,
       );
     }
@@ -108,13 +121,15 @@ class GameFocusOverlayControls extends StatelessWidget {
       key: ValueKey('game-focus-$field'),
       title: title,
       value: layout[field] is num
-          ? ((layout[field]! as num) * 100).round().clamp(10, 100)
+          ? ((layout[field]! as num) * 100).round().clamp(1, 100)
           : fallback,
-      min: 10,
+      // 高分辨率屏幕中，游戏内拖到最小可读尺寸可能不足屏宽的 10%。
+      // 滑条按最接近的整百分比显示；没有操作这一轴时，保存仍保留原始精度。
+      min: 1,
       max: 100,
       unit: '%',
-      resetKey: boundary,
-      onSave: editable ? (value) => _saveLayout(field, value) : null,
+      resetKey: geometryBoundary,
+      onSave: editable ? (value) => _saveLayout(field, value, layout) : null,
     );
     final children = <Widget>[
       SettingToggle(

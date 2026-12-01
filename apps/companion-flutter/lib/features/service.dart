@@ -11,13 +11,15 @@ import '../ui/page_toolbar.dart';
 import 'automation_status_content.dart';
 import 'service_focus.dart';
 import 'service_order_content.dart';
+import 'service_order_plan_limit.dart';
+import 'service_grouped_plans.dart';
 import 'service_plan_placeholder.dart';
 import 'service_order_highlight.dart';
 import 'service_plan_activity.dart';
 import 'service_statistics.dart';
 import 'rare_guest_scheduling.dart';
 
-/// 经营工作区只展示 C# 提供的主方案、执行诊断和资源占用，绝不从候选重建执行计划。
+/// 经营工作区按 C# 给出的顺序展示搭配、执行诊断和资源占用。浏览备选仅改变本机界面。
 class ServicePage extends StatefulWidget {
   const ServicePage(
     this.model, {
@@ -42,7 +44,6 @@ class _ServicePageState extends State<ServicePage>
   bool schedulingMode = false;
   bool diagnostics = false;
   bool _resetPending = false;
-  int _serviceResourceGeneration = 0;
   // 搜索状态归页面控制器所有；窄宽重排、切换方案/状态时不丢选择区或输入法组合文本。
   final searchInput = TextEditingController();
   String get search => searchInput.text;
@@ -55,24 +56,9 @@ class _ServicePageState extends State<ServicePage>
   WorkbenchModel get resourceModel => model;
   @override
   void loadActiveResource() async {
-    // 与所有资源页统一在旧页面撤销之后订阅，不在壳层切页时抢先读取收藏。
-    if (!widget.active || !model.connected) return;
-    final generation = ++_serviceResourceGeneration;
-    final resourceOwner = model;
-    final connection = model.connectionVersion;
-    final readFocus = focusMode;
-    await resourceOwner.readResource('/favorites');
-    // 专注设置与收藏属于同一经营资源组。仅在专注页仍活动时追加订阅，防止
-    // 隐藏页的迟到回调重新接上读取，或切换专注页后撤销收藏的定时刷新。
-    if (mounted &&
-        widget.active &&
-        readFocus &&
-        focusMode &&
-        generation == _serviceResourceGeneration &&
-        identical(resourceOwner, model) &&
-        model.connected &&
-        model.connectionVersion == connection) {
-      await resourceOwner.readResource('/ui/focus-overlay');
+    // 经营订单由会话快照供给，只有进入专注时才订阅宿主的浮窗配置。
+    if (widget.active && model.connected && focusMode) {
+      await model.readResource('/ui/focus-overlay');
     }
   }
 
@@ -169,6 +155,13 @@ class _ServicePageState extends State<ServicePage>
         searchLabel: '筛选客人或桌号',
         searchKey: const ValueKey('service-name-filter'),
         onSearchChanged: (_) => setState(() {}),
+        actions: [
+          if (!diagnostics)
+            ServiceOrderPlanLimitButton(
+              model,
+              kind == 'rare' ? PlanDisplayScope.rare : PlanDisplayScope.normal,
+            ),
+        ],
         navigation: WorkspaceTabs(
           horizontalScroll: true,
           inToolbar: true,
@@ -219,6 +212,13 @@ class _ServicePageState extends State<ServicePage>
           : kind == 'rare'
           ? _rare
           : _normal,
+      // 单栏详情会取代列表。旧单项响应仍须显示完整的材料与酒水，否则离开列表后
+      // 玩家只能看到评分说明；宽屏详情利用左侧已有主体，继续使用增量说明。
+      standaloneDetail: diagnostics
+          ? _diagnostic
+          : kind == 'rare'
+          ? (item) => _rare(item, standalone: true)
+          : (item) => _normal(item, standalone: true),
       empty: model.connected
           ? !diagnostics &&
                     liveOrders[kind == 'rare'
@@ -291,7 +291,11 @@ class _ServicePageState extends State<ServicePage>
                           ),
                         ),
                       ),
-                    Expanded(child: results),
+                    Expanded(
+                      child: diagnostics
+                          ? results
+                          : MenuRecipeColumns(child: results),
+                    ),
                   ],
                 ),
               ),
@@ -316,7 +320,11 @@ class _ServicePageState extends State<ServicePage>
                       ),
                     ),
                   ),
-                  Expanded(child: ServiceFocusPage(model, active: focusMode)),
+                  Expanded(
+                    child: MenuRecipeColumns(
+                      child: ServiceFocusPage(model, active: focusMode),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -365,11 +373,28 @@ class _ServicePageState extends State<ServicePage>
   String _displayDesk(Object? value) =>
       value is int && value >= 0 ? '${value + 1}' : label(value);
 
-  Widget _rare(DataMap item) {
+  /// 详情中的理由展开状态只属于当前连接与当前那一单；同桌换客时重置。
+  /// 展示状态与自动化许可相互独立；旧版测试数据也可按同一组订单标识换代。
+  Key _groupKey(DataMap item) {
+    final order = object(item['order']);
+    return ValueKey((
+      model.connectionVersion,
+      model.snapshot['automationSessionId'],
+      model.snapshot['nightBusinessGeneration'],
+      kind,
+      item['presentationKey'],
+      order['traceId'],
+      order['orderLifecycleSequence'],
+      order['deskCode'],
+    ));
+  }
+
+  Widget _rare(DataMap item, {bool standalone = false}) {
     // 确认弹窗期间模型可能轮询更新；复制本次渲染的标量身份，避免复用可变 Map 时
     // 把新订单的原始编号带入旧确认。服务端仍须核对这些原始 ID，不发送显示桌号。
     final order = Map<String, Object?>.of(object(item['order']));
-    final plans = records(item['executionPlans']);
+    final plans = values(item['executionPlans']);
+    final primary = object(plans.firstOrNull);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -384,15 +409,18 @@ class _ServicePageState extends State<ServicePage>
           item,
           rare: true,
           details: true,
+          includeOrderFacts: standalone,
           leading: [
-            OrderTag(
-              '料理：${label(order['foodTag'])}',
-              kind: OrderTagKind.request,
-            ),
-            OrderTag(
-              '酒水：${label(order['beverageTag'])}',
-              kind: OrderTagKind.request,
-            ),
+            if (standalone) ...[
+              OrderTag(
+                '料理：${label(order['foodTag'])}',
+                kind: OrderTagKind.request,
+              ),
+              OrderTag(
+                '酒水：${label(order['beverageTag'])}',
+                kind: OrderTagKind.request,
+              ),
+            ],
             if (order['remainingOrderCount'] != null)
               OrderTag(
                 '剩余 ${label(order['remainingOrderCount'])} 单',
@@ -413,9 +441,24 @@ class _ServicePageState extends State<ServicePage>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              ServiceBudget(item['budget']),
-              if (plans.isNotEmpty)
-                _plan(plans.first, item: item, primary: true),
+              if (hasServiceGroups(item) && item['presentationIssue'] == null)
+                ServiceGroupedPlans(
+                  model,
+                  item,
+                  key: _groupKey(item),
+                  scope: PlanDisplayScope.rare,
+                  details: true,
+                  showPlans: standalone,
+                  primaryDetails: primary.isEmpty
+                      ? null
+                      : _plan(primary, grouped: true),
+                )
+              else ...[
+                if (primary.isEmpty || primary['budget'] == null)
+                  ServiceBudget(item['budget']),
+                if (primary.isNotEmpty && item['presentationIssue'] == null)
+                  _plan(primary, showBasics: standalone),
+              ],
             ],
           ),
         ),
@@ -437,17 +480,12 @@ class _ServicePageState extends State<ServicePage>
               kind: OrderTagKind.cooker,
             ),
           ]),
-        // 第一项始终是 C# 返回的主方案；展开备选不会改变执行选择或偷偷重新排序。
-        if (plans.length > 1)
-          CollapsibleSection('备选搭配 · ${plans.length - 1} 项', [
-            for (final plan in plans.skip(1)) _plan(plan, item: item),
-          ]),
       ],
     );
   }
 
   /// 详情沿用同一个服务端方案对象，备选仅供查看，不改变实际执行选择。
-  Widget _plan(DataMap plan, {required DataMap item, bool primary = false}) {
+  Widget _plan(DataMap plan, {bool showBasics = false, bool grouped = false}) {
     final bucket =
         const {
           'complete': '完整满足',
@@ -456,30 +494,28 @@ class _ServicePageState extends State<ServicePage>
           'blocked': '不可执行',
         }[plan['bucket']] ??
         '待确认';
-    // 主方案材料/厨具/库存已在列表外显，详情只加标签与解释；备选没有外层卡片，
-    // 因此展开后保留公共组件的完整内容，不能让用户靠猜测辨认备选材料。
     final content = ServicePlanContent(
       model,
       plan,
       details: true,
-      showBasics: !primary,
-      favoriteItem: item,
+      showBasics: false,
+      showBudget: !grouped,
     );
-    if (!primary) return Section('备选 · $bucket', [content]);
-    // 当前方案与外层摘要使用相同分隔方式，不再用“主方案”增加一层标题。
-    // bucket 是服务端的方案事实，仍独立保留，不能随装饰性标题一起删除。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const MenuItemDivider(),
-        Align(alignment: Alignment.centerLeft, child: StatusBadge(bucket)),
+        if (!grouped)
+          Align(alignment: Alignment.centerLeft, child: StatusBadge(bucket)),
         const SizedBox(height: 8),
         content,
+        if (showBasics)
+          CollapsibleSection('制作配方', [ServicePlanContent(model, plan)]),
       ],
     );
   }
 
-  Widget _normal(DataMap item) => Column(
+  Widget _normal(DataMap item, {bool standalone = false}) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       ServiceOrderHeading(
@@ -489,45 +525,55 @@ class _ServicePageState extends State<ServicePage>
             '${label(object(item['order'])['guestName'])} · ${_displayDesk(object(item['order'])['deskCode'])} 桌',
       ),
       const SizedBox(height: 10),
-      Section('原订单', [
-        ServiceOrderStatus(
-          item,
-          rare: false,
-          details: true,
-          leading: [
+      ServiceOrderStatus(
+        item,
+        rare: false,
+        details: true,
+        includeOrderFacts: standalone,
+        leading: [
+          if (standalone) ...[
             ServiceOriginalOrderTag(object(item['originalFood']), food: true),
             ServiceOriginalOrderTag(
               object(item['originalBeverage']),
               food: false,
             ),
           ],
-        ),
-      ]),
+        ],
+      ),
       ServicePlanRegion(
         key: ValueKey('normal-detail-plan-${item['presentationKey']}'),
         pending: item['presentationPending'] == true,
         placeholder: const ServicePlanPlaceholder(details: true),
         child: item['presentationIssue'] is String
             ? Text(label(item['presentationIssue']))
-            : item['usesSpecialExecution'] == true
-            ? Section('执行方案', [
-                ServiceNormalPlanContent(
+            : hasServiceGroups(item)
+            ? ServiceGroupedPlans(
+                model,
+                item,
+                key: _groupKey(item),
+                scope: PlanDisplayScope.normal,
+                details: true,
+                showPlans: standalone,
+                primaryDetails: ServiceNormalPlanContent(
                   model,
                   item,
                   details: true,
                   showBasics: false,
                 ),
-              ])
+              )
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const MenuItemDivider(),
                   ServiceNormalPlanContent(
                     model,
                     item,
                     details: true,
                     showBasics: false,
                   ),
+                  if (standalone)
+                    CollapsibleSection('制作配方', [
+                      ServiceNormalPlanContent(model, item),
+                    ]),
                 ],
               ),
       ),

@@ -222,7 +222,14 @@ MenuItemView? automationFoodView(WorkbenchModel? model, DataMap item) {
   final dependency = key == null || model == null
       ? const <String, Object?>{}
       : model.gameMediaRecipes[key] ?? const <String, Object?>{};
-  final ingredients = _ingredientViews(model, dependency['ingredientIds']);
+  final stock = model == null
+      ? const <String, Object?>{}
+      : menuIngredientQuantities(model);
+  final ingredients = _ingredientViews(
+    model,
+    dependency['ingredientIds'],
+    stock,
+  );
   return MenuItemView(
     kind: MenuItemKind.food,
     entityId: foodId,
@@ -232,7 +239,7 @@ MenuItemView? automationFoodView(WorkbenchModel? model, DataMap item) {
     cooker: label(item['cookerName'], label(recipe['cooker'], '厨具未知')),
     cookerId: model == null ? null : menuRecipeCookerImage(model, key),
     ingredients: ingredients,
-    extras: _ingredientViews(model, item['extraIngredientIds']),
+    extras: _ingredientViews(model, item['extraIngredientIds'], stock),
   );
 }
 
@@ -259,7 +266,11 @@ DataMap _uniqueEntity(WorkbenchModel? model, String catalog, int? id) {
   return matches.length == 1 ? matches.single : const {};
 }
 
-List<MenuIngredientView>? _ingredientViews(WorkbenchModel? model, Object? raw) {
+List<MenuIngredientView>? _ingredientViews(
+  WorkbenchModel? model,
+  Object? raw,
+  DataMap stock,
+) {
   if (raw is! List) return null;
   return [
     for (final value in raw)
@@ -269,6 +280,7 @@ List<MenuIngredientView>? _ingredientViews(WorkbenchModel? model, Object? raw) {
         return MenuIngredientView(
           label(entity['name'], id == null ? '材料未知' : '材料 #$id'),
           entityId: id,
+          stock: menuIngredientStock(stock, id),
         );
       })(),
   ];

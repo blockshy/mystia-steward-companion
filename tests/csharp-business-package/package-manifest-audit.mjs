@@ -10,18 +10,16 @@ import { createHash } from 'node:crypto';
 const repository=fileURLToPath(new URL('../..',import.meta.url));
 mkdirSync(path.join(repository,'temp'),{recursive:true});
 const root=mkdtempSync(path.join(repository,'temp/package-manifest-test-'));
-const metadata={schemaVersion:1,product:'mystia-steward-companion',version:'1.3.1',sourceCommit:'a'.repeat(40),sourceDigest:'b'.repeat(64),toolchainSha256:'c'.repeat(64),businessProtocolVersion:1,clientProtocolVersion:2};
+const metadata={schemaVersion:1,product:'mystia-steward-companion',version:'1.3.1',sourceCommit:'a'.repeat(40),sourceDigest:'b'.repeat(64),toolchainSha256:'c'.repeat(64),businessProtocolVersion:1,clientProtocolVersion:3};
 let checks=0;
 // 可选的矩阵模式使用同一目录同一字节调用生产验证器；不是各语言各自生成相似夹具。
 const external = process.argv.slice(2);
-if (external.length && (external.length !== 4 || external[0] !== '--rust' || external[2] !== '--dotnet')) throw new Error('用法：[--rust updater.exe --dotnet CSharpBusinessPackageSmoke.dll]');
+if (external.length && (external.length !== 2 || external[0] !== '--dotnet')) throw new Error('用法：[--dotnet CSharpBusinessPackageSmoke.dll]');
 function parity(expected,label) {
   if (!external.length) return;
-  for (const [command,args] of [[external[1],['--validate-package',root]],['dotnet',[external[3],'--validate',root]]]) {
-    const result=spawnSync(command,args,{encoding:'utf8',windowsHide:true});
-    assert.equal(result.error,undefined,`${label}: ${result.error?.message}`);
-    assert.equal(result.status===0,expected,`${label}:跨语言判断不一致 ${result.stderr}`);
-  }
+  const result=spawnSync('dotnet',[external[1],'--validate',root],{encoding:'utf8',windowsHide:true});
+  assert.equal(result.error,undefined,`${label}: ${result.error?.message}`);
+  assert.equal(result.status===0,expected,`${label}:跨语言判断不一致 ${result.stderr}`);
 }
 function reset(){
   // 先核对绝对目标始终是本次独占的 temp 直接子目录，再递归清理。
@@ -54,7 +52,8 @@ reject('未声明worker依赖',()=>writeFileSync(path.join(root,'worker/unlisted
 for(const prefix of ['worker','worker/runtime']) {
   reset();assert.throws(()=>validatePackage(root,{allowPreserved:true,preservePaths:[prefix]}));checks++;
 }
-reject('错误协议',()=>edit(m=>{m.clientProtocolVersion=1;}));
+for (const retiredVersion of [1, 2]) reject(`已退役的客户端协议 ${retiredVersion}`,()=>edit(m=>{m.clientProtocolVersion=retiredVersion;}));
+reject('旧更新器不能进入完整包',()=>writeFileSync(path.join(root,'mystia-steward-companion-updater.exe'),'old'));
 reject('非整数大小',()=>edit(m=>{m.files[0].size=0.5;}));
 reject('附加字段',()=>edit(m=>{m.extra=true;}));
 reject('空版本后缀',()=>edit(m=>{m.version='1.3.1-';}));

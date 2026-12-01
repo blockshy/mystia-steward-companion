@@ -229,15 +229,11 @@ void main() {
     };
     addTearDown(model.dispose);
     await launch(tester, model, const Size(1280, 800));
-    expect(model.reads, ['/favorites'], reason: '默认经营页读取收藏；隐藏扩展仍不能提前读取任务或邀请。');
+    expect(model.reads, isEmpty, reason: '隐藏扩展不能提前读取任务或邀请。');
     await tester.tap(find.text('扩展').last);
     await tester.pumpAndSettle();
     // 首个 Tab 就是任务；显式启用的本机模块进入时才开始读取。
-    expect(model.reads, [
-      '/favorites',
-      '/missions/tracked',
-      '/missions/available',
-    ]);
+    expect(model.reads, ['/missions/tracked', '/missions/available']);
     await tester.tap(find.text('稀客邀请'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('经营').last);
@@ -318,8 +314,8 @@ void main() {
       await launch(tester, model, Size(width, 920));
       await tester.tap(find.text('设置').last);
       await tester.pumpAndSettle();
-      // 推荐偏好已迁入推荐工作区，设置只遍历其当前五个分组。
-      for (final tab in ['外观', '更新', '诊断', '帮助', '连接与设备']) {
+      // 推荐偏好已迁入推荐工作区，设置只遍历其当前四个分组。
+      for (final tab in ['外观', '诊断', '帮助', '连接与设备']) {
         final target = find
             .descendant(of: find.byType(SettingsPage), matching: find.text(tab))
             .first;

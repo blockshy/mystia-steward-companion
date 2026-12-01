@@ -8,6 +8,8 @@
     <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="Production/RuntimePerformanceDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Ui/GameFocusOverlayModels.cs" Link="Production/GameFocusOverlayModels.cs" />
     <Compile Include="../../mods/bepinex/src/Ui/RuntimeGameFocusOverlay.cs" Link="Production/RuntimeGameFocusOverlay.cs" />
+    <Compile Include="../../mods/bepinex/src/Ui/RuntimeGameFocusOverlay.Window.cs" Link="Production/RuntimeGameFocusOverlay.Window.cs" />
+    <Compile Include="../../mods/bepinex/src/Ui/RuntimeFocusGamePointerGuard.cs" Link="Production/RuntimeFocusGamePointerGuard.cs" />
     <Compile Include="../../mods/bepinex/src/Ui/RuntimeGameFocusImageCache.cs" Link="Production/RuntimeGameFocusImageCache.cs" />
   </ItemGroup>
 </Project>

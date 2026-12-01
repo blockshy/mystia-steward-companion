@@ -15,7 +15,7 @@ internal static class PlanMaterializationOwnershipProbe
         void Check(bool condition, string message)
         { if (!condition) throw new InvalidOperationException(message); checks++; }
 
-        // 合法的任务或收藏首项故意放在第119项，超过两个展示上限。公共规则必须先提升，
+        // 合法的任务首项故意放在第119项，超过两个展示上限。公共规则必须先提升，
         // 不能为降低分配而在查找之前Take；不相关项目的原顺序也必须完整保留。
         var plans = new JsonArray(Enumerable.Range(0, 120).Select(index => (JsonNode?)Object(
             ("ordinal", index), ("bucket", "complete"), ("conditionResults", new JsonArray()),
@@ -25,16 +25,14 @@ internal static class PlanMaterializationOwnershipProbe
                 ("meetsRequiredBeverage", true), ("conditionResults", new JsonArray()))))).ToArray());
         var original = plans.ToJsonString();
         var mission = Object(("missionRecipeFoodId", 119), ("missionRecipeId", 1119));
-        var lifted = PrimaryExecutionPlans.NormalizePrimaryExecutionPlans(plans, mission, new JsonObject());
+        var lifted = PrimaryExecutionPlans.NormalizePrimaryExecutionPlans(plans, mission);
         Check(Num(lifted[0]?["ordinal"]) == 119 && lifted.Count == 120, "后位任务必须在截取之前提升。");
         Check(Objects(lifted).Skip(1).Select(value => Num(value["ordinal"])).SequenceEqual(Enumerable.Range(0, 119).Select(value => (double)value)), "提升首项不能改变其余稳定顺序。");
-        var favorites = Object(("favoriteRecipeKeys", new JsonArray("119:")), ("favoriteBeverageIds", new JsonArray(2119)));
-        var policy = Object(("requireRecipeFavorite", true), ("requireBeverageFavorite", true));
-        var favoriteLifted = PrimaryExecutionPlans.NormalizePrimaryExecutionPlans(plans, favorites, policy);
-        Check(Num(favoriteLifted[0]?["ordinal"]) == 119, "后位双收藏主方案必须保留。");
+        var separate = PrimaryExecutionPlans.NormalizePrimaryExecutionPlans(plans, new JsonObject());
+        Check(Num(separate[0]?["ordinal"]) == 0, "没有任务时保持原排序。");
         Obj(lifted[0]?["food"]?["recipe"])["name"] = "外部修改公共返回值";
         Check(plans.ToJsonString() == original, "公共标准化返回值不能与传入计划共享节点。");
-        Check(favoriteLifted[0]?["food"]?["recipe"]?["name"] == null, "两次公共标准化输出不能共享嵌套节点。");
+        Check(separate[119]?["food"]?["recipe"]?["name"] == null, "两次公共标准化输出不能共享嵌套节点。");
 
         var cache = new OrderCandidateCache();
         var inputBefore = input.ToJsonString();

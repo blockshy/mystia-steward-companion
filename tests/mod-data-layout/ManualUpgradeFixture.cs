@@ -39,7 +39,7 @@ internal static class ManualUpgradeFixture
             Check(entries.Single(entry => entry.Section == "Runtime" && entry.Key == "AutoRefreshSeconds").Value == "3",
                 "夹具刷新周期必须为固定合成值。");
         });
-        var business = new[] { paths.FavoritesPath, paths.CustomRecipesPath, paths.DeviceAuthorityPath }
+        var business = new[] { paths.CustomRecipesPath, paths.DeviceAuthorityPath }
             .ToDictionary(path => path, File.ReadAllBytes);
         ModDataLayoutMigration.EnsureReady(paths, StewardPluginConfig.ValidateStoredConfiguration,
             isLegacyCompanion: value => StewardPluginConfig.IsKnownLegacyCompanion(value));

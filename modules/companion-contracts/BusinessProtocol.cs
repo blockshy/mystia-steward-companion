@@ -76,7 +76,7 @@ public static class BusinessProtocol
             || !versionValue.TryGetValue<int>(out var version) || version != Version)
             throw new ArgumentException("业务协议版本不兼容，请更新伴随客户端。");
         var allowed = new HashSet<string>(StringComparer.Ordinal)
-            { "protocolVersion", "kind", "selectedPlace", "customerId", "foodTag", "beverageTag" };
+            { "protocolVersion", "kind", "selectedPlace", "customerId", "foodTag", "beverageTag", "includeDisplayPlans" };
         if (request.Any(field => !allowed.Contains(field.Key)))
             throw new ArgumentException("推荐查询包含不允许的字段。");
         if (request["kind"] is not JsonValue kindValue || !kindValue.TryGetValue<string>(out var kind)
@@ -87,6 +87,9 @@ public static class BusinessProtocol
                 throw new ArgumentException("推荐查询文本必须为不超过100字符的字符串。");
         if (kind == "rare" && (request["customerId"] is not JsonValue id || !id.TryGetValue<int>(out var number) || number < 0))
             throw new ArgumentException("稀客查询缺少有效客人编号。");
+        // 这是只读投影选择。没有该字段的客户端继续收到原两张参考列表；普客地点没有具体点单。
+        if (request.ContainsKey("includeDisplayPlans") && (kind != "rare" || request["includeDisplayPlans"] is not JsonValue plans
+            || !plans.TryGetValue<bool>(out _))) throw new ArgumentException("仅稀客查询可用布尔值请求完整方案。");
         return JsonNode.Parse(request.ToJsonString())!.AsObject();
     }
 }

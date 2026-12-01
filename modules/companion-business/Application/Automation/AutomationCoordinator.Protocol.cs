@@ -23,9 +23,7 @@ public sealed partial class AutomationCoordinator
             ("predictedFoodTags", recipe?["foodTags"] ?? new JsonArray()), ("expectedFoodModifierTags", new JsonArray()),
             ("beverageId", beverage?["beverageId"] ?? JsonValue.Create(-1)), ("beverageName", J.Str(beverage?["beverageName"])),
             ("autoTakeBeverage", takeBeverage), ("autoStartCooking", startCooking), ("autoCollectCooking", collect), ("autoDeliverFood", collect),
-            ("autoCompleteOrder", complete), ("recipeFavoritesOnly", J.Bool(preferences["autoPrepRecipeFavoritesOnly"])),
-            ("beverageFavoritesOnly", J.Bool(preferences["autoPrepBeverageFavoritesOnly"])), ("stopOnError", J.Bool(preferences["autoPrepStopOnError"])),
-            ("recipeFavorite", J.Bool(recipe?["favorite"])), ("beverageFavorite", J.Bool(beverage?["favorite"])),
+            ("autoCompleteOrder", complete), ("stopOnError", J.Bool(preferences["autoPrepStopOnError"])),
             ("executionReason", "使用当前订单锁定的唯一主执行方案。"));
         CopyPolicy(payload, policy);
         AddReservation(payload, slot);

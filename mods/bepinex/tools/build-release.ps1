@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-构建 Flutter Windows、独立 updater、四个 C# DLL、自包含计算进程和可选正式签名 Android APK。
+构建 Flutter Windows、四个 C# DLL、自包含计算进程和可选正式签名 Android APK。
 .DESCRIPTION
 所有 SDK 均按根锁校验；Windows 包先在暂存区全量验证，再替换 dist。不会安装游戏、
 创建标签或发布 Release。Flutter SDK 必须明确指定，无法从 PATH 悄悄选择其他版本。
@@ -79,12 +79,9 @@ try {
     Invoke-Checked 'node' ($flutter + 'verify')
     Invoke-Checked 'node' ($flutter + 'contracts-test')
     if (-not $SkipFlutterBuild) { Invoke-Checked 'node' ($flutter + 'build-windows') }
-    Invoke-Checked 'cargo' @('test', '--locked', '--manifest-path', 'native/updater/Cargo.toml')
-    Invoke-Checked 'cargo' @('build', '--locked', '--manifest-path', 'native/updater/Cargo.toml', '--release')
     Invoke-Checked 'dotnet' @('run', '--project', 'tests/csharp-business-package/CSharpBusinessPackageSmoke.csproj', '-c', 'Release', '-p:NuGetAudit=false')
-    $cargoRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repository 'native/updater/target' }
-    # 三种语言读取同一个临时目录，验证真实二进制校验器的一致性；不会执行任何夹具载荷。
-    Invoke-Checked 'node' @('tests/csharp-business-package/package-manifest-audit.mjs', '--rust', (Join-Path $cargoRoot 'release/mystia-steward-companion-updater.exe'), '--dotnet', 'tests/csharp-business-package/bin/Release/net6.0/CSharpBusinessPackageSmoke.dll')
+    # 两种语言读取同一个临时目录，验证真实二进制校验器的一致性；不会执行任何夹具载荷。
+    Invoke-Checked 'node' @('tests/csharp-business-package/package-manifest-audit.mjs', '--dotnet', 'tests/csharp-business-package/bin/Release/net6.0/CSharpBusinessPackageSmoke.dll')
     Invoke-Checked 'dotnet' @('build', 'mods/bepinex/MystiaStewardCompanion.BepInEx.csproj', '-c', $Configuration, "-p:ReferenceDir=$ReferenceDir", '-p:NuGetAudit=false')
     # 只有正式Windows发布链将Mod本体离线编译为ReadyToRun。普通dotnet build仍输出原IL，
     # 三个共享业务库仍以原IL分别进入Mod和Worker，不能因预编译改变协议握手或推荐实现。

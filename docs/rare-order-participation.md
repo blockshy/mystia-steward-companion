@@ -37,7 +37,7 @@
 
 人工队列写入口为 `POST /orders/rare/participation`。请求必须来自当前主设备，携带与请求头一致的 `expectedAuthorityRevision`，以及正数 `expectedBusinessGeneration`、`expectedParticipationRevision`。
 
-自动启用策略与名单共用profile schema10：`rareGuestParticipationAutoResumeEnabled`、`rareGuestParticipationAutoResumeThresholdPercent`、`rareGuestParticipationAutoResumePosition`。v1–v9严格验证原字段和哈希后补false/30/tail；保留已有设置并要求新的持久化确认，不兼容旧客户端在线写入。自动判定只在游戏主线程本次等待条采样、完整订单对账后进行：检查有效已确认主配置、主设备在线、经营及资源就绪、精确完整身份与已开工保护锚点。配置切换锁忙碌时跳过本次，不阻塞游戏，也不消费一次机会。客户端只编辑规则，不执行阈值算法。
+自动启用策略与名单共用 profile schema 11：`rareGuestParticipationAutoResumeEnabled`、`rareGuestParticipationAutoResumeThresholdPercent`、`rareGuestParticipationAutoResumePosition`。v1–v9严格验证原字段和哈希后补false/30/tail；保留已有设置并要求新的持久化确认，不兼容旧客户端在线写入。自动判定只在游戏主线程本次等待条采样、完整订单对账后进行：检查有效已确认主配置、主设备在线、经营及资源就绪、精确完整身份与已开工保护锚点。配置切换锁忙碌时跳过本次，不阻塞游戏，也不消费一次机会。客户端只编辑规则，不执行阈值算法。
 
 `action` 为 `pause`、`enable-tail` 或 `enable-front`。`target` 严格使用以下二选一字段：
 

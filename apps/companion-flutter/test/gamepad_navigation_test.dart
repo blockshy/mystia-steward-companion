@@ -413,8 +413,7 @@ void main() {
     await tester.pumpAndSettle();
     final recommendationTabs = find.byWidgetPredicate(
       (widget) =>
-          widget is WorkspaceTabs<String> &&
-          widget.items.containsKey('favorites'),
+          widget is WorkspaceTabs<String> && widget.items.containsKey('custom'),
     );
     expect(
       tester.widget<WorkspaceTabs<String>>(recommendationTabs).value,

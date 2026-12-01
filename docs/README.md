@@ -55,7 +55,7 @@
 | [推荐引擎](recommendation-engine.md) | 候选生成、硬过滤、排序、执行计划和阻断诊断 |
 | [任务系统](missions.md) | tracked、available、调度来源与 ServeInWork 的只读边界 |
 | [黑暗料理任务与供给](dark-cuisine-task-priority.md) | 特殊任务产物身份、真实基底生产、保温箱事务与验证边界 |
-| [更新系统](update-system.md) | 检查调度、catalog/manifest、更新页面与 Windows updater |
+| [手动更新](update-system.md) | 程序目录替换、各设备的数据保留与下载校验 |
 | [日志与诊断](observability.md) | 总日志、控制台、诊断包和日志生命周期 |
 
 ## 游戏机制与分析资料

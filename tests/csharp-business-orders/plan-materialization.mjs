@@ -1,3 +1,4 @@
+import { legacyOrderFields } from './legacy-order-fields.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -49,8 +50,10 @@ try {
   const cases = [];
   function add(label, change = () => {}) {
     const payload = structuredClone(basis); change(payload);
-    const evaluate = () => service.buildOrderRecommendations(payload.orders, payload.runtime, service.buildRareCustomerMap(payload.data),
-      service.createRecommendationCacheStore(), payload.favorites, payload.customRecipes, payload.preferences,
+    // 比较旧 DLL 时使用原始收藏；当前输出使用相同游戏输入和已退役收藏的空基线。
+    const evaluate = (legacy = false) => service.buildOrderRecommendations(payload.orders, payload.runtime, service.buildRareCustomerMap(payload.data),
+      service.createRecommendationCacheStore(), legacy ? payload.favorites : { version: 1, recipes: [], beverages: [] }, payload.customRecipes,
+      legacy ? payload.preferences : { ...payload.preferences, ...{ pinFavoriteRecipeEnabled: false, pinFavoriteBeverageEnabled: false, autoPrepRecipeFavoritesOnly: false, autoPrepBeverageFavoritesOnly: false } },
       payload.activeRareGuests, payload.specialBusiness, payload.specialBusinessRejectedRecipeKeys, payload.data, { usage: payload.usage });
     const value = evaluate();
     const expected = JSON.parse(JSON.stringify({ ...value, normalOrderDetailPlans: [], normalExecutionTargets: [] }));
@@ -58,7 +61,7 @@ try {
     // 不能把合法的评分修正误报为性能优化的行为变化，也不能用 actual 生成任何 expected。
     globalThis.__mystiaNativeReference = {};
     let frozenExpected;
-    try { frozenExpected = JSON.parse(JSON.stringify({ ...evaluate(), normalOrderDetailPlans: [], normalExecutionTargets: [] })); }
+    try { frozenExpected = JSON.parse(JSON.stringify({ ...evaluate(true), normalOrderDetailPlans: [], normalExecutionTargets: [] })); }
     finally { globalThis.__mystiaNativeReference = hooks; }
     cases.push({ label, args: payload, expected, frozenExpected });
   }
@@ -142,7 +145,7 @@ try {
   }
   const host = process.env.CSHARP_BUSINESS_ORDERS_DLL || 'tests/csharp-business-orders/bin/Release/net6.0/CSharpBusinessOrders.dll';
   const results = run(host, [...requests, { operation: 'plan-ownership', args: basis }, { operation: 'yuyuko-sort-probe', args: {} }]);
-  for (const [index, fixture] of cases.entries()) assert.deepStrictEqual(results[index].result, fixture.expected, fixture.label);
+  for (const [index, fixture] of cases.entries()) assert.deepStrictEqual(legacyOrderFields(results[index].result), fixture.expected, fixture.label);
   assert.equal(results[0].result.recommendations[0].executionPlans.length, 80, '夹具必须触及展示上限');
   assert.equal(results[1].result.recommendations[0].executionPlans.length, 32, '夹具必须触及自动化上限');
   assert.equal(results.at(-2).result.verified, true);

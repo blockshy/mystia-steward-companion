@@ -235,12 +235,23 @@ internal static class ParticipationAdmissionTests
         if (directory == null) throw new InvalidOperationException("Cannot find repository for production wiring contract.");
         var source = File.ReadAllText(Path.Combine(directory.FullName, "mods/bepinex/src/Ui/StewardOverlayController.cs"));
         var method = source.IndexOf("private void RefreshBusinessContext(", StringComparison.Ordinal);
+        Assert(method >= 0, "无法定位真实经营读取方法。");
         var nextMethod = source.IndexOf("private bool CanReuseNightBusinessContext(", method, StringComparison.Ordinal);
-        Assert(method >= 0 && nextMethod > method, "无法定位真实经营读取方法的边界。");
+        Assert(nextMethod > method, "无法定位真实经营读取方法的结束边界。");
         var refresh = source[method..nextMethod];
-        var assigned = refresh.IndexOf("_businessContext = Measure(\"business.rare.total\", provider.LoadContext);", StringComparison.Ordinal);
-        var aligned = refresh.IndexOf("ReconcileRareGuestParticipation(", StringComparison.Ordinal);
-        Assert(assigned >= 0 && aligned > assigned, "成功读取经营上下文后没有立即同步参与队列。");
+        // 过去 Measure 接收 LoadContext 方法组；增量采集后通过 lambda 传递本轮校准标记。
+        // 只认能把该生产 provider 的返回值直接赋给 _businessContext 的两种调用形式，
+        // 同时要求调度实际消费刚写入的字段及当前经营代次，不能把旁路调用当作成功。
+        var assignment = System.Text.RegularExpressions.Regex.Match(refresh,
+            @"_businessContext\s*=\s*Measure\(\s*""business\.rare\.total""\s*,\s*(?:provider\.LoadContext|\(\s*\)\s*=>\s*provider\.LoadContext\([^();]*\))\s*\)\s*;");
+        Assert(assignment.Success, "经营上下文没有接收真实稀客 provider 的读取结果。");
+        var afterAssignment = assignment.Index + assignment.Length;
+        var aligned = refresh.IndexOf("ReconcileRareGuestParticipation(RuntimeNightBusinessLifecycle.Snapshot, _businessContext);",
+            afterAssignment, StringComparison.Ordinal);
+        Assert(aligned >= afterAssignment, "成功读取经营上下文后没有使用当前代次和新上下文同步参与队列。");
+        var between = refresh[afterAssignment..aligned];
+        Assert(!between.Contains("return;", StringComparison.Ordinal) && !between.Contains("if (", StringComparison.Ordinal),
+            "参与对齐必须属于同次成功读取，不得被提前返回或条件开关跳过。");
         Assert(!refresh[..aligned].Contains("PublishLocalApiSnapshot(", StringComparison.Ordinal),
             "参与对齐不能依赖受节流的HTTP快照发布。");
     }

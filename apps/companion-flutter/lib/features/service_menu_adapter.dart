@@ -43,6 +43,7 @@ MenuItemView serviceFoodView(
   // 缺少目录时C#用空baseIngredientNames回退；此时空集合不等于真实无基础材料。
   final ingredientsKnown = !(normal && entity.isEmpty && values(names).isEmpty);
   final extras = food['extraIngredients'];
+  final stock = menuIngredientQuantities(model);
   final recipeKey = !normal || entityImageId(food['foodId']) == entity['id']
       ? menuRecipeMediaKey(model, production)
       : null;
@@ -59,10 +60,11 @@ MenuItemView serviceFoodView(
     cooker: label(recipe[normal ? 'cookerName' : 'cooker'], '厨具未知'),
     ingredients: menuRecipeIngredientImages(
       model,
-      ingredientsKnown ? _ingredients(model, names) : null,
+      ingredientsKnown ? _ingredients(model, names, stock) : null,
       recipeKey,
+      stock,
     ),
-    extras: _ingredients(model, extras),
+    extras: _ingredients(model, extras, stock),
     facts: [
       if (entity['price'] != null) MenuItemFact('标价', label(entity['price'])),
       if (food['baseCost'] != null)
@@ -78,6 +80,49 @@ MenuItemView serviceFoodView(
   );
 }
 
+/// 普客的较早协议可能只附带执行菜酒的目录实体。只有各自编号与执行目标完全吻合、
+/// 两个标价都有效时才相加。显示的合计不参与预算判定，也不会从原单或同名实体取价。
+Object? serviceNormalPairPrice(DataMap item, WorkbenchModel model) {
+  if (item['estimatedPrice'] != null) return item['estimatedPrice'];
+  final food = object(item['executionFood']),
+      drink = object(item['executionBeverage']);
+  num? price(
+    DataMap target,
+    String idKey,
+    String entityKey,
+    String catalogKey,
+  ) {
+    final id = target[idKey];
+    if (id is! int) return null;
+    final embedded = object(target[entityKey]);
+    bool matches(DataMap entry) =>
+        entry['id'] == id &&
+        (idKey != 'foodId' ||
+            target['recipeId'] == null ||
+            target['recipeId'] == entry['recipeId']);
+    num? amount(Object? value) =>
+        value is num && value.isFinite && value >= 0 ? value : null;
+    if (embedded.isNotEmpty) {
+      if (!matches(embedded)) return null;
+      final result = amount(embedded['price']);
+      if (result != null) return result;
+    }
+    // 无嵌套价格时仍可读取当前已绑定的真实目录，歧义和缺失保持未知。
+    if (model.catalog['source'] != 'runtime') return null;
+    final candidates = records(model.catalog[catalogKey])
+        .where(matches)
+        .take(2)
+        .toList();
+    return candidates.length == 1 ? amount(candidates.single['price']) : null;
+  }
+
+  final foodPrice = price(food, 'foodId', 'recipe', 'recipes');
+  final drinkPrice = price(drink, 'beverageId', 'beverage', 'beverages');
+  return foodPrice == null || drinkPrice == null
+      ? null
+      : foodPrice + drinkPrice;
+}
+
 /// 酒水使用本方案携带的实体ID读取观测库存，绝不从独立beverages候选列表补首项。
 MenuItemView serviceBeverageView(
   WorkbenchModel model,
@@ -91,7 +136,11 @@ MenuItemView serviceBeverageView(
     kind: MenuItemKind.beverage,
     entityId: entityImageId(id),
     name: label(drink['name'], '待确认酒水'),
-    stock: menuStockText(_stock(model, id, beverage: true)),
+    stock: menuStockText(
+      id is int && id >= 0
+          ? object(model.runtime['ownedBeverageQty'])['$id']
+          : null,
+    ),
     facts: [
       // 普客BeverageDetail同样只在嵌套实体保存标价，不从展示外层猜测价格。
       if (entity['price'] != null) MenuItemFact('标价', label(entity['price'])),
@@ -108,7 +157,11 @@ List<String> _strings(Object? value) =>
 
 /// 仅名称的基础材料只能在目录名称唯一时补ID；显式ID优先，名称冲突不能取第一项。
 /// 使用List保留重复材料；未知集合保持null，不能误报“不加料”。
-List<MenuIngredientView>? _ingredients(WorkbenchModel model, Object? input) {
+List<MenuIngredientView>? _ingredients(
+  WorkbenchModel model,
+  Object? input,
+  DataMap stock,
+) {
   if (input is! List) return null;
   return [
     for (final raw in input)
@@ -118,7 +171,7 @@ List<MenuIngredientView>? _ingredients(WorkbenchModel model, Object? input) {
             ? label(item['name'], '材料未知')
             : label(raw, '材料未知');
         Object? id = item['id'];
-        if (id == null) {
+        if (id == null && model.catalog['isComplete'] != false) {
           final matches = model
               .catalogItems('ingredients')
               .where((entry) => entry['name'] == name)
@@ -132,15 +185,8 @@ List<MenuIngredientView>? _ingredients(WorkbenchModel model, Object? input) {
           name,
           // 名称唯一联结仅沿用既有库存展示；图片必须来自原对象的显式 ID。
           entityId: entityImageId(item['id']),
-          stock: menuStockText(_stock(model, id)),
+          stock: menuIngredientStock(stock, id),
         );
       })(),
   ];
 }
-
-Object? _stock(WorkbenchModel model, Object? id, {bool beverage = false}) =>
-    id is int && id >= 0
-    ? object(
-        model.runtime[beverage ? 'ownedBeverageQty' : 'ownedIngredientQty'],
-      )['$id']
-    : null;

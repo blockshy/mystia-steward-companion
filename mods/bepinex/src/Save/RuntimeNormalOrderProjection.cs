@@ -96,7 +96,8 @@ internal sealed class RuntimeNormalOrderProjection
         double? patience = null;
         string imageKind = "";
         int? imageId = null, guestId = null, fund = null, baseFund = null, maxFund = null, extraFund = null, remaining = null;
-        bool? willPay = null;
+        bool? willPay = null, freeOrder = null;
+        var freeOrderConflict = false;
         bool food = false, beverage = false, ready = false, evaluated = false, controller = false, automate = false;
         var foodTags = new List<string>();
         var beverageTags = new List<string>();
@@ -128,6 +129,13 @@ internal sealed class RuntimeNormalOrderProjection
                 else { imageKind = order.GuestImageKind; imageId = order.GuestImageId; }
             }
             guestId ??= order.GuestId;
+            // 只合并来源已核实的原生订单。同桌同菜的无键展示行不能给另一份订单提供免单凭据，
+            // 同一份订单的来源若明确矛盾，则保留未知，等待下一份一致快照。
+            if (!string.IsNullOrWhiteSpace(order.OrderKey) && order.IsFreeOrder is bool observedFree)
+            {
+                if (order.OrderKey != first.OrderKey || freeOrder.HasValue && freeOrder != observedFree) freeOrderConflict = true;
+                else freeOrder = observedFree;
+            }
             fund ??= order.Fund;
             baseFund ??= order.BaseFundCarry;
             maxFund ??= order.MaxFundCarry;
@@ -162,6 +170,7 @@ internal sealed class RuntimeNormalOrderProjection
             SpecialBusinessRoleLabel = role?.SpecialBusinessRoleLabel ?? "",
             FoodPreferenceTags = foodTags,
             BeveragePreferenceTags = beverageTags,
+            IsFreeOrder = lifecycleConflict || freeOrderConflict ? null : freeOrder,
             Fund = fund,
             BaseFundCarry = baseFund,
             MaxFundCarry = maxFund,

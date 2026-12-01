@@ -27,7 +27,8 @@ namespace MystiaStewardCompanion.Save
     internal static class RuntimeReflectionUtility
     {
         public static System.Type? FindType(string name) => typeof(RuntimeReflectionUtility).Assembly.GetType(name);
-        public static object? TryCastRuntimeObject(object? value, string name) => value;
+        public static object? TryCastRuntimeObject(object? value, string name)
+            => FindType(name)?.IsInstanceOfType(value) == true ? value : null;
     }
 }
 namespace UnityEngine
@@ -151,6 +152,7 @@ namespace UnityEngine
         }
     }
     public static class Screen { public static int width = 1280, height = 720; }
+    public static class Application { public static bool isFocused { get; set; } = true; }
     public static class Time { public static float timeScale = 1, unscaledTime = 100; }
     public static class Input
     {
@@ -188,6 +190,51 @@ namespace UnityEngine
 namespace Common.UI
 {
     public static class UniversalGameManager { public static bool IsInputEnabled { get; set; } }
+}
+// 以下形状对应游戏 IL2CPP 包装后的 UGUI API。测试通过组件实际注册的监听器派发，
+// 可发现 Entry、UnityAction 转换和触发类型绑定错误；原生射线与操作系统鼠标由实机验证。
+namespace UnityEngine.Events
+{
+    public sealed class UnityAction<T>
+    {
+        private readonly Action<T> _callback;
+        private UnityAction(Action<T> callback) => _callback = callback;
+        public static implicit operator UnityAction<T>(Action<T> callback) => new(callback);
+        public void Invoke(T data) => _callback(data);
+    }
+    public class UnityEvent<T>
+    {
+        private readonly List<UnityAction<T>> _listeners = new();
+        public void AddListener(UnityAction<T> callback) => _listeners.Add(callback);
+        public void Invoke(T data) { foreach (var listener in _listeners) listener.Invoke(data); }
+    }
+}
+namespace UnityEngine.EventSystems
+{
+    public class BaseEventData { }
+    public sealed class PointerEventData : BaseEventData
+    {
+        public enum InputButton { Left, Right, Middle }
+        public InputButton button { get; set; }
+        public UnityEngine.Vector2 position { get; set; }
+        public int pointerId { get; set; }
+    }
+    public enum EventTriggerType { PointerDown, Drag, PointerUp }
+    public sealed class EventTrigger : UnityEngine.Component
+    {
+        public sealed class TriggerEvent : UnityEngine.Events.UnityEvent<BaseEventData> { }
+        public sealed class Entry
+        {
+            public EventTriggerType eventID { get; set; }
+            public TriggerEvent callback { get; set; } = new();
+        }
+        public List<Entry> triggers { get; } = new();
+        public void Send(EventTriggerType type, BaseEventData data)
+        {
+            foreach (var entry in triggers)
+                if (entry.eventID == type) entry.callback.Invoke(data);
+        }
+    }
 }
 namespace UnityEngine.UI
 {

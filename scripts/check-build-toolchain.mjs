@@ -8,7 +8,6 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const supportedProfiles = new Set([
   'frontend',
   'mod',
-  'updater',
   'android',
   'full',
   'release',
@@ -36,7 +35,6 @@ const globalJson = await readJson('global.json');
 const dotnet6GlobalJson = await readJson('tests/dotnet6-harmony/global.json');
 const nvmVersion = (await readText('.nvmrc')).trim();
 const rustToolchain = await readText('rust-toolchain.toml');
-const cargoManifest = await readText('native/updater/Cargo.toml');
 const androidGradleManifest = await readText('apps/companion-flutter/android/app/build.gradle.kts');
 const androidSettings = await readText('apps/companion-flutter/android/settings.gradle.kts');
 const androidGradleWrapper = await readText(
@@ -96,7 +94,6 @@ expectEqual(
 );
 expectTomlValue('rust-toolchain.toml channel', rustToolchain, 'channel', toolchain.rust);
 expectTomlValue('rust-toolchain.toml profile', rustToolchain, 'profile', 'minimal');
-expectTomlValue('Cargo.toml rust-version', cargoManifest, 'rust-version', toolchain.rust);
 expectEqual('Android JDK distribution', toolchain.android?.jdkDistribution, 'temurin');
 expectEqual('Android JDK vendor', toolchain.android?.jdkVendor, 'Eclipse Adoptium');
 validatePositiveInteger('Android compile SDK', toolchain.android?.compileSdk);
@@ -181,12 +178,6 @@ if (!policyOnly) {
   if (requiredTools.has('dotnet')) {
     expectCommandVersion('installed .NET SDK version', 'dotnet', ['--version'], exactOutput, toolchain.dotnetSdk);
   }
-  if (requiredTools.has('cargo')) {
-    expectCommandVersion('installed Cargo version', 'cargo', ['--version'], cargoOutput, toolchain.rust);
-  }
-  if (requiredTools.has('rustc')) {
-    expectCommandVersion('installed rustc version', 'rustc', ['--version'], rustcOutput, toolchain.rust);
-  }
   if (requiredTools.has('powershell')) {
     expectCommandVersion(
       'installed PowerShell version',
@@ -214,9 +205,6 @@ if (!policyOnly) {
   if (requiredTools.has('androidNdk')) {
     expectAndroidNdk(toolchain.android);
   }
-  if (requiredTools.has('androidRustTargets')) {
-    expectAndroidRustTargets(toolchain.android);
-  }
 }
 
 if (failures.length > 0) {
@@ -233,7 +221,7 @@ if (failures.length > 0) {
 
 function failUsage() {
   console.error(
-    'Usage: node scripts/check-build-toolchain.mjs [frontend|mod|updater|android|full|release|release-tools] [--policy-only] [--require-corepack-invocation]',
+    'Usage: node scripts/check-build-toolchain.mjs [frontend|mod|android|full|release|release-tools] [--policy-only] [--require-corepack-invocation]',
   );
   process.exit(2);
 }
@@ -245,8 +233,6 @@ function profileTools(selectedProfile) {
       return new Set(['node', 'corepack', 'pnpm']);
     case 'mod':
       return new Set(['dotnet']);
-    case 'updater':
-      return new Set(['node', 'corepack', 'pnpm', 'cargo', 'rustc']);
     case 'android':
       return new Set([
         'node',
@@ -257,15 +243,15 @@ function profileTools(selectedProfile) {
         'androidNdk',
       ]);
     case 'full':
-      return new Set(['node', 'corepack', 'pnpm', 'dotnet', 'cargo', 'rustc']);
+      return new Set(['node', 'corepack', 'pnpm', 'dotnet']);
     case 'release':
       return new Set([
         'node',
         'corepack',
         'pnpm',
         'dotnet',
-        'cargo',
-        'rustc',
+
+
         'powershell',
         'githubCli',
       ]);
@@ -431,35 +417,6 @@ function expectAndroidNdk(androidToolchain) {
   );
 }
 
-function expectAndroidRustTargets(androidToolchain) {
-  const result = spawnSync(
-    'rustup',
-    ['target', 'list', '--installed', '--toolchain', toolchain.rust],
-    {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      windowsHide: true,
-    },
-  );
-  if (result.error) {
-    failures.push(`installed Android Rust targets could not be queried: ${result.error.message}`);
-    return;
-  }
-  if (result.status !== 0) {
-    const diagnostic = [result.stderr, result.stdout]
-      .map((value) => value?.trim())
-      .filter(Boolean)
-      .join(' | ');
-    failures.push(`rustup target list exited with ${result.status}${diagnostic ? `: ${diagnostic}` : ''}`);
-    return;
-  }
-
-  const installed = new Set(result.stdout.split(/\r?\n/u).filter(Boolean));
-  for (const target of androidToolchain.rustTargets) {
-    if (!installed.has(target)) failures.push(`Android Rust target is not installed: ${target}`);
-  }
-}
-
 function expectSameExistingPath(label, actualPath, expectedPath) {
   if (!existsSync(actualPath)) {
     failures.push(`${label} path does not exist: ${actualPath}`);
@@ -536,13 +493,6 @@ function exactOutput(output) {
   return /^\d+\.\d+\.\d+$/u.test(output) ? output : null;
 }
 
-function cargoOutput(output) {
-  return /^cargo (\d+\.\d+\.\d+)(?:\s|$)/u.exec(output)?.[1] ?? null;
-}
-
-function rustcOutput(output) {
-  return /^rustc (\d+\.\d+\.\d+)(?:\s|$)/u.exec(output)?.[1] ?? null;
-}
 
 function powerShellOutput(output) {
   return /^PowerShell (\d+\.\d+\.\d+)$/u.exec(output)?.[1] ?? null;

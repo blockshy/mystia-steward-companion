@@ -7,7 +7,6 @@ using System.Text.Json.Nodes;
 using BepInEx.Logging;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 using MystiaStewardCompanion.Business.Domain.Orders;
 using J = MystiaStewardCompanion.Business.Domain.Recommendation.RecommendationJson;
 
@@ -105,8 +104,6 @@ internal static class SnapshotPresentationTests
             var authority = store.Register("snapshot-primary-0001", "Synthetic", new CompanionDeviceRegisterRequest
             { ProtocolVersion = 1, ProfileSchemaVersion = CompanionDeviceAuthorityStore.ProfileSchemaVersion,
                 Platform = "windows", AppVersion = "test", Profile = JsonSerializer.SerializeToElement(settings) }, DateTime.UtcNow);
-            using var update = new UpdateService(new UpdateServiceSettings { Enabled = false, AutoCheck = false }, log,
-                Path.Combine(root, "updates"), () => DateTime.UtcNow, _ => throw Forbidden());
             var reservation = new TcpListener(IPAddress.Loopback, 0); reservation.Start();
             var port = ((IPEndPoint)reservation.LocalEndpoint).Port; reservation.Stop();
             using var server = new LocalApiServer(false, "auto", port, "snapshot-test", "synthetic-snapshot-token",
@@ -116,7 +113,6 @@ internal static class SnapshotPresentationTests
                 _ => throw Forbidden(), _ => throw Forbidden(), _ => throw Forbidden(), 1, _ => 0, _ => throw Forbidden(),
                 () => throw Forbidden(), () => RuntimeAvailableMissionSnapshot.Unavailable(0, 0, RuntimeAvailableMissionSnapshot.NotAttachedStatus, "synthetic"),
                 (_, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(), (_, _, _, _) => throw Forbidden(),
-                update, new FavoriteStore(Path.Combine(root, "favorites.json"), log),
                 new CustomRecipeStore(Path.Combine(root, "custom-recipes.json"), log), store, log);
             server.SetSnapshotJson(raw, "source-one"); server.Start();
             using var client = new HttpClient { BaseAddress = new Uri(server.BaseUrl), Timeout = TimeSpan.FromSeconds(10) };

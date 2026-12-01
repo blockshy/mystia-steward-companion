@@ -1,6 +1,6 @@
 # C# 业务宿主离线验证
 
-本项目直接链接生产 `LocalApiServer.Business.cs`、`LocalApiServer.PageQueries.cs`、设备权威存储、收藏/自定义配方存储、HTTP 正文解析、夜间生命周期状态机、UI 发布会话门禁和业务类库。游戏适配委托与最终 UI 提交替换为受控纯托管边界，不启动游戏或 TCP 服务，也不读取真实配置。它验证的是业务宿主线程与值协议；实际 Unity 反射、游戏行为和网络监听仍需各自验证。
+本项目直接链接生产 `LocalApiServer.Business.cs`、`LocalApiServer.PageQueries.cs`、设备权威存储、自定义配方存储、HTTP 正文解析、夜间生命周期状态机、UI 发布会话门禁和业务类库。游戏适配委托与最终 UI 提交替换为受控纯托管边界，不启动游戏或 TCP 服务，也不读取真实配置。它验证的是业务宿主线程与值协议；实际 Unity 反射、游戏行为和网络监听仍需各自验证。
 
 游戏内专注显示在本项目中保持默认关闭。`FocusOverlayDisabledBoundary.cs` 仅承载生产发布结构新增的关闭态桥接，准备结果固定为 `null`，意外提交非空计划立即失败；不移除或替代既有业务断言。正式专注投影、来源作用域和发布隔离由 `tests/flutter-contracts/host` 验证，UGUI与图片缓存由 `tests/runtime-game-focus-overlay` 验证。
 
@@ -21,7 +21,7 @@ dotnet tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll --pa
 dotnet tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll --game-media-gate
 ```
 
-测试覆盖：无主设备/无租约、协议拒绝、后台读取不延长在线状态或租约、页面队列容量及公平轮转、收藏变化、排队后输入失效、目录不可用、特殊目标当前代次绑定、重复身份拒绝、候选缓存隔离及容量、停止时不等待主线程委托。
+测试覆盖：无主设备/无租约、协议拒绝、后台读取不延长在线状态或租约、页面队列容量及公平轮转、自定义配方启用状态变化、排队后输入失效、目录不可用、特殊目标当前代次绑定、重复身份拒绝、候选缓存隔离及容量、停止时不等待主线程委托。
 
 `--page-subscriptions` 覆盖新的 `/business/page-session/open` 与 `/business/page-session/update`：打开只创建空槽，更新绑定设备、随机会话与递增序号，`intent:null` 显式撤销。用真实宿主验证旧序号不能复活、设备不能相互撤销、意图到期后的新快照不再计算、会话到期不能由更新重建；只推进测试槽位的截止时间，不等待真实十五秒。默认领域测试的 `Query` 便捷方法也通过新协议，生产旧 `/business/query` 不再提供。
 
@@ -44,7 +44,7 @@ dotnet tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll --ga
 `--serve` 提供历史离线 harness 可调用的 JSONL 桥接，不是 Flutter 的生产通信方式。每行请求带 `id` 和 `operation`；响应为 `{id,ok,result}` 或 `{id,ok:false,error}`。操作包括：
 
 - `initialize`：`clientId`、完整共享 `profile`，建立测试主设备并启动后台业务循环。
-- `publish`：`snapshot`、原始运行时 `catalog`，可附 `profile`、`favorites`、`customRecipes`；快照签名采用 `snapshot.snapshotSignature`。可信 mock 必须明确提供 `nightBusinessGeneration` 与精确 `nightBusinessLifecyclePhase`，桥接据此驱动真实托管生命周期；实际目标入口仍执行与生产相同的严格门禁。
+- `publish`：`snapshot`、原始运行时 `catalog`，可附 `profile`、`customRecipes`；快照签名采用 `snapshot.snapshotSignature`。可信 mock 必须明确提供 `nightBusinessGeneration` 与精确 `nightBusinessLifecyclePhase`，桥接据此驱动真实托管生命周期；实际目标入口仍执行与生产相同的严格门禁。
 - `status`：`protocolVersion`，获取真实后台状态。
 - `query`：`clientId`、`intent`，提交页面查询并读取结果。
 - `heartbeat`：只刷新测试主设备在线时间，不延长自动化租约。

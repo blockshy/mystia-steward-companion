@@ -31,8 +31,8 @@ internal sealed class CompanionDeviceAuthorityStore
     private CompanionAuthorityDisplayScope _displayScope = CompanionAuthorityDisplayScope.Empty;
     internal CompanionAuthorityDisplayScope DisplayScope => Volatile.Read(ref _displayScope);
     public const int ProtocolVersion = 1;
-    public const int ProfileSchemaVersion = 10;
-    private const int StoreSchemaVersion = 10;
+    public const int ProfileSchemaVersion = 11;
+    private const int StoreSchemaVersion = 11;
     private const int MaxDevices = 32;
     private static readonly TimeSpan OnlineTtl = TimeSpan.FromSeconds(20);
     private static readonly Regex ColorPattern = new("^#[0-9A-F]{6}$", RegexOptions.CultureInvariant);
@@ -55,13 +55,9 @@ internal sealed class CompanionDeviceAuthorityStore
         "autoPrepTakeBeverage",
         "autoPrepStartCooking",
         "autoPrepCollectCooking",
-        "autoPrepRecipeFavoritesOnly",
-        "autoPrepBeverageFavoritesOnly",
         "autoPrepStopOnError",
         "filterMissingCookers",
         "missionRecipePriorityEnabled",
-        "pinFavoriteRecipeEnabled",
-        "pinFavoriteBeverageEnabled",
         "rareGameUiPinningEnabled",
         "normalGameUiPinningEnabled",
         "rareRecipeVariantEnabled",
@@ -73,6 +69,9 @@ internal sealed class CompanionDeviceAuthorityStore
         "rareOrderHighlightEnabled",
         "normalOrderHighlightEnabled",
     };
+    // 仅用于校验及读取历史注册表；新协议会严格拒绝已退役的字段。
+    private static readonly string[] LegacyFavoriteFields = { "autoPrepRecipeFavoritesOnly", "autoPrepBeverageFavoritesOnly",
+        "pinFavoriteRecipeEnabled", "pinFavoriteBeverageEnabled" };
     private static readonly HashSet<string> ProfileFields = new(
         ProfileBooleanFields.Concat(new[]
         {
@@ -528,9 +527,9 @@ internal sealed class CompanionDeviceAuthorityStore
                 ValidateStoredDocument(document.RootElement);
                 var data = document.RootElement.Deserialize<DeviceAuthorityData>(JsonOptions)
                     ?? throw new InvalidDataException("Device authority document is null.");
-                // 只迁移已知 v1–v9 存储，先验证原配置哈希与字段，再原子落盘新格式。
+                // 只迁移已知 v1–v10 存储，先验证原配置哈希与字段，再原子落盘新格式。
                 // 文件异常或未来版本不会进入迁移，也不会被空默认值覆盖。
-                if (data.Version is 1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9) data = MigrateLegacyVersion(data);
+                if (data.Version is 1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10) data = MigrateLegacyVersion(data);
                 ValidateStoredData(data);
                 _data = data;
                 PublishDisplayScope(data);
@@ -548,7 +547,7 @@ internal sealed class CompanionDeviceAuthorityStore
 
     /// <summary>
     /// 在默认值或大小写宽松的反序列化规则介入前，验证磁盘协议的完整外壳。
-    /// v1–v10 的外壳相同，差异仅在 profile；profile 的字段、类型、依赖和原始
+    /// v1–v11 的外壳相同，差异仅在 profile；profile 的字段、类型、依赖和原始
     /// 哈希继续由 ValidateStoredData 按明确版本验证。此方法只读，不修补缺省数据。
     /// </summary>
     private static void ValidateStoredDocument(JsonElement document)
@@ -562,7 +561,7 @@ internal sealed class CompanionDeviceAuthorityStore
         // 版本必须在原始 JSON 中明确为受支持整数；不推断缺省版本，也不接受字符串版本。
         var version = document.GetProperty("version");
         if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number)
-            || number is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or StoreSchemaVersion))
+            || number is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or StoreSchemaVersion))
             throw new InvalidDataException("Unsupported device authority document version.");
         _ = RequireString(document, "registryId");
         _ = RequireString(document, "primaryDeviceId");
@@ -593,7 +592,7 @@ internal sealed class CompanionDeviceAuthorityStore
     }
 
     /// <summary>
-    /// 将已验证的 v1–v9 设备配置一次性升级为 v10，增加默认关闭的低耐心自动启用策略。
+    /// 将已验证的 v1–v10 设备配置一次性升级为 v11，舍弃已退役的收藏偏好并保留其余设置。
     /// v1 仍按历史辅助分项推导新增总开关；v2 保留用户显式选择，不重新推导。
     /// 除已移除字段外，保留身份、主设备、自动化及全部有效偏好。
     /// 每个设备获得新 revision/hash 与待确认标识，旧 ACK 和旧写入凭据不能
@@ -621,9 +620,13 @@ internal sealed class CompanionDeviceAuthorityStore
                 fields.Add("normalGameUiEnabled", JsonSerializer.SerializeToElement(true));
             }
             // 与名单一起保存并同步；旧版本没有用户授权，迁移绝不能开启自动启用。
-            fields.Add("rareGuestParticipationAutoResumeEnabled", JsonSerializer.SerializeToElement(false));
-            fields.Add("rareGuestParticipationAutoResumeThresholdPercent", JsonSerializer.SerializeToElement(30));
-            fields.Add("rareGuestParticipationAutoResumePosition", JsonSerializer.SerializeToElement("tail"));
+            if (legacy.Version < 10)
+            {
+                fields.Add("rareGuestParticipationAutoResumeEnabled", JsonSerializer.SerializeToElement(false));
+                fields.Add("rareGuestParticipationAutoResumeThresholdPercent", JsonSerializer.SerializeToElement(30));
+                fields.Add("rareGuestParticipationAutoResumePosition", JsonSerializer.SerializeToElement("tail"));
+            }
+            foreach (var field in LegacyFavoriteFields) fields.Remove(field);
             fields.Remove("serviceOrderSortMode");
             if (legacy.Version < 5)
             {
@@ -829,9 +832,10 @@ internal sealed class CompanionDeviceAuthorityStore
         {
             throw new CompanionDeviceAuthorityException(400, "共享配置必须是 JSON 对象。");
         }
-        // 旧字段集合只允许磁盘迁移使用。所有 HTTP 请求严格接受 schema 10，
+        // 旧字段集合只允许磁盘迁移使用。所有 HTTP 请求严格接受 schema 11，
         // 不能把旧排序字段偷偷忽略，令调用方误认为已保存了不存在的设置。
         var fields = new HashSet<string>(ProfileFields, StringComparer.Ordinal);
+        if (schemaVersion < 11) fields.UnionWith(LegacyFavoriteFields);
         if (schemaVersion is 1 or 2) fields.Add("serviceOrderSortMode");
         if (schemaVersion == 1) fields.Remove("gameUiEnabled");
         if (schemaVersion < 9) fields.ExceptWith(new[] { "rareGameUiEnabled", "normalGameUiEnabled" });
@@ -849,6 +853,8 @@ internal sealed class CompanionDeviceAuthorityStore
             fields.Add("orderHighlightPalette");
         }
         RequireExactProperties(profile, fields, "共享配置");
+        if (schemaVersion < 11)
+            foreach (var field in LegacyFavoriteFields) RequireBoolean(profile, field);
         foreach (var field in ProfileBooleanFields)
         {
             if (schemaVersion == 1 && field == "gameUiEnabled" || schemaVersion < 5 && field == "rareGuestParticipationModuleEnabled") continue;

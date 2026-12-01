@@ -11,10 +11,11 @@ public static partial class NormalTargetSelector
     /// 核实依赖的分支才传入语义投影。缓存内容不含原订单、trace/lifecycle、代次或执行许可。
     /// 这里生成的空线协议仍须由宿主绑定当前特殊经营状态，并经过现帧及主线程执行门禁。
     /// </summary>
-    private static JsonObject CachedSelection(OrderCandidateCache cache, JsonObject input, JsonObject order,
+    private static JsonObject CachedSelection(OrderCandidateCache cache, JsonObject input, SelectionInput args,
         Func<JsonObject> build)
     {
-        var selection = cache.NormalSelection(input, () =>
+        var order = Obj(args["order"]);
+        var selection = cache.NormalSelection(input, args.IncludeAlternatives, args.AlternativeBudget, () =>
         {
             var result = build();
             if (result["target"] is JsonObject target)

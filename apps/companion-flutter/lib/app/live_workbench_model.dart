@@ -26,12 +26,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   StreamSubscription<CompanionState>? _states;
   StreamSubscription<PlatformEvent>? _platformEvents;
   Timer? _resourceTimer;
-  Timer? _updateTimer;
-  Future<void>? _updateRead;
-  bool _updateReadReportError = false;
-  DataMap _updateStatus = {};
-  int _updateGeneration = 0;
-  int _lastUpdateReadAt = -30000;
   bool _disposed = false, _desktop = false, _initialized = false;
   PlatformStorageStatus? _storageStatus;
   bool _credentialUnavailable = false;
@@ -78,24 +72,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   DataMap _savedLocal = {'alwaysOnTop': true, 'gamepadNavigation': true};
   DataMap _local = {'alwaysOnTop': true, 'gamepadNavigation': true};
   final Map<String, DataMap> _resources = {};
-  bool _favoritesConfirmed = false, _favoriteWriting = false;
-  int _favoritesGeneration = 0;
-
-  /// 失去确认时保留只读内容供用户辨认，但所有收藏操作均立即停用。
-  /// 独立代次使写前 GET、断线前 GET 无法把不确定状态重新变为可写。
-  void _invalidateFavorites() {
-    _favoritesConfirmed = false;
-    _favoritesGeneration++;
-  }
-
-  void _acceptFavorites(DataMap value) {
-    if (value['recipes'] is! List || value['beverages'] is! List) {
-      throw StateError('收藏列表不完整，请重新读取确认。');
-    }
-    _resources['/favorites'] = value;
-    _favoritesConfirmed = true;
-    _resourceResultQueries['/favorites'] = const {};
-  }
 
   /// 游戏内显示所有读取与写入回执共用同一单调入口。页面资源代次只负责
   /// 生命周期，不能代替业务修订：镜像队列与手动布局写入可能交叉完成。
@@ -126,14 +102,11 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     return true;
   }
 
-  @override
-  bool get favoritesConfirmed => connected && _favoritesConfirmed;
-
   final Map<String, Map<String, String>> _resourceQueries = {};
   final Map<String, Map<String, String>> _resourceResultQueries = {};
   // 单飞属于一次连接、订阅和经营上下文，不能让已经撤销的旧 GET 挡住新页面读取。
   // 旧请求只允许自行结束；finally 按同一身份释放，绝不能清掉后来请求的占位。
-  final Map<String, (int, int, String, int)> _reading = {};
+  final Map<String, (int, int, String)> _reading = {};
   int _recommendationGeneration = 0;
   bool _recommendationActive = false, _recommendationPending = false;
   String _recommendationError = '';
@@ -182,10 +155,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   @override
   bool get credentialUnavailable => _credentialUnavailable;
   @override
-  Map<String, DataMap> get resources => Map.unmodifiable({
-    ..._resources,
-    if (_updateStatus.isNotEmpty) '/updates/status': _updateStatus,
-  });
+  Map<String, DataMap> get resources => Map.unmodifiable(_resources);
   @override
   DataMap get gameMediaStatus => _gameMedia.status;
   @override
@@ -426,25 +396,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
         unawaited(readResource(entry.key, query: entry.value));
       }
     });
-    // 更新提醒属于客户端全局只读状态，不与可见页面抢占资源订阅，也不触发更新检查。
-    // 后台服务决定检查频率；这里仅低频读取已存在状态，手机退后台时停止读取。
-    _updateTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      final phase = _updateStatus['state'];
-      final install = label(_updateStatus['installState'], '');
-      final active =
-          phase == 'checking' ||
-          phase == 'downloading' ||
-          phase == 'idle' && _updateStatus['autoCheck'] == true ||
-          install.isNotEmpty &&
-              !{'succeeded', 'failed', 'cancelled'}.contains(install);
-      // 检查/下载进行中两秒刷新，稳定状态三十秒；用户停留更新页也无需反复手动刷新。
-      if (connected &&
-          (_desktop || !_state.paused) &&
-          _inputClock.elapsedMilliseconds - _lastUpdateReadAt >=
-              (active ? 2000 : 30000)) {
-        unawaited(_refreshUpdateStatus());
-      }
-    });
   }
 
   /// 首次选择与连接初始化共用队列，重复点击不能并行导入或生成两份身份。
@@ -598,9 +549,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       clientLabel: deviceLabel.trim(),
     );
     ++_epoch;
-    _updateGeneration++;
-    _updateRead = null;
-    _updateStatus = {};
     _gameMedia.bind(null);
     _notice = '';
     await _states?.cancel();
@@ -608,7 +556,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     if (_disposed) throw StateError('客户端已关闭。');
     _state = const CompanionState();
     _resources.clear();
-    _invalidateFavorites();
     _resourceResultQueries.clear();
     _resourceQueries.clear();
     _endpoint = connection.endpoint.toString();
@@ -692,16 +639,11 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
               oldSessionId != snapshot['automationSessionId'])) {
         // HTTP 会话重试仍可能连接同一个地址的新游戏进程，必须重新确认资源代次。
         _gameMedia.bind(api);
-        _updateGeneration++;
-        _updateRead = null;
-        _updateStatus = {};
       }
       final newBoundary =
           '${snapshot['automationSessionId']}/${snapshot['runtimeDaySceneGeneration']}/${snapshot['nightBusinessGeneration']}';
       if (oldBoundary != newBoundary) _resources.clear();
-      if (oldBoundary != newBoundary || oldIdentity != newIdentity) {
-        _invalidateFavorites();
-      }
+      if (oldBoundary != newBoundary || oldIdentity != newIdentity) {}
       _changed();
       unawaited(_synchronizeGameFocusMirror());
     });
@@ -709,7 +651,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     // 首次快照读取也可能失败；只有会话已确认可读时才显示成功提示。
     if (session.state.connected) _notice = '已连接，自动化按已保存配置运行。';
     if (session.state.connected) {
-      unawaited(_refreshUpdateStatus());
       await _synchronizeGameFocusMirror();
     }
   }
@@ -887,12 +828,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     String path, {
     Map<String, String> query = const {},
   }) async {
-    if (path == '/updates/status') {
-      await _refreshUpdateStatus(reportError: true);
-      return;
-    }
     const allowed = {
-      '/favorites',
       '/custom-recipes',
       '/missions/tracked',
       '/missions/available',
@@ -901,12 +837,8 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       '/logs/packages',
       '/local-api/config',
       '/ui/focus-overlay',
-      '/updates/status',
     };
     if (!allowed.contains(path) || !connected) return;
-    // 收藏写入及其确认读取由同一条操作持有，轮询不能在结果未定时发布旧收藏。
-    if (path == '/favorites' && _favoriteWriting) return;
-    final favoritesGeneration = _favoritesGeneration;
     if (!mapEquals(query, _resourceResultQueries[path]))
       _resources.remove(path);
     // 诊断设置与包列表同属一个可见页面；仅这两个已声明的只读端点共享订阅。
@@ -915,8 +847,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       {'/logs/settings', '/logs/packages'},
       // 全部任务由两个不同来源组成；仅在同一任务页共同订阅，离页整组撤销。
       {'/missions/tracked', '/missions/available'},
-      // 专注仍显示收藏操作；宿主显示配置与收藏可共存，但离开经营页一起撤销。
-      {'/favorites', '/ui/focus-overlay'},
     ];
     final sameResourceGroup = groups.any(
       (group) =>
@@ -932,12 +862,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     final generation = _resourceGeneration;
     final boundary =
         '${snapshot['automationSessionId']}/${snapshot['runtimeDaySceneGeneration']}/${snapshot['nightBusinessGeneration']}';
-    final flight = (
-      epoch,
-      generation,
-      boundary,
-      path == '/favorites' ? favoritesGeneration : 0,
-    );
+    final flight = (epoch, generation, boundary);
     if (_reading[path] == flight) return;
     _reading[path] = flight;
     // 成功和失败必须接受相同的上下文校验。只校验连接/订阅代次还不足以识别同一
@@ -947,28 +872,21 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
         connected &&
         epoch == _epoch &&
         generation == _resourceGeneration &&
-        (path != '/favorites' || favoritesGeneration == _favoritesGeneration) &&
         mapEquals(query, _resourceQueries[path]) &&
         boundary ==
             '${snapshot['automationSessionId']}/${snapshot['runtimeDaySceneGeneration']}/${snapshot['nightBusinessGeneration']}';
     try {
       final api = _requiredSession().api;
-      final result = path == '/updates/status'
-          ? await api.updateStatus()
-          : await api.read(path, query: query);
+      final result = await api.read(path, query: query);
       if (!isCurrentRead()) return;
-      // 更新状态中的 error 描述此前的下载/安装失败，不能据此丢弃仍有效的完整状态。
+
       // 可接任务也有专用只读 DTO：非就绪快照的 error 是运行时诊断。只有此端点
       // 且完整合法的非就绪形状才保留；其它资源及所有写入继续接受普通操作校验。
       final availableMissionState = path == '/missions/available'
           ? AvailableMissionReadState.tryRead(result)
           : null;
-      if (path != '/updates/status' && availableMissionState == null) {
+      if (availableMissionState == null) {
         requireOperationSuccess(result);
-      }
-      if (path == '/favorites') {
-        // 收藏端点无 unchanged 短响应协议，必须完整返回两类列表才能恢复写入。
-        _acceptFavorites(result);
       }
       if (path == '/ui/focus-overlay' && !gameFocusOverlayReadable(result)) {
         throw StateError('游戏内显示设置尚未完整确认。');
@@ -988,7 +906,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
             !_invalidateGameFocusOverlay(overlayReadRevision))
           return;
         _error = _safeError(cause);
-        if (path == '/favorites') _invalidateFavorites();
         if (path == '/ui/focus-overlay') {
           // 读取失败不能保留一份仍可写的旧修订；用户可手动刷新，写入不自动重放。
           _resourceResultQueries[path] = Map.of(query);
@@ -1008,50 +925,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       if (_reading[path] == flight) _reading.remove(path);
       _changed();
     }
-  }
-
-  /// 全局状态读取独立于页签、经营场景和五秒列表订阅。连接替换或写入成功后旧回复
-  /// 必须丢弃；静默读取失败不覆盖用户正在查看的操作错误，更新页主动刷新才报告。
-  Future<void> _refreshUpdateStatus({bool reportError = false}) {
-    if (!connected || _disposed || !_desktop && _state.paused)
-      return Future.value();
-    final pending = _updateRead;
-    if (pending != null) {
-      // 用户主动刷新复用后台请求时提升报错意图，不把网络失败误显示为无变化。
-      _updateReadReportError = _updateReadReportError || reportError;
-      return pending;
-    }
-    _updateReadReportError = reportError;
-    final session = _requiredSession();
-    final epoch = _epoch, generation = _updateGeneration;
-    final gameSession = snapshot['automationSessionId'];
-    _lastUpdateReadAt = _inputClock.elapsedMilliseconds;
-    late final Future<void> operation;
-    operation = (() async {
-      try {
-        final result = await session.api.updateStatus();
-        if (_disposed ||
-            epoch != _epoch ||
-            generation != _updateGeneration ||
-            !identical(session, _session) ||
-            !connected ||
-            gameSession != snapshot['automationSessionId'])
-          return;
-        // DTO 的 error 是更新操作结果，必须完整保留，不能当读取异常丢弃。
-        _updateStatus = result;
-      } catch (cause) {
-        if (_updateReadReportError &&
-            !_disposed &&
-            epoch == _epoch &&
-            generation == _updateGeneration)
-          _error = _safeError(cause);
-      } finally {
-        if (identical(_updateRead, operation)) _updateRead = null;
-        _changed();
-      }
-    })();
-    _updateRead = operation;
-    return operation;
   }
 
   @override
@@ -1101,10 +974,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
             break;
           default:
             const allowed = {
-              '/favorites/add-recipe',
-              '/favorites/add-beverage',
-              '/favorites/remove-recipe',
-              '/favorites/remove-beverage',
               '/custom-recipes/upsert',
               '/custom-recipes/remove',
               '/custom-recipes/settings',
@@ -1116,10 +985,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
               '/inventory/bulk-set',
               '/orders/rare/participation',
               '/ui/focus-overlay',
-              '/updates/status',
-              '/updates/check',
-              '/updates/download',
-              '/updates/install-on-exit',
               '/logs/config',
               '/logs/console',
               '/logs/open-folder',
@@ -1127,20 +992,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
               '/logs/packages/delete',
             };
             if (!allowed.contains(path)) throw StateError('未声明的客户端操作。');
-            if (!primary &&
-                path != '/updates/status' &&
-                path != '/updates/check')
-              throw StateError('请在主设备进行此操作。');
-            if (path.startsWith('/favorites/')) {
-              confirmed = await _writeFavorite(
-                session,
-                path,
-                query: query,
-                body: body,
-              );
-              if (!confirmed) return;
-              break;
-            }
+            if (!primary) throw StateError('请在主设备进行此操作。');
             if (path == '/ui/focus-overlay') {
               final state = _resources[path] ?? const <String, Object?>{};
               final changes = object(body?['changes']);
@@ -1157,17 +1009,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
             }
             final resourceGeneration = _resourceGeneration;
             final identityGeneration = _profileWriteGeneration;
-            final updateGeneration = _updateGeneration;
-            final updateSessionId = snapshot['automationSessionId'];
-            // 同一地址也可能已换游戏进程。更新写回必须与只读轮询使用相同边界，
-            // 迟到的成功或失败都不能覆盖新进程刚取得的状态，也不能显示旧操作提示。
-            bool currentUpdateContext() =>
-                !_disposed &&
-                epoch == _epoch &&
-                updateGeneration == _updateGeneration &&
-                identical(session, _session) &&
-                connected &&
-                updateSessionId == snapshot['automationSessionId'];
             // 配方模式修订属于独立资源，写入被拒绝后不能只保留旧缓存。补读仍绑定
             // 原连接、权威及游戏上下文；切主/重连后的响应不得污染新会话或显示旧错误。
             final customBoundary = (
@@ -1202,17 +1043,9 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
                 query: query,
                 body: body,
                 authorityRevision: session.state.authority?.authorityRevision,
-                timeout: Duration(
-                  seconds: path == '/updates/download'
-                      ? 60
-                      : path == '/updates/check'
-                      ? 15
-                      : 8,
-                ),
+                timeout: const Duration(seconds: 8),
               );
             } catch (_) {
-              if (path.startsWith('/updates/') && !currentUpdateContext())
-                return;
               if (path == '/orders/rare/participation') {
                 // 修订冲突或回执丢失只重新读取，不自动重发暂停/优先指令。
                 if (currentCustomContext()) {
@@ -1268,7 +1101,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
               rethrow;
             }
             if (_disposed || epoch != _epoch) return;
-            if (path.startsWith('/updates/') && !currentUpdateContext()) return;
+
             if (path == '/ui/focus-overlay') {
               if (!currentCustomContext()) return;
               final overlay = object(result['overlay']);
@@ -1282,10 +1115,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
             confirmed = true;
             // 写入成功后的缓存比任何更早启动的 GET 新；拒绝旧读取把已确认结果覆盖回去。
             _resourceGeneration++;
-            if (path.startsWith('/updates/')) {
-              _updateGeneration++;
-              _updateStatus = result;
-            }
             if (path.startsWith('/custom-recipes/'))
               _resources['/custom-recipes'] = object(result['customRecipes']);
             if (path.startsWith('/rare-guests/'))
@@ -1314,66 +1143,9 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
           _notice = '${workbenchOperationName(path)}已完成。';
         await session.refresh();
       },
-      operationName: path == '/updates/status'
-          ? null
-          : workbenchOperationName(path),
+      operationName: workbenchOperationName(path),
       wasConfirmed: () => confirmed,
     );
-  }
-
-  /// 收藏写入可能已在服务端完成而回执丢失。先撤销旧确认，失败后只补读一次，
-  /// 不重发写入，也不把用户的“收藏”改成“取消收藏”。补读不改变当前页面订阅。
-  Future<bool> _writeFavorite(
-    CompanionSession session,
-    String path, {
-    required Map<String, String> query,
-    DataMap? body,
-  }) async {
-    if (!favoritesConfirmed || _favoriteWriting) {
-      throw StateError('收藏状态尚未确认，请刷新后再操作。');
-    }
-    final epoch = _epoch;
-    final identity = _profileWriteGeneration;
-    final gameSession = snapshot['automationSessionId'];
-    final generation = ++_favoritesGeneration;
-    _favoritesConfirmed = false;
-    _favoriteWriting = true;
-    _changed();
-    bool current() =>
-        !_disposed &&
-        connected &&
-        epoch == _epoch &&
-        identical(session, _session) &&
-        identity == _profileWriteGeneration &&
-        gameSession == snapshot['automationSessionId'] &&
-        generation == _favoritesGeneration;
-    try {
-      final result = await session.api.write(
-        path,
-        query: query,
-        body: body,
-        authorityRevision: session.state.authority?.authorityRevision,
-      );
-      if (!current()) return false;
-      _acceptFavorites(object(result['favorites']));
-      return true;
-    } catch (_) {
-      if (!current()) return false;
-      try {
-        final latest = await session.api.read('/favorites');
-        if (current()) {
-          requireOperationSuccess(latest);
-          _acceptFavorites(latest);
-        }
-      } catch (_) {
-        // 继续保持未知；保留最初写入错误，不用补读失败掩盖可能已执行的写入。
-      }
-      if (!current()) return false;
-      rethrow;
-    } finally {
-      _favoriteWriting = false;
-      _changed();
-    }
   }
 
   @override
@@ -1383,6 +1155,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     if (_disposed) return;
     final generation = ++_recommendationGeneration, epoch = _epoch;
@@ -1402,6 +1175,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
                 customerId!,
                 foodTag: foodTag,
                 beverageTag: beverageTag,
+                includeDisplayPlans: includeDisplayPlans,
               ),
       );
     } catch (cause) {
@@ -1591,10 +1365,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   }
 
   @override
-  Future<void> openReleasePage(String url) => _guard(() async {
-    if (!await platform.openExternalUrl(url)) throw StateError('无法打开发布页。');
-  }, operationName: '打开版本发布页');
-  @override
   Future<void> updateLocal(DataMap changes) {
     if (_disposed) return Future.value();
     // 地址和设备名只能通过连接队列一起保存，不能由通用外观偏好入口旁路修改。
@@ -1645,6 +1415,9 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       if (patch.keys.any(
             (key) =>
                 gameFocusContentPreferences.containsValue(key) ||
+                serviceGroupLevels.any(
+                  (level) => key == PlanDisplayScope.focus.preferenceKey(level),
+                ) ||
                 key == 'themeMode' ||
                 key == 'darkMode',
           ) &&
@@ -2081,7 +1854,6 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     _epoch++;
     WidgetsBinding.instance.removeObserver(this);
     _resourceTimer?.cancel();
-    _updateTimer?.cancel();
     _gameMedia.removeListener(_changed);
     _gameMedia.dispose();
     unawaited(_states?.cancel());

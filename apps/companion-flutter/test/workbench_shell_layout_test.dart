@@ -25,6 +25,7 @@ class _QueryModel extends FixtureModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     queryCount++;
     pageResult = {

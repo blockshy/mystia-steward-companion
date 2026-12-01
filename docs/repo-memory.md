@@ -6,7 +6,7 @@
 
 ## 项目定位
 
-- `mystia-steward-companion` 由纯 C# 业务类库、BepInEx IL2CPP 游戏适配层、Flutter/Forui 伴随窗口和独立 Rust 更新程序组成。
+- `mystia-steward-companion` 由纯 C# 业务类库、BepInEx IL2CPP 游戏适配层、Flutter/Forui 伴随窗口及独立计算进程组成。
 - Mod 在游戏电脑上读取运行时状态并提供本地 API；伴随窗口可以同机运行，也可以作为局域网内的另一台 Windows/Android 设备连接。
 - 伴随窗口承担配置和操作；可选游戏内专注面板只读镜像订单制作信息，内容与外观仍从伴随窗口设置。游戏内不提供备用 IMGUI 或嵌入式操作菜单。
 - 当前产品版本、支持平台和用户操作以两份用户 README 与内置帮助为准；本文不保存发布版本快照。
@@ -20,7 +20,7 @@
 | `apps/companion-flutter/` | Flutter 页面、结果展示、用户意图与应用组合根 |
 | `modules/companion-contracts/`、`modules/companion-business/` | 业务协议、推荐规则、订单与唯一自动化编排，不依赖 Unity/BepInEx |
 | `packages/companion_protocol/`、`packages/companion_client/` | 规范 DTO、Dart IO HTTP、连接/配置/租约状态机 |
-| `packages/companion_platform/`、`native/updater/` | Pigeon、Windows/Android 系统能力与独立更新程序 |
+| `packages/companion_platform/` | Pigeon、Windows/Android 系统能力 |
 | `mods/bepinex/src/` | 运行时 Provider、计算宿主、本地 API、游戏副作用与 UI 适配 |
 | `mods/bepinex/References/` | 由 lock 精确校验、但不提交真实 DLL 的构建引用目录 |
 | `tests/` | C# 差分/宿主、真实隔离 HTTP、Dart、原生控制与安装回滚测试 |
@@ -44,11 +44,11 @@
 | 设备配置 | 设备注册表中只有一个主设备；主设备 profile 是生效配置，非主设备可显式同步；历史配置迁移与当前在线协议校验分开 | [本地 API](local-api.md) |
 | 任务 | tracked 与 available 是两条只读业务链，不用存档 bool 或副作用查询补全状态 | [任务系统](missions.md) |
 | 特殊经营 | 游戏原生规则与 Mod 执行策略分开记录，未验证事实不能进入自动化 | [游戏规则](special-business-scenes-notes.md) / [Mod 实现](special-business-implementation.md) |
-| 收藏与自定义料理 | 收藏与自定义配方分开保存；自定义配方的料理模式和稀客模式仅有一个生效，切换保留另一模式内容 | [推荐引擎](recommendation-engine.md) |
+| 自定义料理 | 自定义配方的料理模式和稀客模式仅有一个生效，切换保留另一模式内容 | [推荐引擎](recommendation-engine.md) |
 | 图像资源 | 游戏图片在运行时提取，不随客户端发布；启动证据与完整缓存有效时直接复用，可在数据页手动重新读取 | [运行时图像资源](game-media.md) |
 | 连接管理 | 启动参数管理的连接只读；主设备可在本机管理 LAN 网卡和 Token，保存确认后续接；凭据不进入普通配置或日志 | [本地 API](local-api.md) |
 | 诊断 | 操作历史记录具体动作与结果；诊断包只从受管目录列举并按精确版本身份删除 | [日志与诊断](observability.md) |
-| 更新 | catalog 提供累计说明，manifest 是安装权威；说明失败不能阻断有效包的检查和安装 | [更新系统](update-system.md) |
+| 手动更新 | 玩家替换整套程序并保留配置、存档及便携客户端资料 | [手动更新与数据保留](update-system.md) |
 | 发布 | 稳定版只从 `main` 手动 Actions 发布，经过两道审批和 create-only immutable 事务 | [发布流程](local-release.md) |
 
 ## 设计底线

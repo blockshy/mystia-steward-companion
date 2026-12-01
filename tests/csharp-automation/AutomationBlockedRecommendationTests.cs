@@ -37,8 +37,8 @@ internal static class AutomationBlockedRecommendationTests
         var favoriteRow = J.Objects(J.Obj(favoriteInput["recommendations"])["recommendations"]).Single();
         favoriteRow["blockedDiagnostic"] = J.Object(("message", "不应覆盖收藏限定的旧诊断"));
         var favoriteResult = new AutomationCoordinator().Advance(favoriteInput, 1500);
-        check(J.Arr(favoriteResult["commands"]).Count == 0 && J.Obj(favoriteResult["states"]).All(pair =>
-            !J.Str(J.Obj(pair.Value)["detailMessage"]).Contains("旧诊断")), "已有主方案但收藏不符时不使用空方案诊断、不绕过收藏");
+        check(J.Arr(favoriteResult["commands"]).Count == 1 && J.Obj(favoriteResult["states"]).All(pair =>
+            !J.Str(J.Obj(pair.Value)["detailMessage"]).Contains("旧诊断")), "已有主方案时不使用空方案诊断，旧字段不阻止合法操作");
         var stale = createInput(); J.Obj(stale["recommendations"])["isCurrent"] = false;
         check(J.Arr(new AutomationCoordinator().Advance(stale, 1500)["commands"]).Count == 0,
             "新增说明字段不改变过期推荐停止自动化的门禁");

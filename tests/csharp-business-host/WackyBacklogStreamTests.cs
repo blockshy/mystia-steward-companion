@@ -336,7 +336,7 @@ namespace MystiaStewardCompanion.LocalApi
             // 此时后台循环尚未启动，也没有原生动作许可，仅计算三十二份不同订单的完整展示。
             var snapshot = J.Object(("nightBusiness", J.Object(("orders", orders))),
                 ("normalBusiness", J.Object(("orders", new JsonArray()))), ("recommendationState", runtime));
-            var completed = BusinessWorker.EvaluateOrdersAsync(new(data.ToJsonString(), preferences.ToJsonString(), "{}", "{}"),
+            var completed = BusinessWorker.EvaluateOrdersAsync(new(data.ToJsonString(), preferences.ToJsonString(), "{}"),
                 snapshot.ToJsonString(), "[]", 1).GetAwaiter().GetResult();
             ObserveWorkerDiagnostics(completed);
             return J.Arr(JsonNode.Parse(completed.SummaryJson.Span)?["recommendations"]).Count;

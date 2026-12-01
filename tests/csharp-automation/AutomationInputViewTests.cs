@@ -196,7 +196,7 @@ internal static class AutomationInputViewTests
         var recommendations = J.Obj(input["recommendations"]);
         var targets = J.Obj(input["normalExecutionTargets"]);
         return AutomationInputView.FromFrozenComponents(J.Obj(input["snapshot"]), J.Obj(input["preferences"]),
-            J.Obj(input["data"]), J.Obj(input["favorites"]), J.Obj(input["authority"]),
+            J.Obj(input["data"]), J.Obj(input["authority"]),
             new(recommendations["recommendations"] as JsonArray, J.Bool(recommendations["isCurrent"]),
                 J.Bool(recommendations["pending"]), J.Str(recommendations["error"])),
             new(targets["targets"] as JsonArray, J.Bool(targets["isCurrent"]), J.Bool(targets["pending"]), J.Str(targets["error"])));

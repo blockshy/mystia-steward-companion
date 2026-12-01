@@ -3,13 +3,13 @@ using System.Text.Json.Nodes;
 namespace MystiaStewardCompanion.Contracts;
 
 /// <summary>
-/// Flutter 产品客户端协议。版本 2 的人工意图必须携带进程会话和经营代次，
+/// Flutter 产品客户端协议。版本 3 移除了收藏与程序更新入口；人工意图继续携带进程会话和经营代次，
 /// 防止持久化权限修订未变、但进程内事件序号重用时确认了另一场经营的安全屏障。
 /// 本协议不携带执行步骤；游戏行为仍由宿主和业务编排器决定。
 /// </summary>
 public static class ClientProtocol
 {
-    public const int Version = 2;
+    public const int Version = 3;
 
     /// <summary>
     /// 校验人工意图的不可变来源。空会话、非 Active、旧代次或旧协议全部拒绝，

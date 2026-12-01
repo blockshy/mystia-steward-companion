@@ -44,6 +44,7 @@ foreach(var beverage in catalog.Beverages)
     Check(pair.Order.Reads.GetValueOrDefault("RequestFood")==0&&pair.Order.Reads.GetValueOrDefault("RequestBeverage")==0,"稳定普客仍读取原生静态点单");
 }
 VerifyDynamicAndInvalidation();
+VerifyNormalFreeOrder();
 var foodTags=catalog.FoodTagIdMap.Keys.Select(int.Parse).ToArray();
 var beverageTags=catalog.BeverageTagIdMap.Keys.Select(int.Parse).ToArray();
 var rareCurrent=new CurrentRareProjectionProbe(repository);var rareBaseline=new BaselineRareProjectionProbe(repository);
@@ -115,6 +116,25 @@ NormalBusinessContext ReadBaseline(DataRepository repo)
     return (NormalBusinessContext)method.Invoke(service,method.GetParameters().Length==0?null:new object[]{true})!;
 }
 void MustReject(Action action,string label){try{action();}catch(InvalidOperationException){checks++;return;}throw new InvalidOperationException("未拒绝："+label);}
+
+/// <summary>免单属订单，不属桌或控制器；同一真实捕获对象上的 getter 变化也不能被静态菜酒缓存遮蔽。</summary>
+void VerifyNormalFreeOrder()
+{
+    var sample = CreateNormal(catalog.Recipes[0].Id, catalog.Beverages[0].Id, catalog.NormalCustomers[0].Id, false, 900003);
+    NormalOrderRuntimeCapture.Orders = new() { sample.Capture };
+    NormalOrderRuntimeCapture.ChangeVersion++;
+    sample.Controller.Set("FreeOrder", true);
+    Check(ReadCurrent(repository).Orders.Single().IsFreeOrder == null, "缺原生订单证据时借用了控制器或默认值");
+    foreach (var free in new[] { false, true, false })
+    {
+        sample.Order.Set("FreeOrder", free);
+        var actual = ReadCurrent(repository).Orders.Single();
+        Check(actual.IsFreeOrder == free && actual.WillPayMoney == true && actual.CanAutomate,
+            "免单标记未独立于客人付款能力和自动化许可读取");
+    }
+    sample.Order.Set("FreeOrder", "false");
+    Check(ReadCurrent(repository).Orders.Single().IsFreeOrder == null, "非原生布尔值被当作收费凭据");
+}
 
 void VerifyDynamicAndInvalidation()
 {

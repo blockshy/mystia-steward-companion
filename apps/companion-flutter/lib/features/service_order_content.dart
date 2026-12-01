@@ -9,8 +9,8 @@ import '../ui/semantic_tag.dart';
 import '../ui/steward_opacity.dart';
 import '../ui/steward_style.dart';
 import 'service_menu_adapter.dart';
+import 'service_grouped_plans.dart';
 import 'service_plan_placeholder.dart';
-import 'service_favorites.dart';
 
 /// 订单标题与短进度共用一行。长名称和受限说明保留完整提示与语义，视觉上省略，
 /// 不因新增“待评价”等状态使右列换行，从而推动下方整份料理配方。
@@ -268,7 +268,7 @@ class ServiceOrderSummary extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final order = object(item['order']);
-    final plans = records(item['executionPlans']);
+    final primary = object(values(item['executionPlans']).firstOrNull);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -313,13 +313,20 @@ class ServiceOrderSummary extends StatelessWidget {
                 const Text('执行方案', style: StewardText.caption),
               if (item['presentationIssue'] is String)
                 Text(label(item['presentationIssue']))
-              else if (rare && plans.isNotEmpty)
-                ServicePlanContent(model, plans.first, favoriteItem: item)
+              else if (hasServiceGroups(item))
+                ServiceGroupedPlans(
+                  model,
+                  item,
+                  scope: rare ? PlanDisplayScope.rare : PlanDisplayScope.normal,
+                )
+              else if (rare && primary.isNotEmpty)
+                ServicePlanContent(model, primary)
               else if (rare)
                 const _Tags([OrderTag('暂无可执行主方案', kind: OrderTagKind.warning)])
               else
                 ServiceNormalPlanContent(model, item),
-              if (rare) ServiceBudget(item['budget']),
+              if (rare && !hasServiceGroups(item))
+                ServiceBudget(item['budget']),
             ],
           ),
         ),
@@ -374,27 +381,33 @@ class ServiceOrderStatus extends StatelessWidget {
     required this.rare,
     this.details = false,
     this.leading = const [],
+    this.includeOrderFacts = true,
     super.key,
   });
   final DataMap item;
   final bool rare;
   final bool details;
   final List<Widget> leading;
+
+  /// 双栏右侧保留阻断或剩余单数，已在左侧显示的点单与短状态不再复述。
+  final bool includeOrderFacts;
   @override
   Widget build(BuildContext context) {
     final order = object(item['order']);
     final block = order[rare ? 'automationBlockReason' : 'actionBlockReason'];
     final tags = <Widget>[
       ...leading,
-      if (label(order['specialBusinessRoleLabel'], '').isNotEmpty)
-        OrderTag(
-          label(order['specialBusinessRoleLabel']),
-          kind: OrderTagKind.request,
-        ),
-      if (order['isFreeOrder'] == true)
-        const OrderTag('免费订单', kind: OrderTagKind.success),
-      if (item['hasExecutionOverride'] == true)
-        const OrderTag('含替换或加料方案', kind: OrderTagKind.request),
+      if (includeOrderFacts) ...[
+        if (label(order['specialBusinessRoleLabel'], '').isNotEmpty)
+          OrderTag(
+            label(order['specialBusinessRoleLabel']),
+            kind: OrderTagKind.request,
+          ),
+        if (order['isFreeOrder'] == true)
+          const OrderTag('免费订单', kind: OrderTagKind.success),
+        if (item['hasExecutionOverride'] == true)
+          const OrderTag('含替换或加料方案', kind: OrderTagKind.request),
+      ],
     ];
     final showBlock =
         details &&
@@ -405,7 +418,7 @@ class ServiceOrderStatus extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _Tags(tags),
+        if (tags.isNotEmpty) MenuInfoGroup('点单', tags),
         if (showBlock)
           Padding(
             padding: const EdgeInsets.only(top: 5),
@@ -423,16 +436,15 @@ class ServicePlanContent extends StatelessWidget {
     this.plan, {
     this.details = false,
     this.showBasics = true,
-    this.favoriteItem,
+    this.showBudget = true,
     super.key,
   });
   final WorkbenchModel model;
   final DataMap plan;
   final bool details;
   final bool showBasics;
+  final bool showBudget;
 
-  /// 整笔经营行提供服务端规范化的 customer 与原点单标签，不能从配方名称反查收藏范围。
-  final DataMap? favoriteItem;
   @override
   Widget build(BuildContext context) {
     final food = object(plan['food']);
@@ -442,17 +454,21 @@ class ServicePlanContent extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 每个实体的完整标签紧跟自己的名称／主体。主方案外层已有基础资料时，
-        // 详情仅重复用于定位的名称，避免把料理标签和酒水标签混成一串无归属的行。
-        if (showBasics) MenuItemContent(foodView),
+        // 首行绑定这一份执行方案的菜、厨具与酒，材料只列一次；库存和标签另保留原实体归属。
+        if (showBasics) ...[
+          ServicePlanBlock(
+            food: foodView,
+            drink: beverageView,
+            estimatedPrice: plan['estimatedPrice'],
+            recipes: [(base: foodView.ingredients, extras: foodView.extras)],
+          ),
+          MenuItemContent(foodView, showName: false, showRecipe: false),
+        ],
         if (details) MenuItemDetails(foodView, showName: !showBasics),
-        // 外层摘要、详情和备选复用同一条分隔线，明确区分成对的料理与酒水；
-        // 两者仍取同一个plan，不借展示分组重新挑选或拼接独立候选。
         const MenuItemDivider(),
-        if (showBasics) MenuItemContent(beverageView),
+        if (showBasics)
+          MenuItemContent(beverageView, showName: false, showRecipe: false),
         if (details) MenuItemDetails(beverageView, showName: !showBasics),
-        if (favoriteItem != null)
-          ServiceFavoriteActions(model, favoriteItem!, plan),
         if (details) ...[
           _Tags([
             if (food['customRecipe'] == true)
@@ -477,11 +493,7 @@ class ServicePlanContent extends StatelessWidget {
                     : OrderTagKind.warning,
               ),
           ]),
-          if (plan['estimatedPrice'] != null)
-            MenuInfoGroup('方案', [
-              MenuMetric('标价', label(plan['estimatedPrice'])),
-            ]),
-          ServiceBudget(plan['budget']),
+          if (showBudget) ServiceBudget(plan['budget']),
           if (values(plan['reasons']).isNotEmpty)
             // reasons 是方案解释，不是菜品标签；保留原句与顺序，以说明段落展示。
             MenuInfoGroup('理由', [
@@ -517,11 +529,21 @@ class ServiceNormalPlanContent extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (showBasics) MenuItemContent(foodView),
+        // 首行绑定这一份执行方案的菜、厨具与酒，材料只列一次；库存和标签另保留原实体归属。
+        if (showBasics) ...[
+          ServicePlanBlock(
+            food: foodView,
+            drink: beverageView,
+            estimatedPrice: serviceNormalPairPrice(item, model),
+            overBudget: item['overBudget'],
+            recipes: [(base: foodView.ingredients, extras: foodView.extras)],
+          ),
+          MenuItemContent(foodView, showName: false, showRecipe: false),
+        ],
         if (details) MenuItemDetails(foodView, showName: !showBasics),
-        // 普客与稀客采用同一实体边界，保持订单方案的阅读结构一致。
         const MenuItemDivider(),
-        if (showBasics) MenuItemContent(beverageView),
+        if (showBasics)
+          MenuItemContent(beverageView, showName: false, showRecipe: false),
         if (details) MenuItemDetails(beverageView, showName: !showBasics),
         if (details) ...[
           if (label(item['executionReason'], '').isNotEmpty)

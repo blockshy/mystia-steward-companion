@@ -205,7 +205,7 @@ void main() {
     expect(find.text('正在读取自定义配方…'), findsOneWidget);
     expect(find.text('正在读取配方模式…'), findsNothing);
     expect(find.text('等待自定义配方数据'), findsNothing);
-    await tester.tap(find.text('收藏').first);
+    await tester.tap(find.text('普客').first);
     await tester.pumpAndSettle();
     expect(find.text('正在读取自定义配方…'), findsNothing);
     model.resources['/custom-recipes'] = saved;

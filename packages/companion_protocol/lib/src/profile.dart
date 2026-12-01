@@ -1,6 +1,6 @@
 import 'json.dart';
 
-/// 共享配置 schema 10 的字段集合。低耐心自动启用与调度名单共用修订、持久化及同步，
+/// 共享配置 schema 11 的字段集合。低耐心自动启用与调度名单共用修订、持久化及同步，
 /// 默认为关闭；普客、稀客分别保存独立辅助开关及 1–3 色调色板，
 /// 每种颜色对应一笔辅助订单，不再保存可与颜色数量冲突的独立订单上限。
 /// 模块总开关随配置保存，实际写入仍受主设备、
@@ -9,7 +9,7 @@ class CompanionProfile {
   CompanionProfile(JsonMap value) : json = jsonMap(value) {
     final expected = {...booleanFields, ...integerRanges.keys, ...otherFields};
     if (json.length != expected.length || !expected.containsAll(json.keys)) {
-      throw const FormatException('共享配置字段与 schema 10 不一致。');
+      throw const FormatException('共享配置字段与 schema 11 不一致。');
     }
     for (final key in booleanFields) {
       jsonBool(json, key);
@@ -51,7 +51,14 @@ class CompanionProfile {
     }
   }
   final JsonMap json;
-  static const schemaVersion = 10;
+  static const schemaVersion = 11;
+  // 磁盘旧格式必须先校验这四个旧值，迁移时统一移除，避免辅助设备回写旧字段。
+  static const legacyFavoriteFields = <String>[
+    'autoPrepRecipeFavoritesOnly',
+    'autoPrepBeverageFavoritesOnly',
+    'pinFavoriteRecipeEnabled',
+    'pinFavoriteBeverageEnabled',
+  ];
   static const booleanFields = <String>[
     'automationEnabled',
     'gameUiEnabled',
@@ -69,13 +76,9 @@ class CompanionProfile {
     'autoPrepTakeBeverage',
     'autoPrepStartCooking',
     'autoPrepCollectCooking',
-    'autoPrepRecipeFavoritesOnly',
-    'autoPrepBeverageFavoritesOnly',
     'autoPrepStopOnError',
     'filterMissingCookers',
     'missionRecipePriorityEnabled',
-    'pinFavoriteRecipeEnabled',
-    'pinFavoriteBeverageEnabled',
     'rareGameUiPinningEnabled',
     'normalGameUiPinningEnabled',
     'rareRecipeVariantEnabled',
@@ -128,11 +131,13 @@ class CompanionProfile {
         version != 6 &&
         version != 7 &&
         version != 8 &&
-        version != 9) {
+        version != 9 &&
+        version != 10) {
       throw const FormatException('不支持的历史共享配置版本。');
     }
     final legacyVersion = (version as int?) ?? 1;
     final legacyFields = {
+      ...legacyFavoriteFields,
       ...booleanFields,
       ...integerRanges.keys,
       ...otherFields,
@@ -141,7 +146,8 @@ class CompanionProfile {
       if (legacyVersion < 5) 'normalTargetHighlightColor',
       if (legacyVersion == 5 || legacyVersion == 6)
         ...legacyHighlightCountFields,
-    }..removeAll(autoResumeDefaults.keys);
+    };
+    if (legacyVersion < 10) legacyFields.removeAll(autoResumeDefaults.keys);
     if (legacyVersion < 9) legacyFields.removeAll(gameUiKindFields);
     if (legacyVersion < 5) {
       legacyFields.removeAll(newSchemaFields);
@@ -154,6 +160,12 @@ class CompanionProfile {
         !legacyFields.containsAll(value.keys)) {
       throw FormatException('历史共享配置字段与 schema $legacyVersion 不一致。');
     }
+    for (final key in legacyFavoriteFields) {
+      jsonBool(value, key);
+    }
+    value = Map.of(value)
+      ..removeWhere((key, _) => legacyFavoriteFields.contains(key));
+    if (legacyVersion == 10) return CompanionProfile(value);
     // 旧版本只有全局开关及具体分项；新增分类总开关默认开启，确保升级不会
     // 关闭原本生效的辅助。全局关闭、分项关闭和自定义颜色均保持原值。
     final kindDefaults = <String, Object?>{

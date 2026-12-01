@@ -8,7 +8,7 @@ using static MystiaStewardCompanion.Business.Domain.Recommendation.Recommendatio
 namespace MystiaStewardCompanion.Business.Domain.Orders;
 
 /// <summary>
-/// 订单推荐的纯业务入口。快照、目录、收藏、自定义配方和设置构成完整输入；输出同时包含主执行方案、
+/// 订单推荐的纯业务入口。快照、目录、自定义配方和设置构成完整输入；输出同时包含主执行方案、
 /// 展示行、阻断诊断和普通订单目标，保证展示与自动化不各自重新选优。缓存由宿主按完整输入签名维护。
 /// </summary>
 public static partial class OrderRecommendationService
@@ -30,7 +30,7 @@ public static partial class OrderRecommendationService
             if (!includeDetails && !needsTarget) continue;
             // 详情与自动化消费同一次纯选择，不能在缓存满载或拒绝存储大条目时各冷算一遍。
             // 已评价订单仍可生成详情，但不生成执行目标；两种输出的旧开关语义保持不变。
-            var selection = NormalTargetSelector.SelectOrder(payload, order, cache);
+            var selection = NormalTargetSelector.SelectOrder(payload, order, cache, includeDetails);
             if (includeDetails) details.Add(BuildNormalDetailFromSelection(payload, order, selection));
             if (needsTarget) targets.Add(Object(("orderKey", OrderIdentityAndSorting.NormalKey(order)),
                 ("target", selection["target"]), ("message", selection["message"])));
@@ -61,12 +61,12 @@ public static partial class OrderRecommendationService
         var candidateContext = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, preferences, data);
         var rejected = Bool(Obj(special)["active"]) && Bool(Obj(special)["challengeTypeAvailable"]) && Str(Obj(special)["challengeType"]) == SpecialBusinessRules.WackyChallenge ? Strings(payload["specialBusinessRejectedRecipeKeys"]).ToHashSet(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal);
         var automation = Str(payload["usage"]) == "automation"; var rowLimit = automation ? 4 : 20; var planLimit = automation ? 32 : 80;
-        var favorites = Obj(payload["favorites"]); var custom = Obj(payload["customRecipes"]);
+        var custom = Obj(payload["customRecipes"]);
         // 纯投影键只保存下方计算闭包真正读取的组件，而不是原始快照参数袋。物理厨具的忙闲、
         // 指针、网格位置以及特殊经营观察时间属于当前执行事实：它们仍使宿主帧失效并重新验证
         // 动作许可，但在候选资源集合/业务规则不变时，不能迫使每桌重新进行相同的组合搜索。
         // candidateContext 已完整投影目录可用性、库存、流行标签、排除、厨具限制和预算策略；
-        // 每单的 customer/demand/rule/sort/policy/planning 与精确预算仍在下方单独加入缓存键。
+        // 每单的 customer/demand/rule/sort/planning 与精确预算仍在下方单独加入缓存键。
         // 无方案诊断另读取真实摆放/可用/锁定厨具名称，不能只保留 context 中的筛选名称集合。
         var signatureContext = Obj(Clone(candidateContext));
         NormalizeProjectionIngredientPressure(signatureContext);
@@ -93,14 +93,13 @@ public static partial class OrderRecommendationService
             var budget = BudgetContext(order, activeGuests);
             var rule = SpecialBusinessRules.BuildOrderRule(special, Str(order["specialBusinessRole"])); var target = Str(Obj(rule["foodTarget"])["enforcement"]) == "none" ? null : rule["foodTarget"];
             var demand = NormalTargetSelector.Demand(customer, foodTag, beverageTag, target);
-            var sort = BuildSortContext(RuntimeRecommendationSupport.BuildRecommendationPlanSortContext(favorites, (int)Num(customer["id"]), foodTag, beverageTag, preferences), special, rule, order, foodTag, beverageTag, Bool(preferences["missionRecipePriorityEnabled"]));
-            var policy = PrimaryExecutionPlans.BuildPrimaryExecutionPlanPolicy(preferences, Bool(order["automationAllowed"], true));
+            var sort = BuildSortContext(special, rule, order, foodTag, beverageTag, Bool(preferences["missionRecipePriorityEnabled"]));
             var planning = Bool(rule["preferKoishiDamage"])
                 ? Object(("remainingBudget", Obj(budget)["remainingBudget"] ?? order["fund"]), ("remainingScore", KoishiEvaluation.RemainingScore(special)),
                     ("remainingOrderCount", order["remainingOrderCount"]), ("levelToDamage", Obj(special)["wackyKoishiLevelToDamage"]))
                 : null;
             var semanticInput = Object(("customer", customer), ("demand", demand), ("rule", rule),
-                ("sort", sort), ("policy", policy), ("planning", planning));
+                ("sort", sort), ("planning", planning));
             var projection = cache.Recommendation(sharedSignature, semanticInput, budget, () =>
             {
             // 已确认的特殊任务目标必须保留其成品语义，不能因没有普通配方而默默改送其他料理。
@@ -120,15 +119,15 @@ public static partial class OrderRecommendationService
             beverages = beverages.Where(b => Str(rule["blockingReason"]).Length == 0 && ((!Bool(rule["requiresBaseOrderMatch"]) && !Bool(rule["requiresHighEvaluation"])) || Bool(b["meetsRequiredBeverage"]))).ToArray();
             var context = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, preferences, data, Object(("budget", budget)));
             var planContext = Obj(Clone(context)); if (Bool(rule["preferKoishiDamage"])) planContext["budgetPolicy"] = "warn";
-            var mission = MissionPair(foods, beverages, planContext["budget"], Str(planContext["budgetPolicy"]), sort, policy);
+            var mission = MissionPair(foods, beverages, planContext["budget"], Str(planContext["budgetPolicy"]), sort);
             var executionFoods = ExecutionCandidates(foods, beverages, true, planContext["budget"], Str(planContext["budgetPolicy"]), sort, mission?.Food);
             var executionBeverages = ExecutionCandidates(beverages, foods, false, planContext["budget"], Str(planContext["budgetPolicy"]), sort, mission?.Beverage);
             // 输入候选直接借用，不再为了参数袋复制一次两侧目录。轻量搜索保留完整范围、
-            // 特殊规则及任务/收藏首项查找，只给最终展示的 32/80 项建立完整 JSON。
+            // 特殊规则及任务首项查找，只给最终展示的 32/80 项建立完整 JSON。
             var planOptions = Object(("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag),
                 ("context", planContext), ("specialFoodTarget", target), ("sortProfile", preferences["recommendationSortProfile"]), ("sortContext", sort));
             var selected = RecommendationEngine.SelectRareOrderPlanValues(planOptions, executionFoods, executionBeverages,
-                planLimit, rule, policy, p => SafePlanValue(p, rule), planning, materializeFood: materializeFood);
+                planLimit, rule, true, p => SafePlanValue(p, rule), planning, materializeFood: materializeFood);
             var execution = selected.Plans.Select(p => AddReasons(p.Materialize(), rule, sort, planning)).ToArray();
             JsonObject[] raw = System.Array.Empty<JsonObject>(), safe = System.Array.Empty<JsonObject>();
             if (execution.Length == 0)
@@ -161,10 +160,14 @@ public static partial class OrderRecommendationService
             // 料理/酒水行与诊断均由本次调用新建且尚无父节点，可直接移交给最终投影。
             // customer、budget以及完整方案仍来自只读输入或raw树，必须显式复制，不能移动其父级。
             // 使用普通JsonObject组装独占的新节点，避免通用Object为这些新数组再深复制一遍。
+            AnnotateDisplayBudget(selected.Display, planContext["budget"]?["remainingBudget"],
+                Bool(planContext["budget"]?["willPayMoney"], true) && Str(planContext["budgetPolicy"]) != "ignore");
             return new JsonObject
             {
                 ["customer"] = Clone(customer),
                 ["executionPlans"] = new JsonArray(execution.Take(planLimit).Cast<JsonNode?>().ToArray()),
+                ["displayGroups"] = selected.Display?.Groups ?? new JsonArray(),
+                ["displayPlans"] = selected.Display?.Plans ?? new JsonArray(),
                 ["budget"] = Clone(primary?["budget"] ?? safe.FirstOrDefault(p => p["budget"] != null)?["budget"]),
                 ["blockedMessages"] = Array(Unique(messages)),
                 ["blockedDiagnostic"] = diagnostic,
@@ -177,6 +180,25 @@ public static partial class OrderRecommendationService
         }
         return result;
     }
+
+    /// <summary>
+    /// 只为已发布的真实菜酒搭配补充超额提示。合价沿用该组合已有的估价；免费、不付款、
+    /// 预算未知或忽略预算时不标超额。该展示步骤不参与执行方案的筛选、排序或预算扣减。
+    /// </summary>
+    private static void AnnotateDisplayBudget(OrderDisplayResult? display, JsonNode? funds, bool compare)
+    {
+        if (!compare || display == null || KoishiEvaluation.NonNegativeInt(funds) is not double remaining) return;
+        var legacyPairs = Objects(display.Groups).SelectMany(dish => Objects(dish["variants"]))
+            .SelectMany(method => Objects(method["beverages"]));
+        foreach (var pair in legacyPairs.Concat(Objects(display.Plans)))
+        {
+            if (NullableNumber(pair["estimatedPrice"]) is double price && DisplayOverBudget(price, remaining) is double excess)
+                pair["overBudget"] = excess;
+        }
+    }
+
+    /// <summary>所有套餐共用同一预算边界。已知标价正好等于这桌余额时不产生超额提示。</summary>
+    private static double? DisplayOverBudget(double price, double remaining) => price > remaining ? price - remaining : null;
 
     /// <summary>
     /// 仅在纯推荐/目标投影的私有缓存键中合并资源压力等价的数量，不修改真实输入或返回库存。
@@ -215,8 +237,9 @@ public static partial class OrderRecommendationService
         if (remaining == null && guest?["willPayMoney"] == null && order["willPayMoney"] == null) return null;
         return Object(("remainingBudget", remaining), ("source", guest == null ? "unknown" : "runtime-active-guest"), ("willPayMoney", guest?["willPayMoney"] ?? order["willPayMoney"]));
     }
-    private static JsonObject BuildSortContext(JsonObject basis, JsonNode? special, JsonObject rule, JsonObject order, string food, string beverage, bool missionEnabled)
+    private static JsonObject BuildSortContext(JsonNode? special, JsonObject rule, JsonObject order, string food, string beverage, bool missionEnabled)
     {
+        var basis = new JsonObject();
         var s = Obj(special); var target = Obj(rule["foodTarget"]); var foodTags = Strings(target["tags"]); var beverageTags = SpecialBusinessRules.NormalizeTags(s["beverageTargetTags"]); var mode = Str(rule["yuyukoProgressEvaluationMode"]);
         if (Bool(rule["koishiShieldRule"])) basis["specialKoishiShieldRule"] = true;
         if (Bool(s["active"]) && (foodTags.Length > 0 || beverageTags.Length > 0 || Bool(rule["preferHighFoodLevel"]) || Bool(rule["preferHighBeverageLevel"]) || Bool(rule["preferKoishiDamage"]) || Bool(rule["preferYuyukoPositiveSpell"]) || mode != "none"))

@@ -35,6 +35,7 @@ try
     VerifySameActivationOutputClosure();
     VerifyExactOutputClosureGate();
     VerifyFinalOutputReceiptAndRetainedIdentity();
+    VerifyUnsubmittedSelectionClose();
     VerifyPanelCloseTransactions();
     VerifyMutationContextTransitions();
     VerifySyntheticSourceIdentityAndDelayedRows();
@@ -2178,6 +2179,55 @@ static void VerifyFinalOutputReceiptAndRetainedIdentity()
     RuntimeTargetRecipeVariantService.CompleteOutputClosureForTests(reusedState);
 }
 
+/// <summary>复现幽幽子实录中的「同一变体被选中两次、关面板、同场重开」。
+/// 正常关闭只撤销旧选择，迟到的关闭回执不能取消新事务，也不能导致库存重复写入。</summary>
+static void VerifyUnsubmittedSelectionClose()
+{
+    var runtime = Install(new FakeRecipe(0x7a10, 3017, new[] { 1 }, 4));
+    runtime.Inventory[1] = 4;
+    runtime.Inventory[3000] = 4;
+    var target = Set(131, Target(RuntimeUiTargetKind.Rare, 3017, new[] { 1, 3000 }, new[] { 3000 }, "pending-close"));
+    Publish(target);
+    True(RuntimeTargetRecipeVariantService.InjectForTests(runtime.Panel, target, 9), "未建立首轮变体");
+    var oldButton = new FakeButton(0x7a11);
+    var firstVariant = runtime.Created.Single();
+    Bind(runtime, firstVariant, oldButton);
+    for (var index = 0; index < 2; index++)
+    {
+        object selection = firstVariant;
+        True(RuntimeTargetRecipeVariantService.RouteRecipeSelectionForTests(runtime.Panel, ref selection, oldButton),
+            "原生选中变体行失败");
+    }
+    var close = RuntimeTargetRecipeVariantService.BeginPanelTeardownForTests(runtime.Panel);
+    runtime.NativeClosePanel();
+    RuntimeTargetRecipeVariantService.CompletePanelCloseForTests(close);
+    RuntimeTargetRecipeVariantService.CompletePanelCloseForTests(close);
+    Equal(1L, StatusCount("cancelled"), "仅选中后正常关闭须恰好撤销一次");
+    Equal(0, runtime.DebitCalls, "未提交就关闭的旧选择发生扣料");
+    Equal(0, runtime.AddRangeCalls, "旧选择错误写入加料");
+
+    runtime.ResetRecipeListToAuthoritative();
+    var nextTarget = Set(157, Target(RuntimeUiTargetKind.Rare, 3017, new[] { 1, 3000 }, new[] { 3000 }, "reopen"));
+    Publish(nextTarget);
+    True(RuntimeTargetRecipeVariantService.InjectForTests(runtime.Panel, nextTarget, 9), "同场重用面板被旧选择锁定");
+    var newButton = new FakeButton(0x7a12);
+    var newVariant = runtime.Created.Single();
+    Bind(runtime, newVariant, newButton);
+    object next = newVariant;
+    True(RuntimeTargetRecipeVariantService.RouteRecipeSelectionForTests(runtime.Panel, ref next, newButton),
+        "重开后无法重新选中变体");
+    RuntimeTargetRecipeVariantService.CompletePanelCloseForTests(close);
+    True(RuntimeTargetRecipeVariantService.BeginSubmitForTests(newButton, out var submit), "迟到旧回执阻止新提交");
+    True(submit.TransactionSequence > close.TransactionSequence, "重开后复用了旧选择的事务");
+    runtime.NativeImportBase(runtime.Authoritative.Single());
+    RuntimeTargetRecipeVariantService.ApplyExtrasForTests(runtime.Panel, out var visual);
+    RuntimeTargetRecipeVariantService.CompleteUpdateVisualForTests(visual);
+    RuntimeTargetRecipeVariantService.CompleteSubmitForTests(submit);
+    Equal(0L, StatusCount("uncertain"), "未提交的旧选择误锁了经营代次");
+    Equal(1, runtime.DebitCalls, "新事务须恰好扣料一次");
+    Equal(1, runtime.AddRangeCalls, "新事务须恰好添加一份加料");
+}
+
 static void VerifyPanelCloseTransactions()
 {
     foreach (var phase in new[] { "applied", "output-pending", "output-ready" })
@@ -3436,6 +3486,12 @@ static void VerifyUncertainMutationLatchAndNativeRows()
     object unrelatedObject = unrelated;
     True(RuntimeTargetRecipeVariantService.RouteRecipeSelectionForTests(
         runtime.Panel, ref unrelatedObject, new FakeButton(0x244)), "uncertain latch blocked an unrelated recipe");
+    // 与只选中后关面板相对照：原生扣料调用已经发生，异常打断了回读，不能在重开时再执行一次。
+    runtime.ResetRecipeListToAuthoritative();
+    False(RuntimeTargetRecipeVariantService.InjectForTests(runtime.Panel, target, 9),
+        "关面板后重新打开清除了已扣料但缺少回执的保护");
+    Equal(1, runtime.DebitCalls, "重开面板重复扣除了结果未知的材料");
+    Equal(0L, StatusCount("cancelled"), "无法确认的写入不应登记为安全撤销");
 }
 
 static void VerifyOutputMismatchAndPoolReuse()

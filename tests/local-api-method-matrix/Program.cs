@@ -6,7 +6,6 @@ var expectedGetRoutes = new HashSet<string>(StringComparer.Ordinal)
     "/business/status",
     "/custom-recipes",
     "/devices",
-    "/favorites",
     // 图片状态、清单与单张 PNG 都是已认证只读资源；重新提取只能使用下方 POST。
     "/game-media/image",
     "/game-media/manifest",
@@ -45,10 +44,6 @@ var expectedPostRoutes = new HashSet<string>(StringComparer.Ordinal)
     "/devices/rename",
     "/devices/sync",
     "/devices/sync-ack",
-    "/favorites/add-beverage",
-    "/favorites/add-recipe",
-    "/favorites/remove-beverage",
-    "/favorites/remove-recipe",
     "/game-media/reload",
     "/inventory/bulk-set",
     "/inventory/set",
@@ -62,10 +57,6 @@ var expectedPostRoutes = new HashSet<string>(StringComparer.Ordinal)
     "/rare-guests/invite",
     "/rare-guests/invite-all",
     "/ui/focus-overlay",
-    "/updates/check",
-    "/updates/download",
-    "/updates/install-on-exit",
-    "/updates/status",
 };
 
 try
@@ -200,16 +191,8 @@ try
 
     var disposeStart = RequireIndex(source, "public void Dispose()", 0);
     var stopAcceptingIndex = RequireIndex(source, "_clientHandlers.StopAccepting();", disposeStart);
-    var beginUpdateShutdownIndex = RequireIndex(source, "_updateService.BeginShutdown();", stopAcceptingIndex);
-    var waitForHandlersIndex = RequireIndex(source, "_clientHandlers.WaitForIdle(ClientHandlerStopTimeout)", beginUpdateShutdownIndex);
-    var disposeUpdateServiceIndex = RequireIndex(source, "_updateService.Dispose();", waitForHandlersIndex);
-    if (!(stopAcceptingIndex < beginUpdateShutdownIndex
-          && beginUpdateShutdownIndex < waitForHandlersIndex
-          && waitForHandlersIndex < disposeUpdateServiceIndex))
-    {
-        throw new InvalidOperationException(
-            "Local API shutdown must stop new clients, cancel update operations, wait for handlers, then release the update service.");
-    }
+    // 关闭监听后等待已接收的处理器退出，防止跨会话交错写入。
+    RequireIndex(source, "_clientHandlers.WaitForIdle(ClientHandlerStopTimeout)", stopAcceptingIndex);
 
     var handleStart = RequireIndex(source, "private void HandleClient(TcpClient client)", 0);
     var postBranchStart = RequireIndex(source, "if (isPost)", handleStart);
@@ -244,7 +227,7 @@ try
 
     var inviteAllRouteStart = RequireIndex(source, "case \"/rare-guests/invite-all\":", postSwitchStart);
     var inviteRouteStart = RequireIndex(source, "case \"/rare-guests/invite\":", inviteAllRouteStart);
-    var nextPostRouteStart = RequireIndex(source, "case \"/favorites/add-recipe\":", inviteRouteStart);
+    var nextPostRouteStart = RequireIndex(source, "case \"/custom-recipes/upsert\":", inviteRouteStart);
     AssertContains(
         source[inviteAllRouteStart..inviteRouteStart],
         "ReadRareGuestInvitationWriteExpectation(query)",

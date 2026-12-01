@@ -10,7 +10,6 @@ import '../ui/setting_control_row.dart';
 import 'help_browser.dart';
 import 'profile_controls.dart';
 import 'settings_management.dart';
-import 'update_content.dart';
 import 'device_name_editor.dart';
 import 'settings_storage.dart';
 
@@ -26,7 +25,7 @@ class SettingsPage extends StatefulWidget {
   final WorkbenchModel model;
   final bool active;
 
-  /// 外部更新提醒仅请求切到一个有效设置页签；修订递增才接受同一目标的再次导航。
+  /// 外部导航只请求切到一个有效设置页签；修订递增才接受同一目标的再次导航。
   final String? requestedTab;
   final int navigationRevision;
   @override
@@ -38,7 +37,7 @@ class _SettingsPageState extends State<SettingsPage>
   static const destinations = {
     'connection': '连接与设备',
     'appearance': '外观',
-    'updates': '更新',
+
     'diagnostics': '诊断',
     'help': '帮助',
   };
@@ -69,7 +68,7 @@ class _SettingsPageState extends State<SettingsPage>
   @override
   void loadActiveResource() {
     if (!widget.active) return;
-    if (tab == 'updates') model.readResource('/updates/status');
+
     if (tab == 'diagnostics') model.refreshDiagnostics();
     if (tab == 'connection' && model.desktop)
       model.readResource('/local-api/config');
@@ -436,7 +435,7 @@ class _SettingsPageState extends State<SettingsPage>
                   ...switch (tab) {
                     'connection' => _connection(context),
                     'appearance' => _appearance(),
-                    'updates' => _updates(context),
+
                     'diagnostics' => _diagnostics(),
                     _ => const <Widget>[],
                   },
@@ -578,7 +577,7 @@ class _SettingsPageState extends State<SettingsPage>
       if (model.desktop) SettingsLanSection(model),
       CollapsibleSection('历史偏好迁移', [
         const _SettingsNote(
-          '导入一次性导出的历史偏好 JSON，迁移显示、窗口及扩展模块开关；不导入旧设备身份。自动化使用当前共享配置，收藏和配方保留在 Mod 数据中。',
+          '导入一次性导出的历史偏好 JSON，迁移显示、窗口及扩展模块开关；不导入旧设备身份。自动化使用当前共享配置，自定义配方保留在 Mod 数据中。',
         ),
         StewardField('历史偏好文件路径', controller: historyPath),
         ToolRow([
@@ -712,9 +711,6 @@ class _SettingsPageState extends State<SettingsPage>
     max: max,
     onSave: (value) => model.updateLocal({key: value}),
   );
-  List<Widget> _updates(BuildContext context) => [
-    SettingsUpdatesSection(model),
-  ];
 
   List<Widget> _diagnostics() {
     final logs = model.resources['/logs/settings'] ?? const <String, Object?>{};

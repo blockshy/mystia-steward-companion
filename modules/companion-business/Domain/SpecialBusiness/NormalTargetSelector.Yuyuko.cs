@@ -33,13 +33,19 @@ public static partial class NormalTargetSelector
         bool Qualified(JsonObject f, JsonObject b, bool progress)
         { var e = YuyukoEvaluation.NormalPair(challenge, f, b, preferences); return Str(e["mode"]) != "unsupported" && Count(e, "negativeModifierTags") == 0 && (progress ? Num(e["evaluationScore"]) is >= 3 and <= 4 : Num(e["evaluationScore"]) == 2); }
         // 先搜索能够推进挑战的组合，再考虑仅清理订单的普通评价组合；两种模式必须显式区分。
-        // BestPair 即使所有分数均为负无穷也可能返回首项，因此取回后再次验证资格。
+        // 原主选即使所有分数均为负无穷也会保留首项，因此取回后再次验证资格；
+        // 展示列表只保留本轮模式的有限分数，绝不把低一档的清理方案混入推进方案。
         foreach (var progress in new[] { true, false })
         {
-            var best = BestPair(foods, beverages, FoodScore, BeverageScore, (f, b) => Qualified(f, b, progress) ? PairScore(f, b) : double.NegativeInfinity);
+            var pairs = new RankedPairs(args, context, foods, beverages, FoodScore, BeverageScore, (f, b) => Qualified(f, b, progress) ? PairScore(f, b) : double.NegativeInfinity);
+            var best = pairs.Best;
             if (best == null || !Qualified(best.Value.Food, best.Value.Beverage, progress)) continue;
-            var e = YuyukoEvaluation.NormalPair(challenge, best.Value.Food, best.Value.Beverage, preferences); var mode = progress ? "progress" : "refresh";
-            return Target(o, best.Value.Food, best.Value.Beverage, YuyukoNormalReason(best.Value.Food, best.Value.Beverage, e, progress), Object(("executionMode", mode), ("expectedFoodModifierTags", e["effectiveModifierTags"])));
+            return pairs.Project((food, beverage) =>
+            {
+                var e = YuyukoEvaluation.NormalPair(challenge, food, beverage, preferences);
+                return Target(o, food, beverage, YuyukoNormalReason(food, beverage, e, progress),
+                    Object(("executionMode", progress ? "progress" : "refresh"), ("expectedFoodModifierTags", e["effectiveModifierTags"])));
+            });
         }
         var details = new List<string>();
         if (foods.Length == 0) details.Add("原料理候选 0（可能未解锁、缺基础材料或厨具不可用）");

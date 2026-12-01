@@ -36,7 +36,7 @@ public static partial class RecommendationEngine
         internal readonly string[] NativeNegativeTags;
         internal readonly double Id, Price, Level, BaseCost, ExtraCost, Pressure, Stock, CustomOrder;
         internal readonly int Positive, Negative, ExtraCount, Warnings, Special, MatchedSpecial;
-        internal readonly bool MeetsRequired, HardFailure, HasWarning, CustomPinned, Favorite, Mission;
+        internal readonly bool MeetsRequired, HardFailure, HasWarning, CustomPinned, Mission;
 
         internal PairCandidate(JsonObject source, bool food, int index, JsonObject demand, JsonObject sort,
             Func<JsonObject, JsonObject>? materialize = null, bool captureFoodNegatives = false)
@@ -59,9 +59,6 @@ public static partial class RecommendationEngine
                 ? NativeEvaluation.MatchedNegativeTags(source, demand, true) : System.Array.Empty<string>();
             CustomPinned = food && Bool(source["customRecipePinned"]);
             CustomOrder = Num(source["customRecipeSortOrder"], 9007199254740991d);
-            var key = food ? $"{Key(Num(item["id"]))}:{string.Join(",", Objects(source["extraIngredients"]).Select(x => Num(x["id"])).OrderBy(x => x).Select(Key))}" : "";
-            Favorite = food ? Strings(sort["favoriteRecipeKeys"]).Contains(key)
-                : Numbers(sort["favoriteBeverageIds"]).Contains(Num(item["id"]));
             Mission = food && IsMissionRecipeFoodCandidate(source, sort);
             Special = Strings(source["activeTags"]).Count(Strings(sort[food ? "specialTargetFoodTags" : "specialTargetBeverageTags"]).Contains);
             MatchedSpecial = Arr(source["matchedSpecialFoodTargetTags"]).Count;
@@ -118,7 +115,6 @@ public static partial class RecommendationEngine
                 if (Bool(sort["specialPreferDamageLevel"])) Pin = 10000;
                 if (Mission) Pin = Math.Max(Pin, 50);
                 if (food.CustomPinned) Pin = Math.Max(Pin, 40);
-                if (Bool(sort["pinFavoriteRecipe"]) && food.Favorite || Bool(sort["pinFavoriteBeverage"]) && beverage.Favorite) Pin = Math.Max(Pin, 20);
             }
         }
 
@@ -142,14 +138,15 @@ public static partial class RecommendationEngine
     }
 
     /// <summary>结果包含完整可执行计数；Top-K 截断不改变“是否存在合法方案”的诊断事实。</summary>
-    internal sealed record RarePlanSelection(IReadOnlyList<RarePlanValue> Plans, int ExecutableCount, PairSearchWork Work);
+    internal sealed record RarePlanSelection(IReadOnlyList<RarePlanValue> Plans, int ExecutableCount, PairSearchWork Work,
+        OrderDisplayResult? Display = null);
 
     /// <summary>
     /// 在固定的完整候选矩阵上建立归一化范围，然后按等价组与预算下界排除不可能执行的组合。
     /// 范围始终包含被剪枝及预算阻断项；不能以过滤后的集合重新归一化，否则用户八项目标的权重会改变。
     /// </summary>
     internal static RarePlanSelection SelectRareOrderPlanValues(JsonObject options, JsonObject[] foods, JsonObject[] beverages,
-        int limit, JsonObject? rule = null, JsonObject? policy = null, Func<RarePlanValue, bool>? allowed = null,
+        int limit, JsonObject? rule = null, bool promoteMission = false, Func<RarePlanValue, bool>? allowed = null,
         JsonObject? planning = null, bool prune = true, Func<JsonObject, JsonObject>? materializeFood = null)
     {
         using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.Pairing);
@@ -167,9 +164,15 @@ public static partial class RecommendationEngine
         var ranges = PairObjectiveRanges(fs, bs);
         var scoring = new PairScoring(options["sortProfile"] as JsonObject, sort, ranges, rule, planning);
         var comparer = Comparer<RarePlanValue>.Create(scoring.Compare);
+        // 仅经营订单消费分组结果。通用页面仍沿用原排名入口，避免额外构造展示数据。
+        var display = allowed == null ? null : new OrderDisplayGroups<RarePlanValue>(comparer);
+        // 精确数量只按料理做法或酒水各检查一次。候选排序与执行首选继续沿用同一次原生评分；
+        // 即使蕴含同一材料的多个槽位，也不会把无法备齐的整份配方列为可选搭配。
+        var stockedFoods = display == null ? System.Array.Empty<bool>() : fs.Select(f => OrderDisplayStock.HasFood(f.Source, context)).ToArray();
+        var stockedDrinks = display == null ? System.Array.Empty<bool>() : bs.Select(b => OrderDisplayStock.HasBeverage(context, b.Id)).ToArray();
         // PriorityQueue 的最小项设为“最差保留项”，每个合格候选只需 O(log K) 更新。
         var heap = new PriorityQueue<RarePlanValue, RarePlanValue>(Comparer<RarePlanValue>.Create((a, b) => comparer.Compare(b, a)));
-        RarePlanValue? mission = null, policyBest = null;
+        RarePlanValue? mission = null;
         var count = 0; limit = Math.Max(0, limit);
         var budget = context["budget"] as JsonObject; var budgetPolicy = Str(context["budgetPolicy"], "block");
         var remaining = NullableNonNegativeInt(budget?["remainingBudget"]);
@@ -194,25 +197,27 @@ public static partial class RecommendationEngine
                 scoring.Prepare(value);
                 if (allowed != null && !allowed(value)) continue;
                 count++;
-                // 完整集合独立选出可提升的任务/收藏主方案，绝不能只在堆内的 K 项中查找。
-                var satisfies = policy == null || (!Bool(policy["requireRecipeFavorite"]) || food.Favorite)
-                    && (!Bool(policy["requireBeverageFavorite"]) || drink.Favorite);
-                if (satisfies && (policyBest == null || comparer.Compare(value, policyBest) < 0)) policyBest = value;
-                if (satisfies && value.Mission && (mission == null || comparer.Compare(value, mission) < 0)) mission = value;
+                if (display != null && stockedFoods[food.Index] && stockedDrinks[drink.Index]) display.Keep(food.Index, drink.Id, value);
+                // 任务首选须遍历完整合格集合，以免真实目标被展示窗口截断。
+                if (promoteMission && value.Mission && (mission == null || comparer.Compare(value, mission) < 0)) mission = value;
                 if (limit == 0) continue;
                 if (heap.Count < limit) heap.Enqueue(value, value);
                 else if (comparer.Compare(value, heap.Peek()) < 0) { heap.Dequeue(); heap.Enqueue(value, value); }
             }
         }
         var selected = heap.UnorderedItems.Select(entry => entry.Element).OrderBy(value => value, comparer).ToList();
-        var primary = policy == null ? null : mission
-            ?? (Bool(policy["requireRecipeFavorite"]) || Bool(policy["requireBeverageFavorite"]) ? policyBest : null);
+        var primary = mission;
         if (primary != null && limit > 0)
         {
             selected.Remove(primary); selected.Insert(0, primary);
             if (selected.Count > limit) selected.RemoveAt(selected.Count - 1);
         }
-        return new(selected, count, work);
+        var displayGroups = selected.Count == 0 || display == null || !stockedFoods[selected[0].FoodValue.Index]
+            || !stockedDrinks[selected[0].BeverageValue.Index] ? null : display.Build(selected[0],
+            pair => pair.Food, pair => Obj(pair.Beverage["beverage"]), pair => pair.FoodValue.MaterializeSource(),
+            pair => pair.EstimatedPrice, pair => pair.Bucket,
+            pair => $"料理喜好命中 {pair.FoodValue.Positive} 项，酒水喜好命中 {pair.BeverageValue.Positive} 项。");
+        return new(selected, count, work, displayGroups);
     }
 
     /// <summary>只使用组内完全相同的原生评分贡献/等级判定；没有证明的规则仍交给逐组合检查。</summary>

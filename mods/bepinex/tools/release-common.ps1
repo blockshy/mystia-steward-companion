@@ -9,11 +9,6 @@ $script:MystiaReleaseAndroidNames = @(
     "mystia-steward-companion-android-arm64-v8a.apk",
     "mystia-steward-companion-android-armeabi-v7a.apk"
 )
-$script:MystiaReleaseManifestName = "update-manifest.json"
-# 仅远端更新发现清单使用 schema 2；首个及后续 Flutter 稳定版/预发布版共用此门禁。
-# 版本说明目录、包内完整清单及 release-metadata 的 schema 保持各自独立，不能批量替换。
-$script:MystiaUpdateManifestSchemaVersion = 2
-$script:MystiaReleaseCatalogName = "update-catalog.json"
 $script:MystiaReleaseChecksumsName = "SHA256SUMS.txt"
 $script:MystiaReleaseAssetContentTypes =
     [System.Collections.Generic.Dictionary[string, string]]::new(
@@ -34,19 +29,11 @@ foreach ($AndroidName in $script:MystiaReleaseAndroidNames) {
     )
 }
 $script:MystiaReleaseAssetContentTypes.Add(
-    $script:MystiaReleaseManifestName,
-    "application/json"
-)
-$script:MystiaReleaseAssetContentTypes.Add(
-    $script:MystiaReleaseCatalogName,
-    "application/json"
-)
-$script:MystiaReleaseAssetContentTypes.Add(
     $script:MystiaReleaseChecksumsName,
     "text/plain; charset=utf-8"
 )
-if ($script:MystiaReleaseAssetContentTypes.Count -ne 7) {
-    throw "The canonical Release asset content-type map must contain exactly seven entries."
+if ($script:MystiaReleaseAssetContentTypes.Count -ne 5) {
+    throw "The canonical Release asset content-type map must contain exactly five entries."
 }
 
 function Get-MystiaReleaseAssetContentType {
@@ -163,34 +150,6 @@ function Assert-MystiaCanonicalUtcTimestamp {
     }
 }
 
-function Assert-MystiaCatalogEntryShape {
-    param(
-        [Parameter(Mandatory = $true)][object]$Entry,
-        [Parameter(Mandatory = $true)][string]$Label
-    )
-
-    if ($null -eq $Entry -or $Entry -is [System.Array]) {
-        throw "$Label must be a JSON object."
-    }
-    foreach ($PropertyName in @(
-        "version",
-        "tag",
-        "title",
-        "channel",
-        "publishedAtUtc",
-        "releaseUrl",
-        "notesMarkdown"
-    )) {
-        if ($null -eq $Entry.PSObject.Properties[$PropertyName]) {
-            throw "$Label is missing $PropertyName."
-        }
-        Assert-MystiaJsonString -Value $Entry.$PropertyName -Label "$Label $PropertyName"
-    }
-    Assert-MystiaCanonicalUtcTimestamp `
-        -Value $Entry.publishedAtUtc `
-        -Label "$Label publishedAtUtc"
-}
-
 function Get-MystiaVersionFromTag {
     param([Parameter(Mandatory = $true)][string]$Tag)
 
@@ -249,16 +208,6 @@ function Assert-MystiaProjectVersion {
             Name = "pubspec.yaml"
             Path = Join-Path $RepoRoot "apps/companion-flutter/pubspec.yaml"
             Pattern = '^version:\s*([^+\s]+)\+[1-9][0-9]*\s*$'
-        },
-        @{
-            Name = "Cargo.toml"
-            Path = Join-Path $RepoRoot "native/updater/Cargo.toml"
-            Pattern = '^version = "([^"]+)"'
-        },
-        @{
-            Name = "Cargo.lock"
-            Path = Join-Path $RepoRoot "native/updater/Cargo.lock"
-            Pattern = '(?s)name = "mystia-steward-companion-updater"\s+version = "([^"]+)"'
         },
         @{
             Name = "PluginVersion"
@@ -344,10 +293,6 @@ function Get-MystiaPayloadAssetNames {
     if ($IncludeAndroid) {
         $Names += $script:MystiaReleaseAndroidNames
     }
-    $Names += @(
-        $script:MystiaReleaseManifestName,
-        $script:MystiaReleaseCatalogName
-    )
     return $Names
 }
 

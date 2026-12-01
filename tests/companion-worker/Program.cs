@@ -75,7 +75,7 @@ using (var client = new WorkerProcessClient(Options(workerPath, dotnet)) { Diagn
     client.Invalidated += () => Interlocked.Increment(ref invalidations);
     var first = await client.EvaluateOrdersAsync(components, snapshot.ToJsonString(), "[]", 101);
     Check(client.ProcessId != Environment.ProcessId && client.ProcessId > 0, "必须真实隔离进程");
-    Check(first.InputVersion == 101 && first.Epoch.Length == 32 && !first.Reused && first.ComponentUpdates == 4, "冷请求身份与四组件");
+    Check(first.InputVersion == 101 && first.Epoch.Length == 32 && !first.Reused && first.ComponentUpdates == 3, "冷请求身份与三组件");
     Check(Text(first.DisplayJson) == expectedDisplay.ToJsonString(), "独立进程完整展示与同引擎oracle严格一致");
     Check(Text(first.SummaryJson) == WorkerExecutionProjection.Build(oracle).ToJsonString(), "摘要与完整结果首项一致");
     var primary = JsonNode.Parse(first.SummaryJson.Span)!["recommendations"]![0]!["executionPlans"]!.AsArray();
@@ -109,7 +109,7 @@ using (var client = new WorkerProcessClient(Options(workerPath, dotnet)) { Diagn
         ["kind"] = "rare", ["customerId"] = 201, ["selectedPlace"] = "妖怪兽道", ["foodTag"] = "素", ["beverageTag"] = "水果" }.ToJsonString();
     var pageExpected = BusinessQueries.EvaluatePage(JsonNode.Parse(pageIntent)!.AsObject(), snapshot,
         RuntimeDataNormalizer.Build(catalog), JsonNode.Parse(components.PreferencesJson)!.AsObject(),
-        JsonNode.Parse(components.FavoritesJson)!.AsObject(), JsonNode.Parse(components.CustomRecipesJson)!.AsObject());
+        JsonNode.Parse(components.CustomRecipesJson)!.AsObject());
     var page = await client.EvaluatePageAsync(components, snapshot.ToJsonString(), pageIntent, 107);
     Check(Text(page.DisplayJson) == pageExpected.ToJsonString() && page.ComponentUpdates == 0, "页面与订单共进程及完整规则");
     var epoch = client.Epoch; var pid = client.ProcessId!.Value;
@@ -117,7 +117,7 @@ using (var client = new WorkerProcessClient(Options(workerPath, dotnet)) { Diagn
     for (var wait = 0; wait < 80 && (client.Epoch.Length != 0 || Volatile.Read(ref invalidations) != 1); wait++) await Task.Delay(25);
     Check(client.Epoch.Length == 0 && Volatile.Read(ref invalidations) == 1, "自然退出必须主动原子撤销epoch并通知一次");
     var restarted = await client.EvaluateOrdersAsync(components, snapshot.ToJsonString(), "[]", 108);
-    Check(restarted.Epoch != epoch && restarted.ComponentUpdates == 4 && !restarted.DisplayUnchanged, "崩溃重启必须换epoch重传所有组件");
+    Check(restarted.Epoch != epoch && restarted.ComponentUpdates == 3 && !restarted.DisplayUnchanged, "崩溃重启必须换epoch重传所有组件");
     await Task.Delay(40);
     Check(client.Epoch == restarted.Epoch && Volatile.Read(ref invalidations) == 1, "旧进程退出通知不能污染新epoch");
     // 强制模拟旧Exited已读到旧epoch后被抢占，再在新进程就绪后恢复执行；仅依赖自然
@@ -168,7 +168,7 @@ static string Text(ReadOnlyMemory<byte> value) => Encoding.UTF8.GetString(value.
 static JsonObject Clone(JsonObject value) => JsonNode.Parse(value.ToJsonString())!.AsObject();
 static JsonObject Expected(WorkerComponents components, JsonObject snapshot) => OrderRecommendationService.Evaluate(BusinessQueries.BuildOrderInput(
     snapshot, RuntimeDataNormalizer.Build(JsonNode.Parse(components.CatalogJson)), JsonNode.Parse(components.PreferencesJson)!.AsObject(),
-    JsonNode.Parse(components.FavoritesJson)!.AsObject(), JsonNode.Parse(components.CustomRecipesJson)!.AsObject(), new JsonArray()));
+    JsonNode.Parse(components.CustomRecipesJson)!.AsObject(), new JsonArray()));
 static async Task<bool> Gone(int pid)
 {
     for (var index = 0; index < 160; index++)
@@ -223,7 +223,7 @@ static async Task<int> JsonLines(string workerPath, string dotnet)
                 client ??= new WorkerProcessClient(Options(workerPath, dotnet));
                 client.DiagnosticsEnabled = request["diagnostics"]?.GetValue<bool>() == true;
                 var components = new WorkerComponents(request["catalog"]!.ToJsonString(), request["preferences"]!.ToJsonString(),
-                    request["favorites"]!.ToJsonString(), request["customRecipes"]!.ToJsonString());
+                    request["customRecipes"]!.ToJsonString());
                 var started = Stopwatch.StartNew(); var before = GC.GetTotalAllocatedBytes();
                 var page = request["operation"]?.GetValue<string>() == "page";
                 var response = page ? await client.EvaluatePageAsync(components, request["snapshot"]!.ToJsonString(), request["intent"]!.ToJsonString(), ++version)
@@ -240,6 +240,9 @@ static async Task<int> JsonLines(string workerPath, string dotnet)
                 if (summary != null) result["normalExecutionTargets"] = JsonNode.Parse(summary["normalExecutionTargets"]!.ToJsonString());
                 Console.WriteLine(new JsonObject { ["ok"] = true, ["result"] = result, ["summary"] = summary,
                     ["elapsedMs"] = elapsed, ["parentAllocatedBytes"] = parentAllocated, ["reused"] = response.Reused,
+                    // 展示正文与执行摘要使用两条不同的通道。统计 Worker 实际返回的未压缩 UTF-8
+                    // 字节数；命中原展示正文时为零，避免把测试桥重组的 JSON 误记为传输成本。
+                    ["displayBodyBytes"] = response.DisplayJson.Length, ["summaryBodyBytes"] = response.SummaryJson.Length,
                     ["componentUpdates"] = response.ComponentUpdates, ["sentBodyBytes"] = response.SentBodyBytes,
                     ["worker"] = JsonNode.Parse(response.DiagnosticsJson.Span) }.ToJsonString());
             }

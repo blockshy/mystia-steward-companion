@@ -8,9 +8,9 @@ import '../ui/menu_item_content.dart';
 import '../ui/steward_style.dart';
 import 'menu_recipe_media.dart';
 
-/// 四种读取来源各有明确契约，不能用一串字段回退把匹配标签误当生效标签，
-/// 或把收藏的料理 ID 与自定义配方的游戏配方 ID 混为一谈。
-enum RecommendationSection { normal, rare, favorites, custom }
+/// 三种读取来源各有明确契约，不能用一串字段回退把匹配标签误当生效标签，
+/// 自定义配方的菜品与游戏配方编号分别核对。
+enum RecommendationSection { normal, rare, custom }
 
 /// 将 C# 推荐行或存储条目转换为统一展示模型。这里只做字段映射与唯一目录关联：
 /// 不计算评分、利润、标签生效关系、点单满足程度，也不推测未知库存。
@@ -22,14 +22,12 @@ MenuItemView recommendationItemView(
 }) {
   // 自定义存储只有料理；之前在别的页选中酒水不能改变它的实体类别。
   food = section == RecommendationSection.custom || food;
-  final stored =
-      section == RecommendationSection.favorites ||
-      section == RecommendationSection.custom;
+  final stored = section == RecommendationSection.custom;
   final Object? catalogId = section == RecommendationSection.custom
       ? row['foodId']
       : row[food ? 'recipeId' : 'beverageId'];
   final entity = stored
-      ? _storedEntity(model, row, section: section, food: food)
+      ? _storedEntity(model, row)
       : object(row[food ? 'recipe' : 'beverage']);
   final facts = <MenuItemFact>[];
   final notes = <String>[];
@@ -118,30 +116,39 @@ MenuItemView recommendationItemView(
         MenuItemFact('匹配标签数', '${_strings(row['matchedTags']).length}'),
       );
   }
+  final recipeKey = food ? menuRecipeMediaKey(model, entity) : null;
+  final stock = food
+      ? menuIngredientQuantities(model)
+      : const <String, Object?>{};
   return MenuItemView(
     kind: food ? MenuItemKind.food : MenuItemKind.beverage,
     entityId: entityImageId(entity['id']),
-    cookerId: food
-        ? menuRecipeCookerImage(model, menuRecipeMediaKey(model, entity))
-        : null,
+    cookerId: menuRecipeCookerImage(model, recipeKey),
     name: name,
     cooker: food ? _text(entity['cooker']) : null,
     ingredients: food
         ? menuRecipeIngredientImages(
             model,
-            _baseIngredients(model, entity['ingredients']),
-            menuRecipeMediaKey(model, entity),
+            _baseIngredients(model, entity['ingredients'], stock),
+            recipeKey,
+            stock,
           )
         : null,
     extras: !food
         ? null
         : stored
-        ? _storedExtras(model, row['extraIngredientIds'])
+        ? _storedExtras(model, row['extraIngredientIds'], stock)
         : section == RecommendationSection.normal
         // 普客地区接口明确只计算基础配方；其 DTO 没有 extraIngredients 字段。
         ? const []
-        : _projectedExtras(model, row['extraIngredients']),
-    stock: food ? null : _stock(model, 'ownedBeverageQty', entity['id']),
+        : _projectedExtras(row['extraIngredients'], stock),
+    stock: food
+        ? null
+        : menuStockText(
+            _validId(entity['id'])
+                ? object(model.runtime['ownedBeverageQty'])['${entity['id']}']
+                : null,
+          ),
     facts: facts,
     summaryTagLabel: summaryTagLabel,
     summaryTags: summaryTags,
@@ -153,19 +160,23 @@ MenuItemView recommendationItemView(
 }
 
 /// 详情只补充客群分解、匹配/目录标签及条件解释；价格、材料等主体已在外层展示。
-/// 明确标注目录标签，避免让未计算的收藏/自定义内容看起来已得到运行时业务结论。
+/// 明确标注目录标签，避免让未计算的自定义内容看起来已得到运行时业务结论。
 class RecommendationItemExplanation extends StatelessWidget {
   const RecommendationItemExplanation(
     this.model,
     this.row, {
     required this.section,
     required this.food,
+    this.summaryAlreadyVisible = false,
     super.key,
   });
   final WorkbenchModel model;
   final DataMap row;
   final RecommendationSection section;
   final bool food;
+
+  /// 双栏左侧保留单品主体与四个摘要标签，只在右侧追加剩余标签、分客群和条件解释。
+  final bool summaryAlreadyVisible;
 
   @override
   Widget build(BuildContext context) {
@@ -176,12 +187,10 @@ class RecommendationItemExplanation extends StatelessWidget {
       section: section,
       food: isFood,
     );
-    final stored =
-        section == RecommendationSection.favorites ||
-        section == RecommendationSection.custom;
+    final stored = section == RecommendationSection.custom;
     // 静态标签也只从唯一关联的目录取出，绝不根据材料重新计算有效标签。
     final entity = stored
-        ? _storedEntity(model, row, section: section, food: isFood)
+        ? _storedEntity(model, row)
         : object(row[isFood ? 'recipe' : 'beverage']);
     final staticTags = _strings(entity[isFood ? 'positiveTags' : 'tags']);
     return Column(
@@ -189,9 +198,12 @@ class RecommendationItemExplanation extends StatelessWidget {
       children: [
         // 外层摘要与详情共用同一个展示模型。完整匹配／目录标签由公共详情展开，
         // 这里不再另拼一条纯文本，避免标签颜色、含义及“+N”的摘要各自漂移。
-        MenuItemDetails(item),
+        MenuItemDetails(
+          item,
+          visibleSummaryCount: summaryAlreadyVisible ? 4 : 0,
+        ),
         // 稀客酒水的 matchedTags 是喜好交集，目录 tags 是静态属性；两者不是同义。
-        // 收藏／自定义的目录标签已经由公共详情显示，不能在此再重复一份。
+        // 自定义的目录标签已经由公共详情显示，不能在此再重复一份。
         if (section == RecommendationSection.rare &&
             !isFood &&
             staticTags.isNotEmpty)
@@ -297,26 +309,17 @@ class _ExplanationBlock extends StatelessWidget {
   );
 }
 
-/// 收藏 recipeId 指向料理目录 id；自定义同时存有独立的游戏 recipeId。
-/// 先确认目录 id 本身唯一，再校验游戏编号；不允许通过附加条件掩盖重复目录 ID。
-DataMap _storedEntity(
-  WorkbenchModel model,
-  DataMap row, {
-  required RecommendationSection section,
-  required bool food,
-}) {
+/// 自定义条目同时保存料理 ID 与游戏配方 ID。先要求目录唯一，再检查独立配方编号。
+DataMap _storedEntity(WorkbenchModel model, DataMap row) {
   if (model.catalog['isComplete'] == false) return const {};
-  final id = section == RecommendationSection.custom
-      ? row['foodId']
-      : row[food ? 'recipeId' : 'beverageId'];
+  final id = row['foodId'];
   final entry = _unique(
-    model.catalogItems(food ? 'recipes' : 'beverages'),
-    (candidate) => _validId(id) && candidate['id'] == id,
+    model.catalogItems('recipes'),
+    (item) => _validId(id) && item['id'] == id,
   );
-  if (section == RecommendationSection.custom &&
-      (!_validId(row['recipeId']) || entry['recipeId'] != row['recipeId']))
-    return const {};
-  return entry;
+  return _validId(row['recipeId']) && entry['recipeId'] == row['recipeId']
+      ? entry
+      : const {};
 }
 
 DataMap _unique(List<DataMap> entries, bool Function(DataMap) matches) {
@@ -337,13 +340,17 @@ String _flag(Object? value, String yes, String no) => value == true
     ? no
     : '未知';
 
-List<MenuIngredientView>? _baseIngredients(WorkbenchModel model, Object? raw) {
+List<MenuIngredientView>? _baseIngredients(
+  WorkbenchModel model,
+  Object? raw,
+  DataMap stock,
+) {
   if (raw is! List) return null;
   return [
     for (final value in raw)
       if (value is String)
         _ingredient(
-          model,
+          stock,
           _uniqueCatalog(
             model,
             'ingredients',
@@ -357,13 +364,17 @@ List<MenuIngredientView>? _baseIngredients(WorkbenchModel model, Object? raw) {
   ];
 }
 
-List<MenuIngredientView>? _storedExtras(WorkbenchModel model, Object? raw) {
+List<MenuIngredientView>? _storedExtras(
+  WorkbenchModel model,
+  Object? raw,
+  DataMap stock,
+) {
   if (raw is! List) return null;
   // 原始顺序和重复项都是配方内容，不能使用 Set 或以名称折叠。
   return [
     for (final id in raw)
       _ingredient(
-        model,
+        stock,
         _uniqueCatalog(
           model,
           'ingredients',
@@ -374,17 +385,17 @@ List<MenuIngredientView>? _storedExtras(WorkbenchModel model, Object? raw) {
   ];
 }
 
-List<MenuIngredientView>? _projectedExtras(WorkbenchModel model, Object? raw) {
+List<MenuIngredientView>? _projectedExtras(Object? raw, DataMap stock) {
   if (raw is! List) return null;
   // C# 已提供完整食材对象，按其 ID 读取库存即可；不能丢弃未知对象而假装不加料。
   return [
     for (final entry in raw)
-      _ingredient(model, object(entry), fallback: '食材未知'),
+      _ingredient(stock, object(entry), fallback: '食材未知'),
   ];
 }
 
 MenuIngredientView _ingredient(
-  WorkbenchModel model,
+  DataMap stock,
   DataMap entry, {
   required String fallback,
   bool imageIdentityKnown = true,
@@ -392,7 +403,7 @@ MenuIngredientView _ingredient(
   _text(entry['name']) ?? fallback,
   // 基础材料 DTO 只有名称时保留原图标，不能把库存的名称联结当作图片身份。
   entityId: imageIdentityKnown ? entityImageId(entry['id']) : null,
-  stock: _stock(model, 'ownedIngredientQty', entry['id']),
+  stock: menuIngredientStock(stock, entry['id']),
 );
 
 bool _validId(Object? id) => id is int && id >= 0;
@@ -405,8 +416,6 @@ DataMap _uniqueCatalog(
 ) => model.catalog['isComplete'] == false
     ? const {}
     : _unique(model.catalogItems(collection), matches);
-String _stock(WorkbenchModel model, String field, Object? id) =>
-    menuStockText(_validId(id) ? object(model.runtime[field])['$id'] : null);
 
 String _reasonIngredient(WorkbenchModel model, DataMap row, String rawId) {
   final id = _reasonIngredientId(rawId);

@@ -96,7 +96,7 @@ internal static class AutomationResetSafetyTests
 
     /// <summary>测试取得输入独占所有权后提交冻结组件；后续变化先生成新树再 Advance。</summary>
     private static AutomationInputView View(JsonObject input) => AutomationInputView.FromFrozenComponents(
-        J.Obj(input["snapshot"]), J.Obj(input["preferences"]), J.Obj(input["data"]), J.Obj(input["favorites"]), J.Obj(input["authority"]),
+        J.Obj(input["snapshot"]), J.Obj(input["preferences"]), J.Obj(input["data"]), J.Obj(input["authority"]),
         new(J.Arr(input["recommendations"]?["recommendations"]), true, false, null),
         new(J.Arr(input["normalExecutionTargets"]?["targets"]), true, false, null));
 }

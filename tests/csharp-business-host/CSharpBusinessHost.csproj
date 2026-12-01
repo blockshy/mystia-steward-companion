@@ -26,7 +26,6 @@
     <Compile Include="../../mods/bepinex/src/Core/AtomicFile.cs" Link="Production/AtomicFile.cs" />
     <Compile Include="../../mods/bepinex/src/Core/ModDataPaths.cs" Link="Production/ModDataPaths.cs" />
     <Compile Include="../../mods/bepinex/src/LocalApi/JsonFileStore.cs" Link="Production/JsonFileStore.cs" />
-    <Compile Include="../../mods/bepinex/src/LocalApi/FavoriteStore.cs" Link="Production/FavoriteStore.cs" />
     <Compile Include="../../mods/bepinex/src/LocalApi/CustomRecipeStore.cs" Link="Production/CustomRecipeStore.cs" />
     <Compile Include="../../mods/bepinex/src/LocalApi/CompanionDeviceAuthorityStore.cs" Link="Production/CompanionDeviceAuthorityStore.cs" />
     <Reference Include="BepInEx.Core"><HintPath>../../mods/bepinex/References/BepInEx.Core.dll</HintPath><Private>true</Private></Reference>

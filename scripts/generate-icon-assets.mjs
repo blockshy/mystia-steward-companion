@@ -54,7 +54,6 @@ function ico(frames) {
 // Windows 大小包含高 DPI 标题栏/任务栏常用像素，两个 EXE 共用逐字节相同的 ICO。
 const windowsIcon = ico([256, 128, 64, 48, 40, 32, 24, 20, 16].map((width) => ({ width, bytes: png(source, width) })));
 outputs.set('apps/companion-flutter/windows/runner/resources/app_icon.ico', windowsIcon);
-outputs.set('native/updater/resources/app_icon.ico', windowsIcon);
 
 // 普通/圆形启动器分别保留 2/4 单位留白；自适应前景保持已验收的 0.38 安全区。
 function legacy(round) {

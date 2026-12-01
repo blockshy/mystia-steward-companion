@@ -1,6 +1,26 @@
 import '../app/workbench_model.dart';
 import '../ui/entity_image.dart';
 import '../ui/menu_item_content.dart';
+import 'extension_item_content.dart' show inventoryEditingQuantities;
+
+/// 复用库存页对真实快照和稀疏数量的校验。只有已确认的库存与完整目录才能将未列出的
+/// 食材视为零；离线、未读存档和游戏推荐兜底的 99 一律保持未知。调用方一组材料只取一次。
+DataMap menuIngredientQuantities(WorkbenchModel model) => !model.connected
+    ? const {}
+    : inventoryEditingQuantities(
+        model.catalogItems('ingredients'),
+        model.runtime,
+        type: 'ingredient',
+        complete:
+            model.snapshot['runtimeLoaded'] == true &&
+            model.snapshot['runtimeDataComplete'] == true &&
+            model.catalog['isComplete'] != false,
+      );
+
+String menuIngredientStock(DataMap quantities, Object? id) {
+  final value = id is int && id >= 0 ? quantities['$id'] : null;
+  return menuStockText(value is int ? value : null);
+}
 
 /// 图片依赖需要 Food.id 和独立 Recipe.id 同时匹配当前唯一目录条目。
 /// 不完整/重复目录或不一致的配方编号一律不用资源依赖；显示名称仍保留原 DTO。
@@ -23,11 +43,12 @@ String? menuRecipeMediaKey(WorkbenchModel model, DataMap entity) {
 
 /// 当前资源代次保留 Recipe.ingredients 的原顺序与重复项，只有长度也一致时才逐位
 /// 附加图片身份。切代次、断线或资源尚未就绪时模型撤回索引，这里自动保留无图的
-/// 原 DTO；不改文字/库存、不重算配方，也不用本地中文名称去寻找另一项食材。
+/// 原 DTO。命中明确的材料 ID 后按该 ID 读取实存，避免同名材料之间借用库存。
 List<MenuIngredientView>? menuRecipeIngredientImages(
   WorkbenchModel model,
   List<MenuIngredientView>? ingredients,
   String? recipeKey,
+  DataMap quantities,
 ) {
   final ids = recipeKey == null
       ? null
@@ -41,7 +62,7 @@ List<MenuIngredientView>? menuRecipeIngredientImages(
     for (var index = 0; index < ingredients.length; index++)
       MenuIngredientView(
         ingredients[index].name,
-        stock: ingredients[index].stock,
+        stock: menuIngredientStock(quantities, ids[index]),
         entityId: ids[index] as int,
       ),
   ];

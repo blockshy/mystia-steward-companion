@@ -16,7 +16,7 @@ const data = read(join(task, 'catalog-correctness/normalized-catalog.json'));
 const catalog = read(join(task, 'catalog-correctness/runtime-data.json'));
 const arrival = read(join(task, 'catalog-correctness/arrival.json')).find(x => x.label === 'arrival-eight-cold').patch;
 const sources = [
-  ['ordinary-eight', { ...arrival, favorites: {}, customRecipes: {}, activeRareGuests: [] }, '本轮arrival-eight-cold'],
+  ['ordinary-eight', { ...arrival, customRecipes: {}, activeRareGuests: [] }, '本轮arrival-eight-cold'],
   ...[['phase1-eight', 'formal02-phase1/inputs.json.gz', 'cold'],
     ['phase2-eight', 'formal02-phase2/benchmark-inputs.json.gz', 'eight-cold'],
     ['phase3-shield', 'formal02-phase3/benchmark-inputs.json.gz', 'shield-cold']].map(([name, path, label]) => {
@@ -35,8 +35,7 @@ function profile() {
     'normalGameUiPinningEnabled', 'rareRecipeVariantEnabled', 'normalRecipeVariantEnabled', 'rareCookerHighlightEnabled',
     'normalCookerHighlightEnabled', 'rareSeatHighlightEnabled', 'normalSeatHighlightEnabled', 'rareOrderHighlightEnabled', 'normalOrderHighlightEnabled'];
   const value = Object.fromEntries(flags.map(key => [key, true]));
-  for (const key of ['rareGuestParticipationModuleEnabled', 'autoPrepRecipeFavoritesOnly', 'autoPrepBeverageFavoritesOnly',
-    'pinFavoriteRecipeEnabled', 'pinFavoriteBeverageEnabled']) value[key] = false;
+  value.rareGuestParticipationModuleEnabled = false;
   Object.assign(value, { rareGameUiEnabled: true, normalGameUiEnabled: true, autoRareConcurrency: 2, autoNormalConcurrency: 2,
     autoMaxStepRetries: 3, autoMaxRollbacks: 2, rareOrderHighlightPalette: ['#F2CA5C', '#EF856D', '#EF76AF'],
     normalOrderHighlightPalette: ['#5AA9E6', '#57C7B6', '#8B88E6'], managedRareGuestIds: [],
@@ -57,7 +56,7 @@ const scenarios = sources.map(([name, args, provenance]) => {
   // 明确转换为合法的离线追踪身份以让真实游戏辅助值投影运行，旧新两边使用同一份转换结果。
   for (const [index, row] of snapshot.nightBusiness.orders.entries()) row.traceId = `R-${index + 1}`;
   for (const [index, row] of snapshot.normalBusiness.orders.entries()) { row.traceId = `N-${index + 1}`; row.orderKey = `ptr:${(0x100 + index).toString(16)}`; }
-  // 纯引擎接受{}作为空配置；真实文件存储需要其正式schema。此组无收藏/自定义方案，
+  // 纯引擎接受{}作为空配置；真实文件存储需要其正式schema。此组无自定义方案，
   // 两侧明确使用有效空文档，不能通过跳过存储验证让错误夹具进入Capture测量。
   const input = { catalog, snapshot, profile: profile(), favorites: { version: 1, recipes: [], beverages: [] },
     customRecipes: { version: 2, enabled: false, activeMode: 'customer', modeRevision: 0, recipes: [] } };

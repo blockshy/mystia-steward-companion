@@ -31,7 +31,7 @@ while ((line = Console.ReadLine()) != null)
             "plans" => RecommendationEngine.BuildRareOrderPlansFromCandidates(input),
             "food" => RecommendationEngine.BuildRareFoodCandidates(input["data"]!.AsObject(), input["demand"]!.AsObject(), input["context"]!.AsObject(), input["options"] as JsonObject),
             "beverage" => RecommendationEngine.BuildRareBeverageCandidates(input["data"]!.AsObject(), input["demand"]!.AsObject(), input["context"]!.AsObject()),
-            "page" => BusinessQueries.EvaluatePage(input["query"]!.AsObject(), input["snapshot"]!.AsObject(), input["data"]!.AsObject(), input["preferences"]!.AsObject(), input["favorites"]!.AsObject(), input["customRecipes"]!.AsObject(), cache),
+            "page" => BusinessQueries.EvaluatePage(input["query"]!.AsObject(), input["snapshot"]!.AsObject(), input["data"]!.AsObject(), input["preferences"]!.AsObject(), input["customRecipes"]!.AsObject(), cache),
             "rule" => SpecialBusinessRules.BuildOrderRule(input["specialBusiness"], input["role"]!.GetValue<string>()),
             "yuyuko-rare" => YuyukoEvaluation.RarePair(input["mode"]!.GetValue<string>(), input["food"], input["beverage"], input["demand"]),
             "koishi-evaluation" => JsonValue.Create(RecommendationEngine.EstimateKoishiBrokenShieldEvaluationScore(input)),

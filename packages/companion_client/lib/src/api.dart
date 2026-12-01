@@ -67,8 +67,6 @@ class CompanionApi {
   /// 更新状态虽然沿用 POST，但只读取完整状态资源。error 可以是上次下载/检查的持久化错误，
   /// 不能据此丢弃 staged、installMessage 和 availableReleases 等事实；UI 缓存后单独展示错误。
   /// 真正检查、下载和安装仍通过 write，必须接受统一操作成功校验。
-  Future<JsonMap> updateStatus() =>
-      transport.request(connection, 'POST', '/updates/status');
 
   Future<DeviceAuthorityState> register({
     required String platform,

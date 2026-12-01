@@ -6,9 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:mystia_steward_companion/app/workbench_model.dart';
 import 'package:mystia_steward_companion/features/custom_recipes.dart';
-import 'package:mystia_steward_companion/features/recommendation_browser_support.dart';
 import 'package:mystia_steward_companion/features/recommendations.dart';
-import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
@@ -70,11 +68,6 @@ class _ParityModel extends FixtureModel {
       'nightBusiness': {'place': '地点甲'},
     };
     resources = {
-      '/favorites': {
-        'version': 1,
-        'recipes': <DataMap>[],
-        'beverages': <DataMap>[],
-      },
       '/custom-recipes': {
         'version': 2,
         'activeMode': 'customer',
@@ -112,6 +105,7 @@ class _ParityModel extends FixtureModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     queries.add('$kind/$selectedPlace');
     pageResult = {
@@ -139,20 +133,6 @@ class _ParityModel extends FixtureModel {
   }) async {
     await super.mutate(path, query: query, body: body, localOnly: localOnly);
     await mutationGate?.future;
-    if (path == '/favorites/add-recipe') {
-      resources['/favorites']!['recipes'] = [
-        {
-          'id': 'saved',
-          'customerId': 301,
-          'customerName': '合成稀客',
-          'foodTag': '鲜',
-          'recipeId': 1,
-          'extraIngredientIds': [2],
-        },
-      ];
-    } else if (path == '/favorites/remove-recipe') {
-      resources['/favorites']!['recipes'] = <DataMap>[];
-    }
     publish();
   }
 }
@@ -210,45 +190,6 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  test('收藏搜索覆盖标签、原料、加料、编号，并规范全角/大小写/空白', () {
-    final model = _ParityModel();
-    addTearDown(model.dispose);
-    final entry = {
-      'id': 'saved',
-      'recipeId': 1,
-      'customerId': 301,
-      'customerName': '合成稀客',
-      'foodTag': '鲜',
-      'extraIngredientIds': [2],
-    };
-    for (final query in ['鲜', '豆腐', '蘑菇', '３０１', ' １ ', '合成料理', '清淡']) {
-      expect(
-        favoriteMatchesSearch(model, entry, query, food: true),
-        isTrue,
-        reason: query,
-      );
-    }
-    expect(favoriteMatchesSearch(model, entry, '不存在', food: true), isFalse);
-    expect(
-      favoriteMatchesSearch(
-        model,
-        {'beverageId': 3, 'customerId': 301, 'beverageTag': '清爽'},
-        '　ＴＥＡ　',
-        food: false,
-      ),
-      isTrue,
-    );
-    expect(
-      favoriteMatchesSearch(
-        model,
-        {...entry, 'recipeId': 999},
-        '９９９',
-        food: true,
-      ),
-      isTrue,
-    );
-  });
-
   testWidgets('默认跟随现场、手动固定后不变，恢复跟随立即切到新现场', (tester) async {
     final model = _ParityModel();
     await open(tester, model);
@@ -296,32 +237,6 @@ void main() {
     });
   }
 
-  testWidgets('稀客收藏读取、选中态和原地取消共用精确记录，等待时不重复提交', (tester) async {
-    final model = _ParityModel();
-    await open(tester, model);
-    await tester.tap(find.text('稀客'));
-    await tester.pumpAndSettle();
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pumpAndSettle();
-    expect(model.reads, contains('/favorites'));
-    final button = find.byKey(const ValueKey('recommendation-toggle-favorite'));
-    final callback = tester.widget<StewardButton>(button).onPressed!;
-    model.mutationGate = Completer<void>();
-    await tester.tap(button);
-    await tester.pump();
-    callback();
-    expect(model.writes, hasLength(1));
-    model.mutationGate!.complete();
-    await tester.pumpAndSettle();
-    expect(find.text('取消收藏'), findsOneWidget);
-    await tester.tap(button);
-    await tester.pumpAndSettle();
-    expect(model.writes.last.$1, '/favorites/remove-recipe');
-    expect(model.writes.last.$2, {'id': 'saved'});
-    expect(find.text('加入收藏'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
-  });
-
   testWidgets('当前模式全部批量操作包含筛选外条目，单次提交scope而不逐条重放', (tester) async {
     final model = _ParityModel();
     await open(tester, model, custom: true);
@@ -337,35 +252,6 @@ void main() {
       'scope': 'all',
       'pinToTop': 'true',
     });
-  });
-
-  testWidgets('收藏轮询先于下一帧更新时，旧加入按钮不会反向删除新记录', (tester) async {
-    final model = _ParityModel();
-    await open(tester, model);
-    await tester.tap(find.text('稀客'));
-    await tester.pumpAndSettle();
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pumpAndSettle();
-    final callback = tester
-        .widget<StewardButton>(
-          find.byKey(const ValueKey('recommendation-toggle-favorite')),
-        )
-        .onPressed!;
-    model.resources['/favorites']!['recipes'] = <DataMap>[
-      {
-        'id': 'arrived-before-frame',
-        'customerId': 301,
-        'foodTag': '鲜',
-        'recipeId': 1,
-        'extraIngredientIds': [2],
-      },
-    ];
-    model.publish();
-    callback();
-    await tester.pumpAndSettle();
-    expect(model.writes, isEmpty);
-    expect(find.text('取消收藏'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('本组批量操作只发送精确组ID，确认期间条目变化则不发送', (tester) async {

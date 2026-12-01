@@ -4,7 +4,7 @@ import 'profile.dart';
 /// 业务查询、设备注册和人工交互分别协商版本，不能以其中一个版本代替其余协议检查。
 const businessProtocolVersion = 1;
 const deviceProtocolVersion = 1;
-const interactionProtocolVersion = 2;
+const interactionProtocolVersion = 3;
 
 /// 设备权威使用服务端修订进行 CAS；本地缓存只为展示和生成预期修订。
 class DeviceAuthorityState {
@@ -227,14 +227,20 @@ class PageQuery {
       }) {
     if (place.length > 100) throw const FormatException('地点过长。');
   }
-  PageQuery.rare(int customerId, {String foodTag = '', String beverageTag = ''})
-    : json = jsonMap({
-        'protocolVersion': businessProtocolVersion,
-        'kind': 'rare',
-        'customerId': customerId,
-        'foodTag': foodTag,
-        'beverageTag': beverageTag,
-      }) {
+  PageQuery.rare(
+    int customerId, {
+    String foodTag = '',
+    String beverageTag = '',
+    bool includeDisplayPlans = false,
+  }) : json = jsonMap({
+         'protocolVersion': businessProtocolVersion,
+         'kind': 'rare',
+         'customerId': customerId,
+         'foodTag': foodTag,
+         'beverageTag': beverageTag,
+         // 只有完整方案模式向服务端请求经过配对的结果；旧的两个单品页签保留原查询键。
+         if (includeDisplayPlans) 'includeDisplayPlans': true,
+       }) {
     if (customerId < 0 || foodTag.length > 100 || beverageTag.length > 100)
       throw const FormatException('稀客查询无效。');
   }

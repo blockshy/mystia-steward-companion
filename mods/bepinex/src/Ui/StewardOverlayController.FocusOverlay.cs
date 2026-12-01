@@ -1,5 +1,6 @@
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Save;
+using DiagnosticFact = MystiaStewardCompanion.Save.AggregateModLogService.DiagnosticFact;
 
 namespace MystiaStewardCompanion.Ui;
 
@@ -15,11 +16,28 @@ internal sealed partial class StewardOverlayController
     private GameFocusOverlaySourceScope? _gameFocusAppliedSourceScope;
     private string _gameFocusMediaGeneration = "";
     private bool _gameFocusVisible;
+    // Unity 主线程焦点通知，即使下一帧尚未到来也立即结束游戏内左键手势。
+    internal void OnFocusLost() => _gameFocusOverlay?.OnFocusLost();
     private readonly GameFocusResourcePreparationGate _gameFocusPreparationGate = new();
 
     // 由主控制器仅在诊断窗口排出时调用；稳定Update不为诊断分配字符串。
     private string GetGameFocusPresentationDiagnostics() => _gameFocusOverlay?.PresentationDiagnostics
         ?? "scope=overlay-lifetime; completed=0; totalFrames=0; maxFrames=0; cancelled=0; state=disabled";
+
+    /// <summary>记录卡片真正排版完成时采用的同一套菜酒与两段金额文本。缺失的菜酒键可以是用户隐藏
+    /// 了对应字段。这里只记展示事实，不据此推断客人免单、实际扣款或玩家当时的滚动位置。</summary>
+    private static void RecordFocusAmount(string orderIdentity, GameFocusOverlayGroup group)
+    {
+        if (!AggregateModLogService.Enabled) return;
+        var amount = group.Tags[^1];
+        AggregateModLogService.AppendFacts("focus-overlay", "Presented plan amount", "", new[]
+        {
+            DiagnosticFact.Text("order", orderIdentity), DiagnosticFact.Text("plan", group.Prefix),
+            DiagnosticFact.Text("food", group.Tags.FirstOrDefault(tag => tag.Tone == GameFocusOverlayTone.Recipe)?.IconKey),
+            DiagnosticFact.Text("beverage", group.Tags.FirstOrDefault(tag => tag.Tone == GameFocusOverlayTone.Beverage)?.IconKey),
+            DiagnosticFact.Text("total", amount.Text), DiagnosticFact.Text("budgetNotice", amount.BudgetNotice),
+        });
+    }
 
     /// <summary>
     /// 每帧只检查不可变引用与场景门槛。文本投影只在快照/计划/设置实际变化时重建，
@@ -46,9 +64,14 @@ internal sealed partial class StewardOverlayController
             _runtimeLoaded, RuntimeSceneReadinessCapture.IzakayaPrepReady);
         if (_gameFocusOverlay == null && !visible && !preparing) return;
         // 委托只读取现有媒体缓存，渲染器在后台调用；Unity解码由它在主线程限量完成。
-        // 永久穿透的面板没有任何输入、拖动保存或自动暂停回调。
-        _gameFocusOverlay ??= new RuntimeGameFocusOverlay(
-            (generation, key) => _gameMediaService?.Image(generation, key), message => _log?.LogWarning(message));
+        // 仅把布局仓库交给已命中自有把手的松手回调；后台保存不访问游戏或控制器。
+        if (_gameFocusOverlay == null)
+        {
+            // 用户本次运行才启用显示时在这里补注册。若当前游戏版本不能隔离原生交互，只启用正文。
+            var guarded = RuntimeFocusGamePointerGuard.TryInstall(message => _log?.LogWarning(message));
+            _gameFocusOverlay = new RuntimeGameFocusOverlay((generation, key) => _gameMediaService?.Image(generation, key),
+                message => _log?.LogWarning(message), guarded ? store.SaveLayoutAsync : null) { AmountPresented = RecordFocusAmount };
+        }
         // 只读取快照内已冻结的两个列表长度，完整性与内容过滤和 Compose 共用同一判定。
         // 配置或媒体切换立即应用。让帧时不提前读权限作用域，也不标记此快照已消费。
         if (visible && (_gameFocusAppliedState == null || ReferenceEquals(state, _gameFocusAppliedState)
@@ -72,7 +95,7 @@ internal sealed partial class StewardOverlayController
                 frame = GameFocusOverlayProjection.Compose(snapshot!, plans, state.Settings, mediaGeneration, sourceScope);
             }
             using (RuntimePerformanceDiagnostics.MeasureFrameDetail("ui.focus.apply"))
-                _gameFocusOverlay.Apply(state.Settings, frame);
+                _gameFocusOverlay.Apply(state.Settings, frame, state.Revision);
             _gameFocusAppliedState = state;
             _gameFocusAppliedSnapshot = snapshot;
             _gameFocusAppliedPlans = plans;

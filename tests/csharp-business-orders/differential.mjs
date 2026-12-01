@@ -1,3 +1,4 @@
+import { legacyOrderFields } from './legacy-order-fields.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -78,7 +79,9 @@ try {
       if (a.operation === 'reconcile') return ui.reconcileGameUiTarget(a.target, a.sources);
       return a.operation === 'rare-source' ? ui.buildRareGameUiTargetSource(a.order) : ui.buildNormalGameUiTargetSource(a.order);
     }
-    const result = service.buildOrderRecommendations(a.orders, a.runtime, service.buildRareCustomerMap(a.data), service.createRecommendationCacheStore(), a.favorites, a.customRecipes, a.preferences, a.activeRareGuests, a.specialBusiness, a.specialBusinessRejectedRecipeKeys, a.data, { usage: a.usage });
+    // 冻结版仍需要旧收藏参数；参照组使用退役后的空数据，其他偏好与原输入逐项相同。
+    const legacyReferencePreferences = { ...a.preferences, ...{ pinFavoriteRecipeEnabled: false, pinFavoriteBeverageEnabled: false, autoPrepRecipeFavoritesOnly: false, autoPrepBeverageFavoritesOnly: false } };
+    const result = service.buildOrderRecommendations(a.orders, a.runtime, service.buildRareCustomerMap(a.data), service.createRecommendationCacheStore(), { version: 1, recipes: [], beverages: [] }, a.customRecipes, legacyReferencePreferences, a.activeRareGuests, a.specialBusiness, a.specialBusinessRejectedRecipeKeys, a.data, { usage: a.usage });
     result.recommendations.sort((a, b) => compareDisplayOrder(a.order, b.order));
     result.recommendationIssues.sort((a, b) => compareDisplayOrder(a.order, b.order));
     const normalOrders = [...(a.normalOrders ?? [])].sort(compareDisplayOrder);
@@ -104,6 +107,15 @@ try {
     add('rule', { specialBusiness: s, role }); add('requires', { specialBusiness: s, role }); add('wire', { specialBusiness: s, role, generation: 3 });
   }
   const baseline = add('orders', base, 'ordinary-order');
+  // 给旧模型也提供真实形状的材料 ID。主选及原详情继续逐字段比对冻结 TS，
+  // 同时确保这一用例实际经过新增备选输出，而非因库存身份缺失跳过。
+  // 该夹具的实际首选定价 170；预留充足预算用于验证有库存的正例，预算阻断另有专项。
+  const normalDisplayLabel = 'normal-display-alternatives';
+  add('orders', { ...base, specialBusiness: special, orders: [],
+    normalOrders: [{ ...normal, fund: 500, specialBusinessRole: 'wacky-target-order',
+      foodPreferenceTags: ['鲜', '素', '甜'], beveragePreferenceTags: ['水果', '低酒精'] }],
+    data: { ...data, recipes: recipes.map((recipe, index) => ({ ...recipe, ingredientIds: [ingredients[index].id] })) },
+  }, normalDisplayLabel);
   // 完整订单入口必须保留新增酒水厌恶；特殊画像即使没有营业地点，也应通过精确 ID
   // 映射携带相同事实。这里验证最终 customer、demand、评分排序和展示行的完整 JSON。
   const beverageHateCustomer = { ...customer, beverageNegativeTags: ['低酒精'] };
@@ -223,7 +235,7 @@ try {
   }
   // 缓存键归约后，必须重新核实每笔当前订单，再决定能否复用纯方案。以下各组保持
   // 同一个真实 C# 缓存进程，TS oracle 每次重新计算；同时检查命中/失效及当前 order，
-  // 避免“输出看似相同”掩盖任务身份、收藏限定或特殊经营规划键遗漏。
+  // 避免“输出看似相同”掩盖任务身份或特殊经营规划键遗漏。
   const semanticCacheCases = [];
   const addSemanticCacheCase = (label, args, expectation, missionActive) => {
     add('orders-cached', args, label);
@@ -244,23 +256,11 @@ try {
     orders: [{ ...nextMissionOrder, missionRecipePriority: { ...firstPriority,
       traceId: nextMissionOrder.traceId, deskCode: nextMissionOrder.deskCode } }] }, 'hit', true);
 
-  // 明确启用自动化与两个收藏限定，否则 automationAllowed 变化可能仍归约成相同的
-  // 空策略。使用真实已有可执行方案作为收藏，确保测试确实走到合法方案而非缺目录分支。
-  const favoritePlan = baseline.recommendations[0].executionPlans.find(plan =>
-    plan.beverage.beverage.id !== pair.beverage.beverage.id) ?? baseline.recommendations[0].executionPlans.at(-1);
-  assert.ok(favoritePlan, '收藏策略缓存夹具必须有合法执行方案。');
-  const policyCacheBase = { ...semanticBase, dataSignature: 'semantic-favorite-policy-cache',
-    data: cacheGroupData('semantic-favorite-policy'),
-    preferences: normalizePreferences({ automationEnabled: true,
-      autoRareOrderEnabled: true, autoPrepStartCooking: true, autoPrepTakeBeverage: true,
-      autoPrepRecipeFavoritesOnly: true, autoPrepBeverageFavoritesOnly: true,
-      pinFavoriteRecipeEnabled: false, pinFavoriteBeverageEnabled: false }),
-    favorites: { ...base.favorites,
-      recipes: [{ customerId: 3, foodTag: '鲜', recipeId: favoritePlan.food.recipe.id,
-        extraIngredientIds: favoritePlan.food.extraIngredients.map(value => value.id) }],
-      beverages: [{ customerId: 3, beverageTag: '水果', beverageId: favoritePlan.beverage.beverage.id }] } };
-  for (const [suffix, allowed, expectation] of [['allowed', true, 'first'], ['not-allowed', false, 'miss'], ['allowed-again', true, 'hit']]) {
-    addSemanticCacheCase(`semantic-favorite-policy-${suffix}`, { ...policyCacheBase,
+  // 手动暂停只约束现场动作；同一业务输入仍可复用已经算出的推荐。
+  const policyCacheBase = { ...semanticBase, dataSignature: 'semantic-automation-policy-cache',
+    data: cacheGroupData('semantic-automation-policy') };
+  for (const [suffix, allowed, expectation] of [['allowed', true, 'first'], ['not-allowed', false, 'hit'], ['allowed-again', true, 'hit']]) {
+    addSemanticCacheCase(`semantic-automation-policy-${suffix}`, { ...policyCacheBase,
       orders: [{ ...order, traceId: `R-policy-${suffix}`, automationAllowed: allowed }] }, expectation);
   }
 
@@ -314,7 +314,13 @@ try {
   let failed = 0;
   for (const [i, fixture] of fixtures.entries()) {
     const response = JSON.parse(lines[i]);
-    try { assert.equal(response.ok, true, response.error); assert.deepStrictEqual(response.result, fixture.expected); }
+    try {
+      assert.equal(response.ok, true, response.error);
+      // 新版唯一新增的分组树单独核验，冻结版对其余订单字段继续做完整比较。
+      if (fixture.label === normalDisplayLabel)
+        assert.ok(response.result.normalOrderDetailPlans[0].displayGroups.length > 0);
+      assert.deepStrictEqual(legacyOrderFields(response.result), fixture.expected);
+    }
     catch (error) { failed++; console.error(`FAIL ${i} ${fixture.label}: ${String(error.message).slice(0, 6000)}`); if (failed === 1) writeFileSync('tests/csharp-business-orders/last-failure.json', JSON.stringify({ fixture, actual: response }, null, 2)); if (failed >= 6) break; }
   }
   assert.equal(failed, 0, '订单领域存在 TS/C# 语义差异。');

@@ -62,12 +62,10 @@ function inspectPe(file, prepared) {
 }
 
 /** 对实际导入设置交付门禁；新插件若增加另一种 VC 依赖，必须先审查再扩展交付集合。 */
-export function validateRuntimeImports(records, updaterImports = null) {
+export function validateRuntimeImports(records) {
   for (const record of records) for (const name of record.imports.filter(name => vcImport.test(name))) {
     requireValue(runtimeFileNames.includes(name), `未审查的 VC 运行库依赖：${record.path} -> ${name}`);
   }
-  if (updaterImports) requireValue(!updaterImports.some(name => vcImport.test(name)),
-    '独立 updater 仍动态依赖 VC 运行库；检查根 .cargo/config.toml 和覆盖它的 RUSTFLAGS。');
 }
 
 /** VS 的 Redist 目录版本与签名 DLL 的服务补丁号可能不同，不能把目录名冒充文件版本。
@@ -137,7 +135,7 @@ function inspectBundle(directory, prepared) {
 }
 
 /** build-windows 调用补齐；打包调用只读模式复核当前工具链来源、DLL字节和真实PE导入。 */
-export function verifyWindowsRuntime(directory, prepared, {complete=false,updater=null} = {}) {
+export function verifyWindowsRuntime(directory, prepared, {complete=false} = {}) {
   requireValue(process.platform === 'win32', 'Windows 运行库校验需要 Windows 主机。');
   realPath(directory); const sources=readRuntimeSource(prepared);
   const notice=path.join(repository,'NOTICE'); const noticeHash=sha256(readFileSync(notice));
@@ -151,20 +149,20 @@ export function verifyWindowsRuntime(directory, prepared, {complete=false,update
     requireValue(sha256(readFileSync(file)) === entry.sha256, `Windows 包中的 ${entry.name} 与锁定 VS 来源不一致。`);
   }
   requireValue(existsSync(path.join(directory,noticeName)) && sha256(readFileSync(path.join(directory,noticeName)))===noticeHash,'Windows 包缺少当前第三方许可声明。');
-  const records=inspectBundle(directory,prepared); const updaterRecord=updater?inspectPe(updater,prepared):null;
-  validateRuntimeImports(records,updaterRecord?.imports);
+  const records=inspectBundle(directory,prepared);
+  validateRuntimeImports(records);
   return {schemaVersion:1,profile:prepared.profile,visualStudioVersion:prepared.identity.visualStudioVersion,
     redistDirectoryVersion:prepared.identity.vcRuntimeVersion,runtimeFiles:sources.map(({source,...record})=>record),
-    noticeSha256:noticeHash,peFiles:records,updater:updaterRecord,executedPayloads:false};
+    noticeSha256:noticeHash,peFiles:records,executedPayloads:false};
 }
 
 if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   try {
-    const [mode,directory,updater]=process.argv.slice(2);
-    requireValue(['complete','verify'].includes(mode)&&directory&&process.argv.length<=5,'用法：windows-runtime.mjs complete|verify <Windows目录> [updater.exe]');
+    const [mode,directory]=process.argv.slice(2);
+    requireValue(['complete','verify'].includes(mode)&&directory&&process.argv.length===4,'用法：windows-runtime.mjs complete|verify <Windows目录>');
     const prepared=prepareWindowsToolchain();
     if(mode==='complete')verifyProjectToolchain(path.join(repository,'apps/companion-flutter'),prepared);
-    const evidence=verifyWindowsRuntime(path.resolve(directory),prepared,{complete:mode==='complete',updater});
+    const evidence=verifyWindowsRuntime(path.resolve(directory),prepared,{complete:mode==='complete'});
     console.log(JSON.stringify(evidence,null,2));
   }catch(error){console.error(error.message);process.exitCode=1;}
 }

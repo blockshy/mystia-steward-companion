@@ -13,7 +13,6 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
-#include <regex>
 #include <stdexcept>
 #include <thread>
 #include "focus_transition.h"
@@ -133,7 +132,7 @@ bool ValidCommand(const std::string& text) {
   std::istringstream input(text); std::string line;
   std::getline(input, line);
   if (line == "mystia-companion-v2:identity") return text == "mystia-companion-v2:identity\n";
-  if (line != "mystia-companion-v2:show" && line != "mystia-companion-v2:toggle" && line != "mystia-companion-v2:exit") return false;
+  if (line != "mystia-companion-v2:show" && line != "mystia-companion-v2:toggle") return false;
   std::vector<std::string> arguments;
   while (std::getline(input, line)) {
     if (line.empty()) continue;
@@ -158,12 +157,12 @@ void ServeControl() {
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&limit), sizeof(limit));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&limit), sizeof(limit));
     std::string request; char buffer[512];
-    // 调用方写完后以 shutdown(SD_SEND) 结束请求；无参数 exit 单行可提前结束读取。
+    // 调用方写完后以 shutdown(SD_SEND) 结束请求。
     while (request.size() <= 4096) {
       int size = recv(client, buffer, sizeof(buffer), 0);
       if (size <= 0) break;
       request.append(buffer, static_cast<size_t>(size));
-      if (request == "mystia-companion-v2:exit\n") break;
+
     }
     bool accepted = ValidCommand(request);
     const bool identity_only = request == "mystia-companion-v2:identity\n";
@@ -503,8 +502,7 @@ struct CompanionPlatformBridge::Impl {
       while (std::getline(input, line)) if (!line.empty()) arguments.push_back(line);
       ApplyArguments(arguments);
       ++activation;
-      if (action == "mystia-companion-v2:exit") PostQuitMessage(0);
-      else if (action == "mystia-companion-v2:show") Show();
+      if (action == "mystia-companion-v2:show") Show();
       else if (action == "mystia-companion-v2:toggle") Toggle();
     }
   }
@@ -630,17 +628,6 @@ ErrorOr<bool> CompanionPlatformBridge::PerformWindowAction(const mystia_platform
       case WindowAction::kExit: PostQuitMessage(0); return true;
     }
     return false;
-  } catch (const std::exception& error) { return Error(error); }
-}
-ErrorOr<bool> CompanionPlatformBridge::OpenExternalUrl(const std::string& url) {
-  try {
-    // Dart 的检查不是原生权限边界；完整匹配 ASCII 发布页路径后才交给系统浏览器。
-    // 不接受查询、用户信息、文件路径、任意协议或重定向参数。
-    static const std::regex allowed(R"(^https://github\.com/blockshy/mystia-steward-companion/releases(/latest|/tag/[A-Za-z0-9._-]+)?$)");
-    Require(std::regex_match(url, allowed), "only project release pages may be opened");
-    const std::wstring target(url.begin(), url.end());
-    const auto result = ShellExecuteW(impl_->top, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(result) > 32;
   } catch (const std::exception& error) { return Error(error); }
 }
 ErrorOr<PlatformInput> CompanionPlatformBridge::PollInput() {

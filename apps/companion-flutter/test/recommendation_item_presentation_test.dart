@@ -58,14 +58,6 @@ const _rareFood = <String, Object?>{
     '2': ['鲜'],
   },
 };
-const _savedFood = <String, Object?>{
-  'id': 'saved-food',
-  'customerId': 301,
-  'customerName': '合成稀客',
-  'foodTag': '家常',
-  'recipeId': 10,
-  'extraIngredientIds': [2],
-};
 const _custom = <String, Object?>{
   'id': 'custom-food',
   'mode': 'customer',
@@ -86,6 +78,13 @@ const _custom = <String, Object?>{
 class _RecommendationModel extends FixtureModel {
   @override
   int connectionVersion = 0;
+  @override
+  Map<String, DataMap> gameMediaRecipes = {
+    '10:999': {
+      'ingredientIds': [1],
+      'cookerType': 1,
+    },
+  };
   final bool missingEntityIds;
   _RecommendationModel({this.missingEntityIds = false}) : super(orderCount: 0) {
     catalog = {
@@ -117,23 +116,12 @@ class _RecommendationModel extends FixtureModel {
     snapshot = {
       ...snapshot,
       'recommendationState': {
+        'inventoryReadReady': true,
         'ownedIngredientQty': {'1': 5, '2': -1},
         'ownedBeverageQty': {'30': 4},
       },
     };
     resources = {
-      '/favorites': {
-        'recipes': [_savedFood],
-        'beverages': [
-          {
-            'id': 'saved-beverage',
-            'customerId': 301,
-            'customerName': '合成稀客',
-            'beverageId': 30,
-            'beverageTag': '清爽',
-          },
-        ],
-      },
       '/custom-recipes': {
         'version': 2,
         'activeMode': 'customer',
@@ -150,6 +138,7 @@ class _RecommendationModel extends FixtureModel {
     int? customerId,
     String foodTag = '',
     String beverageTag = '',
+    bool includeDisplayPlans = false,
   }) async {
     pageResult = {
       'recipes': [
@@ -269,22 +258,15 @@ void main() {
     expect(item.summaryTags, ['清爽']);
   });
 
-  test('收藏按food目录ID，自定义核对两个ID且无视先前酒水类别，重复加料保留', () {
+  test('自定义核对两个ID且无视先前酒水类别，重复加料保留', () {
     final model = _RecommendationModel();
     addTearDown(model.dispose);
-    final favorite = recommendationItemView(
-      model,
-      _savedFood,
-      section: RecommendationSection.favorites,
-      food: true,
-    );
     final custom = recommendationItemView(
       model,
       _custom,
       section: RecommendationSection.custom,
       food: false,
     );
-    expect(favorite.name, '合成料理');
     expect(custom.name, '合成料理');
     expect(custom.kind, MenuItemKind.food);
     expect(custom.extras!.map((entry) => entry.name), ['蘑菇', '蘑菇']);
@@ -293,7 +275,6 @@ void main() {
     expect(custom.activeTags, isEmpty);
     expect(custom.summaryTagLabel, '标签');
     expect(custom.summaryTags, ['家常']);
-    expect(favorite.summaryTags, ['家常']);
   });
 
   test('目录重复ID、配方编号错配和未完整读取均不错误补全', () {
@@ -341,7 +322,16 @@ void main() {
       section: RecommendationSection.rare,
       food: true,
     );
-    expect(item.ingredients!.single.stock, '未知');
+    // 媒体配方给出独立 ID 时可确定真实库存；撤下这一证据后，同名目录无法恢复数量。
+    expect(item.ingredients!.single.stock, '5');
+    model.gameMediaRecipes = {};
+    final withoutIdentity = recommendationItemView(
+      model,
+      _rareFood,
+      section: RecommendationSection.rare,
+      food: true,
+    );
+    expect(withoutIdentity.ingredients!.single.stock, '未知');
     expect(item.extras, isNull);
     expect(menuStockText(-2), '未知');
     expect(menuStockText(double.infinity), '未知');
@@ -461,7 +451,7 @@ void main() {
 
   for (final width in [1280.0, 640.0, 390.0]) {
     for (final scale in [100, 150]) {
-      testWidgets('四类页面统一完整外层及酒水→自定义类别 $width/$scale', (tester) async {
+      testWidgets('三类页面统一完整外层及酒水→自定义类别 $width/$scale', (tester) async {
         final model = _RecommendationModel();
         await open(tester, model, width: width, scale: scale);
         expect(outer(tester).item.ingredients!.single.name, '豆腐');
@@ -484,28 +474,12 @@ void main() {
           id: 30,
         );
         await tap(tester, '稀客');
+        await tap(tester, '酒水参考');
         expect(_facts(outer(tester).item)['酒水点单'], '满足');
-        await tap(tester, '料理');
+        await tap(tester, '料理参考');
         expect(outer(tester).item.extras!.single.name, '蘑菇');
         expect(_facts(outer(tester).item)['加料成本'], '6');
-        await tap(tester, '收藏');
-        expect(outer(tester).item.name, '合成料理');
-        entityNames(
-          tester,
-          food: true,
-          count: width >= 900 ? 2 : 1,
-          scale: scale,
-          id: 10,
-        );
-        await tap(tester, '酒水');
-        expect(outer(tester).item.name, '合成酒水');
-        entityNames(
-          tester,
-          food: false,
-          count: width >= 900 ? 2 : 1,
-          scale: scale,
-          id: 30,
-        );
+        await tap(tester, '酒水参考');
         await tap(tester, '自定义配方');
         // 新版以客人/料理分组，窄屏先进入该主体的绑定名单，完整菜品组件位于组内。
         if (width < 900) {
@@ -521,6 +495,49 @@ void main() {
       });
     }
   }
+
+  testWidgets('推荐页的料理、配方在窄屏切换详情后保留，厨具只跟随当前媒体代次', (tester) async {
+    final model = _RecommendationModel();
+    await open(tester, model, width: 390, scale: 150);
+    await tap(tester, '稀客');
+    await tap(tester, '料理参考');
+    final cooker = find.byWidgetPredicate(
+      (widget) =>
+          widget is EntityImage && widget.kind == EntityImageKind.cooker,
+    );
+    expect(tester.widget<EntityImage>(cooker).id, 1);
+    expect(find.text('配方'), findsOneWidget);
+    expect(find.text('+'), findsOneWidget);
+    // 独立推荐的酒水标签页仍是独立候选，不产生属于某种料理的酒水1。
+    expect(find.text('酒水1'), findsNothing);
+    await tap(tester, '合成料理');
+    final detail = find.byKey(const ValueKey('dense-detail-surface'));
+    expect(
+      find.descendant(of: detail, matching: find.text('配方')),
+      findsNothing,
+    );
+    await tap(tester, '制作配方');
+    expect(
+      find.descendant(of: detail, matching: find.text('料理')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: detail, matching: find.text('配方')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: detail, matching: find.text('+')),
+      findsOneWidget,
+    );
+    expect(tester.widget<EntityImage>(cooker).id, 1);
+    // 模拟断线或切换游戏来源后撤回图片索引；保留原有名称，拒绝按“煮锅”猜图片。
+    model.gameMediaRecipes = {};
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(tester.widget<EntityImage>(cooker).id, isNull);
+    expect(find.text('煮锅'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('缺少实体ID的推荐外层与窄屏详情仍统一图文名称，不用游戏配方编号猜图', (tester) async {
     final model = _RecommendationModel(missingEntityIds: true);
@@ -541,7 +558,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('详情仅保留增量说明，收藏移除载荷保持原存储ID', (tester) async {
+  testWidgets('详情仅保留增量说明', (tester) async {
     final model = _RecommendationModel();
     await open(tester, model);
     final details = find.byKey(const ValueKey('dense-detail-surface'));
@@ -553,14 +570,6 @@ void main() {
       find.descendant(of: details, matching: find.byType(MenuItemDetails)),
       findsOneWidget,
     );
-    await tap(tester, '收藏');
-    await tap(tester, '移除收藏');
-    expect(model.writes.last.$1, '/favorites/remove-recipe');
-    expect(model.writes.last.$2, {'id': 'saved-food'});
-    await tap(tester, '酒水');
-    await tap(tester, '移除收藏');
-    expect(model.writes.last.$1, '/favorites/remove-beverage');
-    expect(model.writes.last.$2, {'id': 'saved-beverage'});
     await tester.pumpWidget(const SizedBox());
   });
 

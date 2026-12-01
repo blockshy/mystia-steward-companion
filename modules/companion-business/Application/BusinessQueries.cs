@@ -79,18 +79,18 @@ public static class BusinessQueries
     /// 返回视图只能在当前同步编码和求解段内使用；旧BuildOrderPayload继续返回独立可变值树。
     /// </summary>
     public static OrderRecommendationInput BuildOrderInput(JsonObject snapshot, JsonObject data, JsonObject preferences,
-        JsonObject favorites, JsonObject customRecipes, JsonArray rejectedRecipeKeys)
-        => new(snapshot, data, preferences, favorites, customRecipes, rejectedRecipeKeys);
+        JsonObject customRecipes, JsonArray rejectedRecipeKeys)
+        => new(snapshot, data, preferences, customRecipes, rejectedRecipeKeys);
 
     public static JsonObject BuildOrderPayload(JsonObject snapshot, JsonObject data, JsonObject preferences,
-        JsonObject favorites, JsonObject customRecipes, JsonArray rejectedRecipeKeys)
+        JsonObject customRecipes, JsonArray rejectedRecipeKeys)
     {
         var payload = Object(
         ("orders", Obj(snapshot["nightBusiness"])["orders"] ?? new JsonArray()),
         ("normalOrders", Obj(snapshot["normalBusiness"])["orders"] ?? new JsonArray()),
         ("activeRareGuests", Obj(snapshot["nightBusiness"])["activeRareGuests"] ?? new JsonArray()),
         ("runtime", snapshot["recommendationState"]), ("specialBusiness", snapshot["specialBusiness"]),
-        ("favorites", favorites), ("customRecipes", customRecipes), ("preferences", preferences), ("data", data),
+        ("customRecipes", customRecipes), ("preferences", preferences), ("data", data),
         ("specialBusinessRejectedRecipeKeys", rejectedRecipeKeys),
         ("includeNormalOrderDetails", true), ("includeNormalExecutionTargets", true), ("usage", "display"));
         // 等待条是不断变化的只读观察，不影响料理/酒水需求或候选资格。Object已创建独立树，
@@ -102,7 +102,7 @@ public static class BusinessQueries
 
     /// <summary>在服务端权威上下文中执行只读页面查询，缺失输入时返回明确空结果。</summary>
     public static JsonObject EvaluatePage(JsonObject query, JsonObject snapshot, JsonObject data, JsonObject preferences,
-        JsonObject favorites, JsonObject customRecipes, OrderCandidateCache? cache = null)
+        JsonObject customRecipes, OrderCandidateCache? cache = null)
     {
         cache ??= new OrderCandidateCache();
         query = BusinessProtocol.ValidatePageQuery(query);
@@ -111,9 +111,9 @@ public static class BusinessQueries
         // 这里完整保留两类页面实际消费的派生集合/上下文；库存、锁定类型、流行标签和预算策略等仍会失效。
         // 实际求解继续接收原始输入，宿主也仍逐次验证输入版本、来源和权限，不由缓存命中取得当前资格。
         var input = Object(("query", query), ("runtime", BuildPageCacheRuntimeInput(snapshot["recommendationState"], data, preferences)), ("data", data),
-            ("preferences", preferences), ("favorites", favorites), ("customRecipes", customRecipes));
+            ("preferences", preferences), ("customRecipes", customRecipes));
         return cache.Page(input, () => EvaluatePageCore(query, snapshot["recommendationState"], data,
-            preferences, favorites, customRecipes, cache));
+            preferences, customRecipes, cache));
     }
 
     /// <summary>
@@ -134,11 +134,11 @@ public static class BusinessQueries
 
     /// <summary>生成页面纯展示投影；所有高成本配对和排序都位于完整输入缓存内。</summary>
     private static JsonObject EvaluatePageCore(JsonObject query, JsonNode? runtime, JsonObject data,
-        JsonObject preferences, JsonObject favorites, JsonObject customRecipes, OrderCandidateCache cache)
+        JsonObject preferences, JsonObject customRecipes, OrderCandidateCache cache)
     {
         var kind = Str(query["kind"]);
         var sets = Cookers.BuildRuntimeSets(runtime, data);
-        if (sets == null || Str(data["source"]) != "runtime") return Empty(kind);
+        if (sets == null || Str(data["source"]) != "runtime") return Empty(query);
         if (kind == "normal")
         {
             var context = Object(("availableRecipeIds", sets["recipeIds"]), ("availableBeverageIds", sets["beverageIds"]),
@@ -152,9 +152,8 @@ public static class BusinessQueries
         }
         var customer = Objects(data["rareCustomers"]).SingleOrDefault(item => Num(item["id"]) == Num(query["customerId"], -1));
         var foodTag = Str(query["foodTag"]); var beverageTag = Str(query["beverageTag"]);
-        if (customer == null || foodTag.Length == 0 || beverageTag.Length == 0) return Empty(kind);
+        if (customer == null || foodTag.Length == 0 || beverageTag.Length == 0) return Empty(query);
         var candidateContext = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(Obj(runtime), sets, preferences, data);
-        var sortContext = RuntimeRecommendationSupport.BuildRecommendationPlanSortContext(favorites, (int)Num(customer["id"]), foodTag, beverageTag, preferences);
         var demand = Object(("type", "rare-tag-order"), ("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag));
         var foods = cache.Food(data, demand, candidateContext);
         var custom = CustomRecipes.BuildCustomFoodCandidates(Object(("customRecipes", customRecipes), ("data", data),
@@ -163,9 +162,20 @@ public static class BusinessQueries
         var beverages = cache.Beverage(data, demand, candidateContext);
         var rowOptions = Object(("variantLimitPerBase", preferences["recipeVariantLimitPerBase"]), ("limit", 8),
             ("budget", candidateContext["budget"]), ("budgetPolicy", candidateContext["budgetPolicy"]),
-            ("sortProfile", preferences["recommendationSortProfile"]), ("sortContext", sortContext));
-        return Object(("kind", kind), ("recipes", OrderRecommendationService.DeriveRecipeRowsFromCandidates(foods, beverages, rowOptions)),
+            ("sortProfile", preferences["recommendationSortProfile"]));
+        var result = Object(("kind", kind), ("recipes", OrderRecommendationService.DeriveRecipeRowsFromCandidates(foods, beverages, rowOptions)),
             ("beverages", OrderRecommendationService.DeriveBeverageRowsFromCandidates(beverages, foods, rowOptions)));
+        // 查询不指向任何现场桌位。共用同一轮生成的候选，不能从独立排行拼接、读取别桌资金或授予执行资格。
+        if (Bool(query["includeDisplayPlans"]))
+            result["displayPlans"] = OrderRecommendationService.BuildManualRarePlans(customer, demand, candidateContext,
+                foods, beverages, preferences["recommendationSortProfile"]);
+        return result;
     }
-    private static JsonObject Empty(string kind) => Object(("kind", kind), ("recipes", new JsonArray()), ("beverages", new JsonArray()));
+    /// <summary>无完整输入时也返回请求的只读结果形状，供界面区分空方案与尚未返回的结果。</summary>
+    private static JsonObject Empty(JsonObject query)
+    {
+        var result = Object(("kind", query["kind"]), ("recipes", new JsonArray()), ("beverages", new JsonArray()));
+        if (Bool(query["includeDisplayPlans"])) result["displayPlans"] = new JsonArray();
+        return result;
+    }
 }

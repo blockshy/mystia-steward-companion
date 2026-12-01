@@ -9,7 +9,6 @@ using BepInEx.Logging;
 using MystiaStewardCompanion.Core;
 using MystiaStewardCompanion.Plugin;
 using MystiaStewardCompanion.Save;
-using MystiaStewardCompanion.Updates;
 using MystiaStewardCompanion.GameMedia;
 
 namespace MystiaStewardCompanion.LocalApi;
@@ -70,8 +69,7 @@ internal sealed partial class LocalApiServer : IDisposable
     private readonly Func<string, string, RareGuestInvitationResult> _listRareGuestInvitations;
     private readonly Func<string, string, RareGuestInvitationWriteExpectation, LocalApiWritePermit, RareGuestInvitationResult> _inviteAllRareGuests;
     private readonly Func<int, string, RareGuestInvitationWriteExpectation, LocalApiWritePermit, RareGuestInvitationResult> _inviteRareGuest;
-    private readonly UpdateService _updateService;
-    private readonly FavoriteStore _favoriteStore;
+
     private readonly CustomRecipeStore _customRecipeStore;
     private readonly CompanionDeviceAuthorityStore _deviceAuthorityStore;
     private readonly GameMediaService? _gameMediaService;
@@ -145,8 +143,7 @@ internal sealed partial class LocalApiServer : IDisposable
         Func<string, string, RareGuestInvitationResult> listRareGuestInvitations,
         Func<string, string, RareGuestInvitationWriteExpectation, LocalApiWritePermit, RareGuestInvitationResult> inviteAllRareGuests,
         Func<int, string, RareGuestInvitationWriteExpectation, LocalApiWritePermit, RareGuestInvitationResult> inviteRareGuest,
-        UpdateService updateService,
-        FavoriteStore favoriteStore,
+
         CustomRecipeStore customRecipeStore,
         CompanionDeviceAuthorityStore deviceAuthorityStore,
         ManualLogSource log,
@@ -185,8 +182,7 @@ internal sealed partial class LocalApiServer : IDisposable
         _listRareGuestInvitations = listRareGuestInvitations;
         _inviteAllRareGuests = inviteAllRareGuests;
         _inviteRareGuest = inviteRareGuest;
-        _updateService = updateService;
-        _favoriteStore = favoriteStore;
+
         _customRecipeStore = customRecipeStore;
         _deviceAuthorityStore = deviceAuthorityStore;
         _gameMediaService = gameMediaService;
@@ -247,7 +243,7 @@ internal sealed partial class LocalApiServer : IDisposable
                 _clientHandlers.StartAccepting();
                 StartListener("loopback", BindAddress, lanCandidate: null);
                 ApplyLanSettingsCore(_lanEnabled, _lanBindHost);
-                _updateService.StartAutoCheckScheduler();
+
                 StartBusinessHost();
                 _log.LogInfo($"Local API loopback listener is available at {BaseUrl}. LAN listener is an optional add-on for trusted private networks.");
             }
@@ -299,7 +295,6 @@ internal sealed partial class LocalApiServer : IDisposable
             _running = false;
             _lanSettingsApplied = false;
             _clientHandlers.StopAccepting();
-            _updateService.BeginShutdown();
             StopAllListeners();
         }
 
@@ -307,8 +302,6 @@ internal sealed partial class LocalApiServer : IDisposable
         {
             _log.LogWarning("Local API client handlers did not stop within three seconds.");
         }
-
-        _updateService.Dispose();
     }
 
     public void ApplyLanSettings(bool lanEnabled, string lanBindHost)
@@ -606,9 +599,7 @@ internal sealed partial class LocalApiServer : IDisposable
                 var queuedWrite = IsQueuedManualWrite(path);
                 var mutatesBusinessInput = IsBusinessInputMutation(path) && !queuedWrite;
                 // 库存/邀请的 HTTP 线程会等待 Unity，不能持锁等待。它们携带许可到实际执行处复核。
-                // 下载/安排安装在入口接收一次明确意图，不让长网络等待阻塞权威切换和业务循环。
-                var holdsAuthority = mutatesBusinessInput || manualWrite != null && !queuedWrite
-                    && path is not ("/updates/download" or "/updates/install-on-exit");
+                var holdsAuthority = mutatesBusinessInput || manualWrite != null && !queuedWrite;
                 if (holdsAuthority) Monitor.Enter(_authorityTransitionLock);
                 try
                 {
@@ -680,25 +671,6 @@ internal sealed partial class LocalApiServer : IDisposable
                         if (updatedConfig.Ok) SetToken(updatedConfig.Token);
                         WriteResponse(stream, 200, "OK", ToJson(updatedConfig));
                         break;
-                    case "/updates/status":
-                        WriteResponse(stream, 200, "OK", ToJson(_updateService.GetStatus()));
-                        break;
-                    case "/updates/check":
-                        WriteResponse(stream, 200, "OK", ToJson(_updateService.CheckForUpdates()));
-                        break;
-                    case "/updates/download":
-                        WriteResponse(stream, 200, "OK", ToJson(_updateService.DownloadUpdate()));
-                        break;
-                    case "/updates/install-on-exit":
-                        // 主设备可以位于局域网另一端；启动游戏电脑上的安装进程还要求真实回环来源。
-                        // 下载仍允许 LAN 主设备发起，不能把此门禁扩展为禁止远程查看或下载。
-                        if (!isLoopbackClient)
-                        {
-                            WriteResponse(stream, 403, "Forbidden", ToJson(new LocalApiErrorDto { Error = "update installation is only allowed from the game PC" }));
-                            break;
-                        }
-                        WriteResponse(stream, 200, "OK", ToJson(_updateService.InstallOnExit()));
-                        break;
                     case "/diagnostics/automation-decision":
                         WriteResponse(stream, 200, "OK", BuildAutomationDecisionDiagnosticJson(query, request));
                         break;
@@ -758,18 +730,6 @@ internal sealed partial class LocalApiServer : IDisposable
                                 ReadIntQuery(query, "guestId", -1),
                                 ReadStringQuery(query, "scope"),
                                 ReadRareGuestInvitationWriteExpectation(query), manualWrite!)));
-                        break;
-                    case "/favorites/add-recipe":
-                        WriteResponse(stream, 200, "OK", AddRecipeFavoriteJson(query));
-                        break;
-                    case "/favorites/remove-recipe":
-                        WriteResponse(stream, 200, "OK", _favoriteStore.RemoveRecipe(ReadStringQuery(query, "id")));
-                        break;
-                    case "/favorites/add-beverage":
-                        WriteResponse(stream, 200, "OK", AddBeverageFavoriteJson(query));
-                        break;
-                    case "/favorites/remove-beverage":
-                        WriteResponse(stream, 200, "OK", _favoriteStore.RemoveBeverage(ReadStringQuery(query, "id")));
                         break;
                     case "/custom-recipes/upsert":
                         WriteResponse(stream, 200, "OK", UpsertCustomRecipeJson(query));
@@ -854,9 +814,6 @@ internal sealed partial class LocalApiServer : IDisposable
                     break;
                 case "/logs/packages":
                     WriteResponse(stream, 200, "OK", ListDiagnosticPackagesJson());
-                    break;
-                case "/favorites":
-                    WriteResponse(stream, 200, "OK", _favoriteStore.GetJson());
                     break;
                 case "/custom-recipes":
                     WriteResponse(stream, 200, "OK", _customRecipeStore.GetJson());
@@ -1577,15 +1534,14 @@ internal sealed partial class LocalApiServer : IDisposable
     }
 
     /// <summary>
-    /// 与 Flutter 手工写入口保持同一权限表。查看设备仍能读取、查询推荐和检查更新；
+    /// 与 Flutter 手工写入口保持同一权限表。查看设备仍能读取资料与查询推荐；
     /// 设备切主/同步等由各自 CAS 协议处理，自动化另有 lease，不能混用这三类权限。
     /// </summary>
     private static bool RequiresPrimaryManualWrite(string path) => path is
-        "/favorites/add-recipe" or "/favorites/remove-recipe" or "/favorites/add-beverage" or "/favorites/remove-beverage"
-        or "/custom-recipes/upsert" or "/custom-recipes/remove" or "/custom-recipes/settings" or "/custom-recipes/update-flags" or "/custom-recipes/move"
+        "/custom-recipes/upsert" or "/custom-recipes/remove" or "/custom-recipes/settings" or "/custom-recipes/update-flags" or "/custom-recipes/move"
         or "/inventory/set" or "/inventory/bulk-set" or "/rare-guests/invite" or "/rare-guests/invite-all" or "/orders/rare/participation"
         or "/logs/config" or "/logs/console" or "/logs/open-folder" or "/logs/export-diagnostics" or "/logs/packages/delete" or "/diagnostics/automation-decision"
-        or "/local-api/config" or "/updates/download" or "/updates/install-on-exit" or "/game-media/reload" or "/ui/focus-overlay";
+        or "/local-api/config" or "/game-media/reload" or "/ui/focus-overlay";
 
     private static bool IsQueuedManualWrite(string path) => path is
         "/inventory/set" or "/inventory/bulk-set" or "/rare-guests/invite" or "/rare-guests/invite-all";
@@ -1733,8 +1689,6 @@ internal sealed partial class LocalApiServer : IDisposable
                     "takeBeverage=" + (ReadBoolQuery(query, "autoTakeBeverage") ?? false),
                     "startCooking=" + (ReadBoolQuery(query, "autoStartCooking") ?? false),
                     "collectCooking=" + (ReadBoolQuery(query, "autoCollectCooking") ?? false),
-                    "recipeFavoritesOnly=" + (ReadBoolQuery(query, "recipeFavoritesOnly") ?? false),
-                    "beverageFavoritesOnly=" + (ReadBoolQuery(query, "beverageFavoritesOnly") ?? false),
                     "rareConcurrency=" + ReadIntQuery(query, "rareConcurrency", 0)),
             };
 
@@ -2049,11 +2003,7 @@ internal sealed partial class LocalApiServer : IDisposable
                 AutoCollectCooking = ReadBoolQuery(query, "autoCollectCooking") ?? false,
                 AutoDeliverFood = ReadBoolQuery(query, "autoDeliverFood") ?? false,
                 AutoCompleteOrder = ReadBoolQuery(query, "autoCompleteOrder") ?? false,
-                RecipeFavoritesOnly = ReadBoolQuery(query, "recipeFavoritesOnly") ?? false,
-                BeverageFavoritesOnly = ReadBoolQuery(query, "beverageFavoritesOnly") ?? false,
                 StopOnError = ReadBoolQuery(query, "stopOnError") ?? true,
-                RecipeFavorite = ReadBoolQuery(query, "recipeFavorite") ?? false,
-                BeverageFavorite = ReadBoolQuery(query, "beverageFavorite") ?? false,
             };
 
             var result = action(request);
@@ -2137,51 +2087,6 @@ internal sealed partial class LocalApiServer : IDisposable
         catch (Exception ex)
         {
             return ToJson(new LocalApiStatusDto { Ok = false, Status = "", Error = ex.Message });
-        }
-    }
-
-    private string AddRecipeFavoriteJson(string query)
-    {
-        if (!int.TryParse(ReadStringQuery(query, "customerId"), out var customerId)
-            || !int.TryParse(ReadStringQuery(query, "recipeId"), out var recipeId))
-        {
-            return "{\"ok\":false,\"favorites\":{\"version\":1,\"recipes\":[],\"beverages\":[]},\"error\":\"invalid favorite recipe parameters\"}";
-        }
-
-        try
-        {
-            return _favoriteStore.AddRecipe(
-                customerId,
-                ReadStringQuery(query, "customerName"),
-                ReadStringQuery(query, "foodTag"),
-                recipeId,
-                ReadIntListQuery(query, "extraIngredientIds"));
-        }
-        catch (Exception ex)
-        {
-            return ToJson(new LocalApiFavoriteMutationDto { Ok = false, Error = ex.Message });
-        }
-    }
-
-    private string AddBeverageFavoriteJson(string query)
-    {
-        if (!int.TryParse(ReadStringQuery(query, "customerId"), out var customerId)
-            || !int.TryParse(ReadStringQuery(query, "beverageId"), out var beverageId))
-        {
-            return "{\"ok\":false,\"favorites\":{\"version\":1,\"recipes\":[],\"beverages\":[]},\"error\":\"invalid favorite beverage parameters\"}";
-        }
-
-        try
-        {
-            return _favoriteStore.AddBeverage(
-                customerId,
-                ReadStringQuery(query, "customerName"),
-                ReadStringQuery(query, "beverageTag"),
-                beverageId);
-        }
-        catch (Exception ex)
-        {
-            return ToJson(new LocalApiFavoriteMutationDto { Ok = false, Error = ex.Message });
         }
     }
 
