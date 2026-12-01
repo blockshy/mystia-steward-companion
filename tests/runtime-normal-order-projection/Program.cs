@@ -83,6 +83,22 @@ for (var scenario = 0; scenario < 6000; scenario++)
     Check(Json(rows) == before, "输出标签与输入共享可变集合");
 }
 
+// 小列表切换到哈希集合前后都应使用序数相等性，首次出现顺序、空标签和输出所有权必须一致。
+foreach (var count in new[] { 0, 1, 7, 8, 9, 32 })
+{
+    var tags = Enumerable.Range(0, count).Select(i => "标签" + i).ToList();
+    tags.AddRange(new[] { "", "Ab", "ab", "Ab" });
+    tags.AddRange(tags.ToArray());
+    var row = new NormalBusinessOrder { FoodPreferenceTags = tags, BeveragePreferenceTags = tags };
+    var expected = LegacyNormalOrderProjection.MergeOrderGroup(new[] { row });
+    var single = new RuntimeNormalOrderProjection().Project(new[] { row }, 1, DateTime.UnixEpoch)[0];
+    Check(single.FoodPreferenceTags.SequenceEqual(expected.FoodPreferenceTags)
+        && single.BeveragePreferenceTags.SequenceEqual(expected.BeveragePreferenceTags), "单来源标签阈值丢失顺序或大小写差异");
+    single.FoodPreferenceTags.Clear();
+    Check(row.FoodPreferenceTags.Count != 0 && single.BeveragePreferenceTags.Count != 0,
+        "单来源的两个输出偏好列表互相共享或污染了输入。");
+}
+
 var projection = new RuntimeNormalOrderProjection();
 var first = new NormalBusinessOrder { OrderKey = "ptr:1", OrderLifecycleSequence = 1, DeskCode = 2, GuestName = "姑获鸟" };
 var nextLife = new NormalBusinessOrder { OrderKey = "ptr:1", OrderLifecycleSequence = 2, DeskCode = 2 };

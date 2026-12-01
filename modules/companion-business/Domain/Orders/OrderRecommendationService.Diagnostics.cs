@@ -62,7 +62,13 @@ public static partial class OrderRecommendationService
         if (Str(context["budgetPolicy"]) == "block" && (!Bool(Obj(context["budget"])["willPayMoney"], true) || remaining != null && minimum != null && minimum > remaining))
             return Make("budget-unavailable", "budget", !Bool(Obj(context["budget"])["willPayMoney"], true) ? "稀客当前不会付款，预算阻止了自动执行。" : $"最低可执行组合价格 {Key(minimum!.Value)}，超过剩余预算 {Key(remaining!.Value)}。");
         if (Num(plans["specialRuleSafe"]) == 0 && (Bool(rule["preferYuyukoPositiveSpell"]) || Bool(rule["requiresHighEvaluation"]) || Str(rule["yuyukoProgressEvaluationMode"]) != "none"))
+        {
+            var forced = WackyEvaluation.ForcedFoodNegativeTag(rule);
+            if (forced.Length > 0 && Strings(Obj(demand["customer"])["negativeTags"]).Contains(forced)
+                && !Strings(Obj(demand["customer"])["positiveTags"]).Contains(forced) && forced != tag)
+                return Make("special-evaluation-unmet", "special-evaluation", $"怪诞料理强制目标「{forced}」是当前稀客厌恶 Tag；计入该扣分后，当前资源下没有可达到完美（ExGood）的完整组合，等待目标变化或资源更新。");
             return Make("special-evaluation-unmet", "special-evaluation", Bool(rule["preferYuyukoPositiveSpell"]) ? "当前资源下没有可预测触发正面符卡的完美（ExGood）组合。" : $"{SpecialBusinessRules.TextOr(Str(rule["reason"]), "特殊经营")}下没有满足评价要求的安全组合。");
+        }
         return Make("execution-plan-missing", "execution-plan", "候选已生成，但当前没有可直接执行的完整料理/酒水组合。");
     }
     private static string Names(string[] values, string empty = "未识别")

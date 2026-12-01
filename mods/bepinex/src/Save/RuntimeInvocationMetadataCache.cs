@@ -1,246 +1,203 @@
-using System.Collections.Concurrent;
 using System.Reflection;
 
 namespace MystiaStewardCompanion.Save;
 
-/// <summary>
-/// 为订单动作缓存反射方法与构造器的纯托管元数据，避免每次原生动作都枚举完整声明表。
-/// </summary>
+/// <summary>为订单动作保存有界的反射声明。每次动作仍以当前实例和参数检查候选并执行。</summary>
 /// <remarks>
-/// 缓存只保存 Type、MethodInfo、ConstructorInfo 和参数声明，不持有游戏实例、IL2CPP wrapper、调用参数或返回值。
-/// 不缓存最终的参数匹配结果：null、by-ref 与 IConvertible 必须继续按每次调用的实际参数解释，
-/// 且重载选择保持原 GetMethods 顺序中的首个匹配，不新增按参数个数或名称猜测的降级路径。
+/// 首笔送酒与开锅会接连首次查询多个名称。在纯托管缓存中按 CLR 类型分桶，使方法和构造器
+/// 共用一份容量统计和框架已有的引用类型字典代码，避免首次执行为两套值类型键编译泛型字典。
+/// 锁只保护表项的查找与接纳；不同键的反射、实际取参及用户给出的参数选择器均在锁外运行。
 /// </remarks>
 internal sealed class RuntimeInvocationMetadataCache
 {
-    private readonly ConcurrentDictionary<LookupKey, Lazy<MethodCandidate[]>> _entries = new();
-    private readonly ConcurrentDictionary<ConstructorLookupKey, Lazy<ConstructorCandidate[]>> _constructors = new();
-    private readonly object _admissionLock = new();
+    private readonly Dictionary<Type, List<Entry>> _byType = new();
     private readonly int _capacity;
+    private int _entryCount;
 
-    /// <summary>
-    /// 设置严格的元数据条目上限。超限查询仍可执行原规则解析，但不保留新键，也不淘汰热键。
-    /// </summary>
     public RuntimeInvocationMetadataCache(int capacity = 128)
     {
         if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
         _capacity = capacity;
     }
 
-    /// <summary>
-    /// 按原有兼容规则查找首个重载；只解析元数据，本方法不会调用目标方法或读取对象状态。
-    /// </summary>
+    /// <summary>依 CLR 返回顺序选首个兼容方法；null、by-ref 与数值转换仍用本次参数判定。</summary>
     public MethodInfo? FindMethod(Type type, string methodName, BindingFlags flags, object?[] arguments)
     {
-        var key = new LookupKey(type, methodName, flags);
-        var entry = GetOrCreateEntry(key);
+        var entry = GetEntry(type, methodName, flags);
         try
         {
-            // Lazy 仅合并同一个键的并发冷解析；解析在容量锁之外，不串行阻塞其它方法键。
-            var candidates = entry.Value;
-            if (candidates.Length == 0) RemoveExactEntry(key, entry);
-            foreach (var candidate in candidates)
-            {
-                if (CanUseParameterTypes(candidate.ParameterTypes, arguments)) return candidate.Method;
-            }
+            foreach (var candidate in ReadEntry(entry))
+                if (CanUseParameters(candidate.Parameters, arguments)) return (MethodInfo)candidate.Member;
             return null;
         }
-        catch
-        {
-            // 元数据暂不可读不作为永久失败。仅删除本次 Lazy，避免误删其它线程已恢复的新条目。
-            RemoveExactEntry(key, entry);
-            throw;
-        }
+        catch { ForgetEntry(entry); throw; }
     }
 
-    /// <summary>
-    /// 按精确的参数声明查找首个方法，供扣料等必须保持固定原生签名的调用使用。
-    /// </summary>
-    /// <remarks>
-    /// 与普通动作匹配共用声明缓存，但不展开 by-ref、不接受 IConvertible，也不调用目标方法。
-    /// 因此 int 与 ref int、bool 与其它可转换类型始终是不同签名。
-    /// </remarks>
+    /// <summary>扣料等操作只接受精确声明。保留 ref 与普通类型的区分，拒绝宽松数值转换。</summary>
     public MethodInfo? FindExactMethod(Type type, string methodName, BindingFlags flags, Type[] parameterTypes)
     {
-        var key = new LookupKey(type, methodName, flags);
-        var entry = GetOrCreateEntry(key);
+        var entry = GetEntry(type, methodName, flags);
         try
         {
-            var candidates = entry.Value;
-            if (candidates.Length == 0) RemoveExactEntry(key, entry);
-            foreach (var candidate in candidates)
+            foreach (var candidate in ReadEntry(entry))
             {
-                if (candidate.DeclaredParameterTypes.SequenceEqual(parameterTypes)) return candidate.Method;
+                var parameters = candidate.Parameters;
+                if (parameters.Length != parameterTypes.Length) continue;
+                var i = 0;
+                while (i < parameters.Length && parameters[i].ParameterType == parameterTypes[i]) i++;
+                if (i == parameters.Length) return (MethodInfo)candidate.Member;
             }
             return null;
         }
-        catch
-        {
-            RemoveExactEntry(key, entry);
-            throw;
-        }
+        catch { ForgetEntry(entry); throw; }
     }
 
     /// <summary>
-    /// 按原反射顺序查找构造器，并由本次调用者按实际对象及数组候选构造参数。
+    /// 送达 setter 要求所有同名候选中恰有一个接受当前值；与普通动作“首个兼容”分开处理。
+    /// 返回命中数供原有诊断使用。实际写入只在调用者重新核验订单后执行一次。
     /// </summary>
-    /// <remarks>
-    /// selectArguments 返回 null 表示继续下一个构造器；委托与生成的参数均不进入缓存。
-    /// 这里只读取声明，不执行构造器。调用者必须在返回后 Invoke 一次，使原生异常原样传播，
-    /// 不会因缓存重试而重复创建料理或其它原生对象。
-    /// </remarks>
-    public ConstructorInfo? FindConstructor(
-        Type type,
-        BindingFlags flags,
-        Func<ParameterInfo[], object?[]?> selectArguments,
-        out object?[]? arguments)
+    public static MethodInfo? FindDeliverySetter(Type type, string methodName, object? value, out int matches)
     {
-        var key = new ConstructorLookupKey(type, flags);
-        var entry = GetOrCreateConstructorEntry(key);
+        matches = 0;
+        MethodInfo? method = null;
+        // CLR 按类型缓存命名查询；送达只需一次短扫描。避免为首个 setter 构建另一条动作缓存项，
+        // 并继续枚举同名重载以发现歧义，不能因命中一个可赋值参数便提前执行。
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        foreach (var member in type.GetMember(methodName, MemberTypes.Method, flags))
+        {
+            if (member is not MethodInfo candidate || candidate.Name != methodName) continue;
+            var parameters = candidate.GetParameters();
+            if (parameters.Length != 1) continue;
+            var argumentType = parameters[0].ParameterType;
+            if (value == null ? argumentType.IsValueType : !argumentType.IsInstanceOfType(value)) continue;
+            matches++;
+            method = candidate;
+        }
+        return matches == 1 ? method : null;
+    }
+
+    /// <summary>返回旧遍历顺序中首个接受本次配方及加料的构造器。参数对象与构造结果不进入缓存。</summary>
+    public ConstructorInfo? FindConstructor(Type type, BindingFlags flags,
+        Func<ParameterInfo[], object?[]?> selectArguments, out object?[]? arguments)
+    {
+        var entry = GetEntry(type, null, flags);
         arguments = null;
         try
         {
-            var candidates = entry.Value;
-            if (candidates.Length == 0) RemoveExactConstructorEntry(key, entry);
-            foreach (var candidate in candidates)
+            foreach (var candidate in ReadEntry(entry))
             {
-                // 参数声明保持惰性，前一个构造器已匹配时不读取后续声明，保留旧循环的短路行为。
                 var selected = selectArguments(candidate.Parameters);
                 if (selected == null) continue;
                 arguments = selected;
-                return candidate.Constructor;
+                return (ConstructorInfo)candidate.Member;
             }
             return null;
         }
-        catch
-        {
-            RemoveExactConstructorEntry(key, entry);
-            throw;
-        }
+        catch { ForgetEntry(entry); throw; }
     }
 
-    /// <summary>
-    /// 供构造器路径按每次实际参数复用同一匹配规则；不会缓存参数或其调用结果。
-    /// </summary>
+    /// <summary>兼容匹配只选择声明，不转换参数，也不捕获实际 Invoke 的异常。</summary>
     public static bool CanUseParameters(ParameterInfo[] parameters, object?[] arguments)
     {
         if (parameters.Length != arguments.Length) return false;
-        for (var index = 0; index < parameters.Length; index++)
+        for (var i = 0; i < parameters.Length; i++)
         {
-            if (!CanUseParameterType(NormalizeParameterType(parameters[index].ParameterType), arguments[index]))
+            var type = parameters[i].ParameterType;
+            if (type.IsByRef) type = type.GetElementType() ?? type;
+            var argument = arguments[i];
+            if (argument == null)
+            {
+                if (type.IsValueType) return false;
+            }
+            else if (!type.IsAssignableFrom(argument.GetType()) && !(type.IsPrimitive && argument is IConvertible))
                 return false;
         }
         return true;
     }
 
-    private Lazy<MethodCandidate[]> GetOrCreateEntry(LookupKey key)
+    private Entry GetEntry(Type type, string? name, BindingFlags flags)
     {
-        if (_entries.TryGetValue(key, out var cached)) return cached;
-        lock (_admissionLock)
+        lock (_byType)
         {
-            if (_entries.TryGetValue(key, out cached)) return cached;
-            var created = new Lazy<MethodCandidate[]>(
-                () => ReadCandidates(key), LazyThreadSafetyMode.ExecutionAndPublication);
-            // 检查与接纳处于同一短锁内，因此并发首次调用也不能突破容量上限。
-            if (_entries.Count + _constructors.Count < _capacity) _entries.TryAdd(key, created);
+            _byType.TryGetValue(type, out var bucket);
+            if (bucket != null)
+                foreach (var entry in bucket)
+                    if (entry.Flags == flags && entry.Name == name) return entry;
+
+            var created = new Entry(type, name, flags);
+            if (_entryCount >= _capacity) return created;
+            if (bucket == null) _byType.Add(type, bucket = new List<Entry>());
+            bucket.Add(created);
+            _entryCount++;
             return created;
         }
     }
 
-    private Lazy<ConstructorCandidate[]> GetOrCreateConstructorEntry(ConstructorLookupKey key)
+    private Candidate[] ReadEntry(Entry entry)
     {
-        if (_constructors.TryGetValue(key, out var cached)) return cached;
-        lock (_admissionLock)
+        var candidates = entry.Candidates.Value;
+        if (candidates.Length == 0) ForgetEntry(entry);
+        return candidates;
+    }
+
+    // 只移除当前实例。超限查询未入表；晚到的失败也不能覆盖其它线程已恢复的同名声明。
+    private void ForgetEntry(Entry entry)
+    {
+        lock (_byType)
         {
-            if (_constructors.TryGetValue(key, out cached)) return cached;
-            var created = new Lazy<ConstructorCandidate[]>(
-                () => key.Type.GetConstructors(key.Flags)
-                    .Select(constructor => new ConstructorCandidate(constructor)).ToArray(),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-            // 方法与构造器使用同一总容量，加入构造器路径不会使缓存上限隐式翻倍。
-            if (_entries.Count + _constructors.Count < _capacity) _constructors.TryAdd(key, created);
-            return created;
+            if (!_byType.TryGetValue(entry.Type, out var bucket) || !bucket.Remove(entry)) return;
+            _entryCount--;
+            if (bucket.Count == 0) _byType.Remove(entry.Type);
         }
     }
 
-    private void RemoveExactConstructorEntry(ConstructorLookupKey key, Lazy<ConstructorCandidate[]> entry)
+    private sealed class Entry
     {
-        ((ICollection<KeyValuePair<ConstructorLookupKey, Lazy<ConstructorCandidate[]>>>)_constructors)
-            .Remove(new KeyValuePair<ConstructorLookupKey, Lazy<ConstructorCandidate[]>>(key, entry));
-    }
+        internal readonly Type Type;
+        internal readonly string? Name;
+        internal readonly BindingFlags Flags;
+        internal readonly Lazy<Candidate[]> Candidates;
 
-    private void RemoveExactEntry(LookupKey key, Lazy<MethodCandidate[]> entry)
-    {
-        ((ICollection<KeyValuePair<LookupKey, Lazy<MethodCandidate[]>>>)_entries)
-            .Remove(new KeyValuePair<LookupKey, Lazy<MethodCandidate[]>>(key, entry));
-    }
-
-    private static MethodCandidate[] ReadCandidates(LookupKey key)
-    {
-        // 不排序、不按“更精确类型”重排：已有调用依赖的是原反射枚举的首个兼容方法。
-        return key.Type.GetMethods(key.Flags)
-            .Where(method => string.Equals(method.Name, key.MethodName, StringComparison.Ordinal))
-            .Select(method => new MethodCandidate(method))
-            .ToArray();
-    }
-
-    private static bool CanUseParameterTypes(Type[] parameterTypes, object?[] arguments)
-    {
-        if (parameterTypes.Length != arguments.Length) return false;
-        for (var index = 0; index < parameterTypes.Length; index++)
+        internal Entry(Type type, string? name, BindingFlags flags)
         {
-            if (!CanUseParameterType(parameterTypes[index], arguments[index])) return false;
+            Type = type;
+            Name = name;
+            Flags = flags;
+            Candidates = new Lazy<Candidate[]>(ReadCandidates, LazyThreadSafetyMode.ExecutionAndPublication);
         }
-        return true;
-    }
 
-    private static Type NormalizeParameterType(Type parameterType)
-        => parameterType.IsByRef ? parameterType.GetElementType() ?? parameterType : parameterType;
-
-    private static bool CanUseParameterType(Type parameterType, object? argument)
-    {
-        // 精确保留原规则：null 不匹配任何值类型（包括 Nullable<T>），其余先检查可赋值关系，
-        // 原始类型再接受 IConvertible；这里只选方法，不提前转换或吞掉 Invoke 的转换异常。
-        if (argument == null) return !parameterType.IsValueType;
-        if (parameterType.IsAssignableFrom(argument.GetType())) return true;
-        return parameterType.IsPrimitive && argument is IConvertible;
-    }
-
-    private readonly record struct LookupKey(Type Type, string MethodName, BindingFlags Flags);
-    private readonly record struct ConstructorLookupKey(Type Type, BindingFlags Flags);
-    private sealed class MethodCandidate
-    {
-        private readonly Lazy<Type[]> _declaredParameterTypes;
-        private readonly Lazy<Type[]> _parameterTypes;
-        public MethodInfo Method { get; }
-        public Type[] DeclaredParameterTypes => _declaredParameterTypes.Value;
-        public Type[] ParameterTypes => _parameterTypes.Value;
-
-        public MethodCandidate(MethodInfo method)
+        private Candidate[] ReadCandidates()
         {
-            Method = method;
-            // 只读取匹配过程实际走到的重载，保持原 FirstOrDefault 的短路语义。
-            // 后面的不相关重载即便参数元数据不可读，也不能使已匹配的前一个重载失败。
-            _declaredParameterTypes = new Lazy<Type[]>(
-                () => method.GetParameters().Select(parameter => parameter.ParameterType).ToArray(),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-            _parameterTypes = new Lazy<Type[]>(
-                () => DeclaredParameterTypes.Select(NormalizeParameterType).ToArray(),
-                LazyThreadSafetyMode.ExecutionAndPublication);
+            // 由 CLR 按名称筛选，避免为有大量继承成员的游戏类型枚举整张方法表。再次精确比名
+            // 保留原来的 Ordinal 规则，包括反射可能按 IgnoreCase 或末尾通配符返回的额外成员。
+            MemberInfo[] members = Name == null ? Type.GetConstructors(Flags) : Type.GetMember(Name, MemberTypes.Method, Flags);
+            var candidates = new Candidate[members.Length];
+            var count = 0;
+            foreach (var member in members)
+                if (member is MethodBase method && (Name == null || method.Name == Name))
+                    candidates[count++] = new Candidate(method);
+            if (count != candidates.Length) Array.Resize(ref candidates, count);
+            return candidates;
         }
     }
 
-    private sealed class ConstructorCandidate
+    private sealed class Candidate
     {
-        private readonly Lazy<ParameterInfo[]> _parameters;
-        public ConstructorInfo Constructor { get; }
-        public ParameterInfo[] Parameters => _parameters.Value;
+        internal readonly MethodBase Member;
+        private ParameterInfo[]? _parameters;
+        internal Candidate(MethodBase member) => Member = member;
 
-        public ConstructorCandidate(ConstructorInfo constructor)
+        // 后面的重载直到被走到才解析。GetParameters 抛错时不保存失败；并发命中可重复
+        // 读取不可变的参数元数据，但发布的仅有一份，任何一次查找都不会调用原生方法。
+        internal ParameterInfo[] Parameters
         {
-            Constructor = constructor;
-            _parameters = new Lazy<ParameterInfo[]>(constructor.GetParameters,
-                LazyThreadSafetyMode.ExecutionAndPublication);
+            get
+            {
+                var published = Volatile.Read(ref _parameters);
+                if (published != null) return published;
+                var fresh = Member.GetParameters();
+                return Interlocked.CompareExchange(ref _parameters, fresh, null) ?? fresh;
+            }
         }
     }
 }

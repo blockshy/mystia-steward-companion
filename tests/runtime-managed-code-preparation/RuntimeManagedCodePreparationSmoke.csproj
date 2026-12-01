@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="fixture/**/*.cs;blocked/**/*.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeManagedCodePreparation.cs" Link="RuntimeManagedCodePreparation.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeManagedCodePreparation.PureDomain.cs" Link="RuntimeManagedCodePreparation.PureDomain.cs" />
+  </ItemGroup>
+</Project>

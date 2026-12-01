@@ -150,4 +150,7 @@ RuntimeOrderArrivalDiagnosticsTests.Run(Check);
 RuntimeCommittedActionRefreshTests.Run(Check, controllerText);
 RuntimeGcPauseDiagnosticsTests.Run(Check);
 RuntimeStageScopeTests.Run(Check);
+RuntimeThreadJitTests.Run(Check);
+RuntimeHookPerformanceDiagnosticsTests.Run(Check);
+FirstOrderFrameTraceTests.Run(Check);
 Console.WriteLine($"Runtime performance diagnostics smoke: PASS ({assertions} assertions plus frame correlation suite)");

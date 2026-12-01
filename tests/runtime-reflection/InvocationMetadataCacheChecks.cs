@@ -12,6 +12,7 @@ internal static class InvocationMetadataCacheChecks
     public static void Run()
     {
         AssertLegacySelectionAndNullSemantics();
+        AssertDeliverySetterAndNamedLookup();
         AssertInvocationAndByRefStayLive();
         AssertFailureAndMissingLookupRecover();
         AssertConcurrentColdLookup();
@@ -45,6 +46,37 @@ internal static class InvocationMetadataCacheChecks
             "静态方法未按原 flags 解析。");
         Equal<MethodInfo?>(null, cache.FindMethod(type, "StaticOnly", InstanceFlags, new object?[] { 3 }),
             "实例与静态方法缓存键必须隔离。");
+    }
+
+    /// <summary>同名扫描保留继承和重载次序；送达必须唯一命中，不能沿用上一次的值类型。</summary>
+    private static void AssertDeliverySetterAndNamedLookup()
+    {
+        var cache = new RuntimeInvocationMetadataCache();
+        var type = typeof(DeliveryProbe);
+        foreach (var value in new object?[] { null, "酒水", new object(), 1 })
+        {
+            var expected = type.GetMethods(InstanceFlags).Where(method =>
+            {
+                if (method.Name != "SetItem") return false;
+                var argument = method.GetParameters().Single().ParameterType;
+                return value == null ? !argument.IsValueType : argument.IsInstanceOfType(value);
+            }).ToArray();
+            var method = RuntimeInvocationMetadataCache.FindDeliverySetter(type, "SetItem", value, out var count);
+            Equal(expected.Length, count, "送达候选数量变化。");
+            Equal(expected.Length == 1 ? expected[0] : null, method, "歧义入口不得写入。");
+            Equal(LegacyFind(type, "SetItem", InstanceFlags, new[] { value }),
+                cache.FindMethod(type, "SetItem", InstanceFlags, new[] { value }), "继承方法选择顺序变化。");
+        }
+        Equal<MethodInfo?>(null, RuntimeInvocationMetadataCache.FindDeliverySetter(type, "Set*", null, out _), "不能把通配符作为动作名称。");
+        Equal<MethodInfo?>(null, cache.FindMethod(type, "setitem", InstanceFlags | BindingFlags.IgnoreCase,
+            new object?[] { null }), "精确名称不能通过忽略大小写退化。");
+    }
+
+    private class DeliveryBase { public void SetItem(object value) { } }
+    private sealed class DeliveryProbe : DeliveryBase
+    {
+        public void SetItem(string value) { }
+        public void SetItem(int value) { }
     }
 
     private static void AssertInvocationAndByRefStayLive()
@@ -175,11 +207,11 @@ internal static class InvocationMetadataCacheChecks
         public bool FailNextScan { get; init; }
         public int Scans => Volatile.Read(ref _scans);
         public CountingType(Type type) : base(type) { }
-        public override MethodInfo[] GetMethods(BindingFlags bindingAttr)
+        public override MemberInfo[] GetMember(string name, MemberTypes type, BindingFlags bindingAttr)
         {
             var count = Interlocked.Increment(ref _scans);
             if (FailNextScan && count == 1) throw new ProbeException();
-            return base.GetMethods(bindingAttr);
+            return base.GetMember(name, type, bindingAttr);
         }
     }
 

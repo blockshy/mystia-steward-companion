@@ -31,11 +31,15 @@ public static partial class RecommendationEngine
         internal readonly bool IsFood;
         internal readonly int Index;
         internal readonly NativeEvaluationResult Native;
+        // 仅启用强制目标窄例外时，负分料理才保存有效厌恶标签；普通/其它模式不额外建集合。
+        // 在候选层计算一次，避免配对组/最终轻量筛选为每个组合重复解析顾客偏好。
+        internal readonly string[] NativeNegativeTags;
         internal readonly double Id, Price, Level, BaseCost, ExtraCost, Pressure, Stock, CustomOrder;
         internal readonly int Positive, Negative, ExtraCount, Warnings, Special, MatchedSpecial;
         internal readonly bool MeetsRequired, HardFailure, HasWarning, CustomPinned, Favorite, Mission;
 
-        internal PairCandidate(JsonObject source, bool food, int index, JsonObject demand, JsonObject sort, Func<JsonObject, JsonObject>? materialize = null)
+        internal PairCandidate(JsonObject source, bool food, int index, JsonObject demand, JsonObject sort,
+            Func<JsonObject, JsonObject>? materialize = null, bool captureFoodNegatives = false)
         {
             Source = source; IsFood = food; Index = index; _materialize = materialize;
             var item = Obj(source[food ? "recipe" : "beverage"]);
@@ -51,6 +55,8 @@ public static partial class RecommendationEngine
             HasWarning = conditions.Any(c => Str(c["status"]) == "warn");
             Warnings = conditions.Count(c => Str(c["status"]) is "warn" or "fail");
             Native = NativeEvaluation.EvaluateCandidatePair(food ? source : null, food ? null : source, demand);
+            NativeNegativeTags = captureFoodNegatives && food && Native.NegativeCount > 0
+                ? NativeEvaluation.MatchedNegativeTags(source, demand, true) : System.Array.Empty<string>();
             CustomPinned = food && Bool(source["customRecipePinned"]);
             CustomOrder = Num(source["customRecipeSortOrder"], 9007199254740991d);
             var key = food ? $"{Key(Num(item["id"]))}:{string.Join(",", Objects(source["extraIngredients"]).Select(x => Num(x["id"])).OrderBy(x => x).Select(Key))}" : "";
@@ -153,7 +159,8 @@ public static partial class RecommendationEngine
             var unavailable = new PairSearchWork { Total = (long)foods.Length * beverages.Length, Pruned = (long)foods.Length * beverages.Length };
             return new(System.Array.Empty<RarePlanValue>(), 0, unavailable);
         }
-        var fs = foods.Select((f, i) => new PairCandidate(f, true, i, demand, sort, materializeFood)).ToArray();
+        var captureFoodNegatives = rule != null && WackyEvaluation.ForcedFoodNegativeTag(rule).Length > 0;
+        var fs = foods.Select((f, i) => new PairCandidate(f, true, i, demand, sort, materializeFood, captureFoodNegatives)).ToArray();
         var bs = beverages.Select((b, i) => new PairCandidate(b, false, i, demand, sort)).ToArray();
         var work = new PairSearchWork { Total = (long)fs.Length * bs.Length };
         if (fs.Length == 0 || bs.Length == 0) return new(System.Array.Empty<RarePlanValue>(), 0, work);
@@ -218,8 +225,8 @@ public static partial class RecommendationEngine
             && YuyukoEvaluation.StoryScore(Math.Max(0, food.Level) + Math.Max(0, drink.Level)) is >= 3 and <= 4;
         if (mode == "retake-tag-order") return evaluation.BaseDemandScore == 2 && evaluation.NegativeCount == 0 && evaluation.EvaluationScore >= 3;
         if (Bool(rule["preferYuyukoPositiveSpell"])) return evaluation.BaseDemandScore == 2 && evaluation.NegativeCount == 0 && evaluation.EvaluationScore >= 4;
-        return !Bool(rule["requiresHighEvaluation"]) || evaluation.NegativeCount == 0 && evaluation.EvaluationScore >= 4
-            && evaluation.ExtraPreferenceScore >= Num(rule["highEvaluationMinPreferenceMatches"]);
+        return !Bool(rule["requiresHighEvaluation"]) || WackyEvaluation.HighEvaluationAllowed(rule,
+            evaluation, food.NativeNegativeTags);
     }
 
     private static (double Min, double Max)[] PairObjectiveRanges(PairCandidate[] foods, PairCandidate[] drinks)

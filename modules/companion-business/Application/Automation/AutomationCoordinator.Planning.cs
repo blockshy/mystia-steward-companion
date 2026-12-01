@@ -103,7 +103,7 @@ public sealed partial class AutomationCoordinator
                     && J.Str(J.Obj(J.Objects(item["executionPlans"]).FirstOrDefault()?["food"])["productKind"]) == "dark-cuisine";
                 AutomationMachine.Waiting(state, "match-order", darkFavoriteConflict
                     ? "黑暗料理无法收藏；请关闭“仅用收藏料理”或手动完成此任务订单。"
-                    : "当前唯一主方案没有满足推荐与收藏限定的完整执行目标。", nowMs);
+                    : RareMissingTargetReason(item), nowMs);
                 continue;
             }
             state["recipeTarget"] ??= J.Clone(targets.Recipe);
@@ -163,6 +163,28 @@ public sealed partial class AutomationCoordinator
             else AddCommand(commands, key, "prepare-rare", payload, nowMs);
             if (++count >= Math.Clamp((int)J.Num(preferences["autoRareConcurrency"], 2), 1, 6)) break;
         }
+    }
+
+    /// <summary>
+    /// 没有主方案时直接传递推荐端首要阻断原因，避免合法的评分/资源等待长期只显示“下一轮匹配”。
+    /// 已有方案却不满足收藏或动作设置时仍使用原说明，不能用另一份候选或诊断绕过用户配置。
+    /// 文本仅用于状态与日志，不参与准入，也不更改失败重试、目标寿命或当前身份验证。
+    /// </summary>
+    private static string RareMissingTargetReason(JsonObject item)
+    {
+        if (!J.Objects(item["executionPlans"]).Any())
+        {
+            var diagnostic = J.Obj(item["blockedDiagnostic"]);
+            var message = J.Str(diagnostic["message"]).Trim();
+            if (message.Length == 0) message = J.Strings(item["blockedMessages"]).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim() ?? "";
+            if (message.Length > 0)
+            {
+                var code = J.Str(diagnostic["code"]).Trim();
+                if (code.Length > 0) message = $"[{code}] {message}";
+                return message.Length <= 512 ? message : message[..512];
+            }
+        }
+        return "当前唯一主方案没有满足推荐与收藏限定的完整执行目标。";
     }
 
     /// <summary>跨普客调度间隔预留其本轮开锅需求，稀客不会抢走同一周期的单个物理槽位。</summary>

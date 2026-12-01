@@ -1,6 +1,6 @@
 # 发布流程
 
-更新日期：2026-11-07
+更新日期：2026-11-08
 
 本文是稳定版和预览版发布的唯一操作手册，负责 GitHub 配置、审批、资产事务和失败处理。本地工具安装与常规构建见[本地开发与构建](local-development.md)，Android 环境与签名见[Android 开发](android-development.md)，发布前测试选择见[验证指南](validation-guide.md)。
 
@@ -18,6 +18,24 @@
 `build-release.ps1` 在构建真实 HTTP 宿主前自动调用 `scripts/restore-bepinex-test-runtime.ps1`。脚本按 `references.lock.json` 中的固定版本下载 BepInEx 原始分发包，验证整包 SHA-256，再按 `tests/flutter-contracts/host/BepInExRuntime.props` 的唯一成员路径、长度及摘要提取 `SemanticVersioning.dll` 到 `temp/flutter-mod-host-runtime`。已有正确文件可复用；已有文件不匹配时保留并停止，不静默覆盖。宿主编译还会再次核验摘要。
 
 该运行库不属于私有编译引用的 7-DLL bundle，也不进入 Mod 成套包。恢复脚本在退出时清理本次下载与提取临时文件；发布 workflow 无论构建成败均清理隔离运行库目录，删除前核对 checkout 内的绝对路径与重解析点。离线环境可以先显式提供同一原始 ZIP，详见[契约测试前置条件](../tests/flutter-contracts/README.md#执行)。这一步只准备测试依赖，不跳过真实 HTTP 验证，也不代替完整发布 workflow 的实际执行证据。
+
+## ReadyToRun Mod 分发
+
+正式 Windows 构建在 Mod 的四个 IL DLL 构建成功后运行 `mods/bepinex/tools/compile-mod-ready-to-run.ps1`。编译器由 `tools/ready-to-run/compiler.lock.json` 固定为 Windows x64 的 .NET 6.0.7 Crossgen2；工具校验 NuGet 原包摘要及解压成员，再使用通过 `references.lock.json` 校验的正式七个编译引用。该步骤不读取本机游戏目录，不把 Unity/BepInEx 参考库打进发布包。
+
+原 IL 保留在 `mods/bepinex/bin/Release`。工具只允许在输入目录的 `ready-to-run` 子目录创建经过审计的 Mod 主 DLL 和构建证据。`package-release.ps1` 在创建打包事务前调用同一工具的 `-VerifyOnly`，重新核验源码身份、四个 IL 输入、编译器/引用锁及 R2R 输出摘要，并执行完整 PE/IL 审计。缺失、过期或不匹配直接停止，不回落到 IL。Business、Contracts、Worker 三库继续取自原 IL，复制到 Mod 与 Worker 后按字节检查一致性；R2R 证据和编译参考库不进入最终包。
+
+普通 `dotnet build` 及纯业务 CI 保持 IL 输出。需要单独重新生成或核验预编译产物时，在锁定开发环境中执行：
+
+```powershell
+pwsh -File mods/bepinex/tools/compile-mod-ready-to-run.ps1 `
+  -InputDirectory mods/bepinex/bin/Release `
+  -OutputDirectory mods/bepinex/bin/Release/ready-to-run `
+  -ReferenceDir mods/bepinex/References
+# 增加 -VerifyOnly 只核验已存在产物，不重新预编译。
+```
+
+审计器只读取字节，比较程序集身份、MVID、全部元数据表/堆（仅允许 MethodDef/FieldRVA 的 RVA 列重定位），并逐项核对所有方法的 IL、签名、局部变量、异常区域、栈深、初始化标志及静态初始化数据。正式构建还对真实产物的独占副本执行[损坏负例专项](../tests/ready-to-run-audit/README.md)。审计证明保留 IL 语义；预编译机器码的实际使用、JIT 减少量和 Unity 行为仍需对应运行时探针及真实游戏验证。此变更不移除既有运行时预热，也不改变订单、推荐或自动化规则。
 
 ## 一次性 GitHub 配置
 

@@ -24,9 +24,13 @@ internal static class RuntimeBackgroundBandMesh
 
     internal static bool TryBuild(IReadOnlyList<BackgroundBandVertex> vertices, IReadOnlyList<int> indices,
         ReadOnlySpan<RuntimeTargetHighlightColor> colors, List<BackgroundBandVertex> output, out string failure,
-        BackgroundBandDirection direction = BackgroundBandDirection.TopToBottom, float edgeSeparatorFraction = 0)
+        BackgroundBandDirection direction = BackgroundBandDirection.TopToBottom, float edgeSeparatorFraction = 0,
+        List<int>? outputBands = null)
     {
         output.Clear();
+        // 可选纯值归属表与每个输出顶点一一对应：订单区记录色带序号，外缘固定色记录-1。
+        // 调色时不能从旧RGB反推归属，因为用户颜色可能恰好等于分隔色；既有调用不受影响。
+        outputBands?.Clear();
         failure = "invalid native background mesh";
         if (vertices.Count == 0 || vertices.Count > 65535 || indices.Count == 0 || indices.Count % 3 != 0
             || colors.Length is < 1 or > 8
@@ -61,7 +65,7 @@ internal static class RuntimeBackgroundBandMesh
         {
             var a = indices[triangle]; var b = indices[triangle + 1]; var c = indices[triangle + 2];
             if (a < 0 || b < 0 || c < 0 || a >= vertices.Count || b >= vertices.Count || c >= vertices.Count)
-            { output.Clear(); return false; }
+            { output.Clear(); outputBands?.Clear(); return false; }
             for (var band = 0; band < regionCount; band++)
             {
                 float lower, upper;
@@ -91,10 +95,15 @@ internal static class RuntimeBackgroundBandMesh
                     // 裁剪线恰好经过角点时可能生成零面积片段，去除它们避免边界重复混合。
                     if (Area(first[0].Position, first[corner].Position, first[corner + 1].Position) <= .0000000001f) continue;
                     if (output.Count + 3 > MaximumOutputVertices)
-                    { output.Clear(); failure = "native background exceeds bounded color mesh capacity"; return false; }
+                    { output.Clear(); outputBands?.Clear(); failure = "native background exceeds bounded color mesh capacity"; return false; }
                     output.Add(Tint(first[0], color));
                     output.Add(Tint(first[corner], color));
                     output.Add(Tint(first[corner + 1], color));
+                    if (outputBands != null)
+                    {
+                        var colorIndex = band < colors.Length ? band : -1;
+                        outputBands.Add(colorIndex); outputBands.Add(colorIndex); outputBands.Add(colorIndex);
+                    }
                 }
             }
         }

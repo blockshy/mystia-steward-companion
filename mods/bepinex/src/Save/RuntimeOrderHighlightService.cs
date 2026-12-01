@@ -5,6 +5,7 @@ using HarmonyLib;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
+using static MystiaStewardCompanion.Save.RuntimeHighlightObjectLifetime;
 
 namespace MystiaStewardCompanion.Save;
 
@@ -25,6 +26,7 @@ internal static class RuntimeOrderHighlightService
     private const string Il2CppActionTypeName = "Il2CppSystem.Action";
     private const int MaxTrackedElements = 64;
     private const int MaxWarningLogs = 4;
+    private const int MaxVisualFailureLength = 512;
     private const float RetryIntervalSeconds = 0.5f;
     private const float HealthCheckIntervalSeconds = 0.25f;
     private static readonly TimeSpan AttachRetryInterval = TimeSpan.FromSeconds(5);
@@ -56,14 +58,28 @@ internal static class RuntimeOrderHighlightService
     private static Type? _canvasRendererType;
     private static Type? _layoutGroupType;
     private static Type? _rectMaskType;
+    private static PropertyInfo? _maskEnabled, _maskPadding, _maskSoftness;
+    // 只保存 IL2CPP 元数据中的类型身份。每个真实模板、私有子图仍在使用前核验对象存活与地址。
+    private sealed record NativeImageClasses(nint Rect, nint Renderer, nint Image);
+    private static NativeImageClasses? _imageClasses;
     private static RuntimeUiTargetSetSnapshot _desiredTargetSet = RuntimeUiTargetSetSnapshot.Disabled;
     private static long _appliedTargetGeneration;
     private static bool _suspended = true;
     private static string _suspendReason = "night business inactive";
     private static readonly Dictionary<string, ActiveOrderVisual> ActiveVisuals = new();
+    // 自有空裁剪容器仅有一个，没有父节点、图像或订单身份。下一次获准后从当前游戏
+    // 重新解析订单和模板才把它挂到 HUD；非主线程退出只标记，主线程负责释放。
+    private static GameObject? _preparedClipper;
+    private static long _preparedClipperSession;
+    private static bool _discardPreparedClipper;
     private static readonly Dictionary<string, float> NextAttemptAt = new();
     private static string _state = "disabled";
     private static string _lastFailure = "";
+    // 与累计 _visualErrors 保持相同的进程生命周期，只保留最近一次失败的分类和有界文本。
+    // 成功帧仍会清空当前 _lastFailure，但不能抹去已经发生过的视觉失败证据；Suspend、
+    // Resume、Abandon、Dispose 也不重置本字段，便于退场后排查。进程重启才从空记录开始。
+    // 不保存异常、Unity 包装或历史队列，不新增日志和主线程对象读取。
+    private static string _lastVisualFailure = "";
     private static long _registrationCallbacks;
     private static long _teardownCallbacks;
     private static long _createdVisuals;
@@ -89,7 +105,7 @@ internal static class RuntimeOrderHighlightService
                 var active = string.Join(",", ActiveVisuals
                     .OrderBy(pair => pair.Key)
                     .Select(pair => $"{pair.Key}:target:{pair.Value.TargetSetGeneration}/order:{FormatPointer(pair.Value.OrderPointer)}"));
-                return $"{_state}; {hookStatus}; desired={desired.Generation}/session:{desired.SessionGeneration}/targets:{desired.Targets.Count}; applied={_appliedTargetGeneration}; tracked={RegisteredElements.Count}; active={active}; suspended={_suspended}; callbacks=registered:{_registrationCallbacks},teardown:{_teardownCallbacks}; visuals=created:{_createdVisuals},destroyErrors:{_destroyErrors}; errors=binding:{_bindingErrors},visual:{_visualErrors}; warnings={_warningLogs}/{MaxWarningLogs}; lastFailure={NormalizeStatus(_lastFailure)}";
+                return $"{_state}; {hookStatus}; desired={desired.Generation}/session:{desired.SessionGeneration}/targets:{desired.Targets.Count}; applied={_appliedTargetGeneration}; tracked={RegisteredElements.Count}; active={active}; suspended={_suspended}; callbacks=registered:{_registrationCallbacks},teardown:{_teardownCallbacks}; visuals=created:{_createdVisuals},destroyErrors:{_destroyErrors}; errors=binding:{_bindingErrors},visual:{_visualErrors}; warnings={_warningLogs}/{MaxWarningLogs}; lastFailure={NormalizeStatus(_lastFailure)}; lastVisualFailure={(_lastVisualFailure.Length == 0 ? "none" : _lastVisualFailure)}";
             }
         }
     }
@@ -131,6 +147,9 @@ internal static class RuntimeOrderHighlightService
         var desired = Volatile.Read(ref _desiredTargetSet);
         lock (VisualRoot)
         {
+            if (_preparedClipper is not null && Environment.CurrentManagedThreadId == lifecycle.ThreadId
+                && (_discardPreparedClipper || _preparedClipperSession != lifecycle.Generation))
+                ReleasePreparedClipperLocked();
             if (_suspended)
             {
                 RuntimeVisualWorkBudget.Cancel(RuntimeVisualWorkBudget.Owner.Order);
@@ -210,7 +229,7 @@ internal static class RuntimeOrderHighlightService
 
                 if (TryApplyColorLocked(active, desired.Palette, out var pulseFailure)) continue;
 
-                _visualErrors++;
+                RecordVisualFailureLocked("color-update", $"{kind}: {pulseFailure}");
                 DestroyActiveVisualLocked(kind);
                 NextAttemptAt[kind] = now + RetryIntervalSeconds;
                 SetFailureLocked($"{kind} color update failed: {pulseFailure}");
@@ -278,7 +297,7 @@ internal static class RuntimeOrderHighlightService
                         candidate.Binding,
                         out var creationFailure))
                 {
-                    _visualErrors++;
+                    RecordVisualFailureLocked("create", $"{candidate.Target.IdentityKey}: {creationFailure}");
                     NextAttemptAt[candidate.Target.IdentityKey] = now + RetryIntervalSeconds;
                     SetFailureLocked($"{candidate.Target.IdentityKey}: {creationFailure}");
                 }
@@ -428,6 +447,9 @@ internal static class RuntimeOrderHighlightService
                 return;
             }
 
+            // 这里只展开已核验声明的托管成员，不创建图像或读取游戏对象。首次目标不用枚举
+            // Image 的所有重载；如果当前具体实例意外使用其他包装类型，仍按其类型独立检查。
+            _ = GetImageAccessors(currentBorder.PropertyType);
             _harmony ??= new Harmony("com.tyukki.mystia-steward-companion.runtime-order-highlight");
             var patchedNow = new List<string>();
             var failures = new List<string>();
@@ -452,6 +474,10 @@ internal static class RuntimeOrderHighlightService
                 _canvasRendererType = canvasRendererType;
                 _layoutGroupType = layoutGroupType;
                 _rectMaskType = rectMaskType;
+                // 预取元数据；每次仍读真实遮罩的启用、留白与柔边，外部修改后即可撤销。
+                _maskEnabled = rectMaskType!.GetProperty("enabled");
+                _maskPadding = rectMaskType.GetProperty("padding");
+                _maskSoftness = rectMaskType.GetProperty("softness");
                 if (_firstCoveredBusinessGeneration == long.MaxValue
                     && RequiredPatchKeys.All(PatchedMethods.Contains))
                 {
@@ -815,6 +841,10 @@ internal static class RuntimeOrderHighlightService
         return true;
     }
 
+    /// <summary>
+    /// 将与原单无关的 RectMask2D 容器、Image 成员绑定与真实模板实例化拆到不同公平许可。
+    /// 源实例、父级、几何及当前目标每次均从游戏重新取得，空壳不能代表原生显示许可。
+    /// </summary>
     private static bool TryCreateActiveVisualLocked(
         RuntimeUiTargetSetSnapshot targetSet,
         RuntimeUiTargetSnapshot target,
@@ -822,187 +852,54 @@ internal static class RuntimeOrderHighlightService
         RuntimeUiTargetOrderBinding binding,
         out string failure)
     {
-        GameObject? clone = null;
+        var clipper = _preparedClipper;
+        _preparedClipper = null;
         try
         {
-            if (!TryValidateRegisteredElementLocked(registration, out failure)) return false;
-            PropertyInfo? borderProperty;
-            Type? rectTransformType;
-            Type? canvasRendererType;
-            Type? layoutGroupType;
-            lock (PatchRoot)
+            if (clipper == null || !IsLiveUnityObject(clipper))
             {
-                borderProperty = _currentBorderImageProperty;
-                rectTransformType = _rectTransformType;
-                canvasRendererType = _canvasRendererType;
-                layoutGroupType = _layoutGroupType;
-            }
-            if (borderProperty == null
-                || rectTransformType == null
-                || canvasRendererType == null
-                || layoutGroupType == null)
-            {
-                failure = "verified current-order visual declarations are unavailable";
-                return false;
-            }
-
-            var sourceImage = borderProperty.GetValue(registration.Element);
-            if (sourceImage is not Component sourceImageComponent
-                || !IsLiveUnityObject(sourceImageComponent))
-            {
-                failure = "current-order border image is unavailable";
-                return false;
-            }
-
-            if (registration.Element is not Component elementComponent
-                || !IsLiveUnityObject(elementComponent))
-            {
-                failure = "registered OrderingElement component is unavailable";
-                return false;
-            }
-
-            var sourceObject = sourceImageComponent.gameObject;
-            var sourceTransform = sourceImageComponent.transform;
-            var elementTransform = elementComponent.transform;
-            if (sourceObject == null
-                || sourceTransform == null
-                || elementTransform == null
-                || !IsLiveUnityObject(sourceObject)
-                || !IsLiveUnityObject(sourceTransform)
-                || !IsLiveUnityObject(elementTransform)
-                || !sourceTransform.IsChildOf(elementTransform))
-            {
-                failure = "current-order border image is not owned by the registered OrderingElement";
-                return false;
-            }
-
-            if (!HasExactSafeImageComponents(
-                    sourceObject,
-                    sourceTransform,
-                    sourceImageComponent,
-                    rectTransformType,
-                    canvasRendererType,
-                    borderProperty.PropertyType,
-                    out failure))
-            {
-                return false;
-            }
-
-            var parent = sourceTransform.parent;
-            if (parent == null || !IsLiveUnityObject(parent))
-            {
-                failure = "current-order border parent is unavailable";
-                return false;
-            }
-            if (!HasNoNativeLayoutGroup(parent, layoutGroupType, out failure)) return false;
-
-            // 原背景是九宫格，缩小它会把桌号形状重新排到正文顶部。独立矩形裁剪容器
-            // 只截取正文；其子图保留原尺寸、位置和九宫格纹理，不重新压缩原图。
-            Type? maskType;
-            lock (PatchRoot) maskType = _rectMaskType;
-            if (maskType == null) { failure = "verified RectMask2D is unavailable"; return false; }
-            var componentTypes = new Il2CppReferenceArray<Il2CppSystem.Type>(2);
-            componentTypes[0] = Il2CppType.From(rectTransformType);
-            componentTypes[1] = Il2CppType.From(maskType);
-            clone = new GameObject("MystiaStewardCompanion.TargetOrderHighlight", componentTypes);
-            if (clone == null || !IsLiveUnityObject(clone))
-            {
-                failure = "failed to create the private order body clipper";
-                return false;
-            }
-
-            clone.name = "MystiaStewardCompanion.TargetOrderHighlight";
-            clone.SetActive(false);
-            clone.layer = sourceObject.layer;
-            var cloneTransform = clone.transform;
-            cloneTransform.SetParent(parent, false);
-            cloneTransform.localPosition = sourceTransform.localPosition;
-            cloneTransform.localRotation = sourceTransform.localRotation;
-            cloneTransform.localScale = Vector3.one;
-            cloneTransform.SetSiblingIndex(Math.Min(sourceTransform.GetSiblingIndex() + 1, parent.childCount - 1));
-            var imageObject = UnityEngine.Object.Instantiate(sourceObject, cloneTransform);
-            imageObject.name = "MystiaStewardCompanion.TargetOrderHighlight.Image";
-            var clonedImageComponent = imageObject.GetComponent(Il2CppType.From(borderProperty.PropertyType));
-            var clonedImage = RuntimeReflectionUtility.TryCastRuntimeObject(
-                clonedImageComponent,
-                ImageTypeName);
-            if (clonedImage is not Component clonedImageWrapper
-                || !IsLiveUnityObject(clonedImageWrapper))
-            {
-                failure = "cloned order border has no exact UnityEngine.UI.Image";
-                return false;
-            }
-            if (!HasExactSafeImageComponents(
-                    imageObject,
-                    imageObject.transform,
-                    clonedImageWrapper,
-                    rectTransformType,
-                    canvasRendererType,
-                    borderProperty.PropertyType,
-                    out var cloneShapeFailure))
-            {
-                failure = $"cloned order border failed exact native shape verification: {cloneShapeFailure}";
-                return false;
-            }
-
-            var imageAccessors = GetImageAccessors(clonedImage.GetType());
-            if (!imageAccessors.IsExact)
-            {
-                failure = "cloned order border Image accessors do not match the verified declarations";
-                return false;
-            }
-
-            imageAccessors.SetRaycastTarget!.Invoke(clonedImage, new object?[] { false });
-            imageAccessors.SetMaskable!.Invoke(clonedImage, new object?[] { true });
-            imageAccessors.SetEnabled!.Invoke(clonedImage, new object?[] { true });
-            if (!TryConstrainOverlayToBody(registration, clone, clonedImageWrapper, out failure)) return false;
-            imageObject.SetActive(true);
-            clone.SetActive(true);
-            if (!clone.activeInHierarchy
-                || imageAccessors.GetEnabled!.Invoke(clonedImage, null) is not true
-                || imageAccessors.GetSprite!.Invoke(clonedImage, null) is not Sprite sprite
-                || !IsLiveUnityObject(sprite))
-            {
-                failure = "cloned order border is not renderable";
-                return false;
-            }
-
-            var color = RuntimeTargetHighlightStyle.BuildOrderHighlightColor(
-                target.Claim,
-                targetSet.Palette,
-                Time.realtimeSinceStartup);
-            imageAccessors.SetColor!.Invoke(clonedImage, new object?[] { color });
-            lock (DesiredRoot)
-            {
-                var latest = Volatile.Read(ref _desiredTargetSet);
-                if (latest.Generation != targetSet.Generation
-                    || !latest.TryGetTarget(target.IdentityKey, out var latestTarget)
-                    || !latestTarget.HasSameValues(target))
+                using (RuntimePerformanceDiagnostics.MeasureStage("ui.order.prepareShell"))
                 {
-                    failure = "target changed while creating order visual";
-                    return false;
+                    Type? rectType, maskType, imageType;
+                    lock (PatchRoot)
+                    {
+                        rectType = _rectTransformType;
+                        maskType = _rectMaskType;
+                        imageType = _currentBorderImageProperty?.PropertyType;
+                    }
+                    if (rectType == null || maskType == null || imageType == null
+                        || !GetImageAccessors(imageType).IsExact || !TryPrepareImageClasses(rectType, imageType))
+                    {
+                        failure = "verified order body clipper or Image accessors are unavailable";
+                        return false;
+                    }
+                    var componentTypes = new Il2CppReferenceArray<Il2CppSystem.Type>(2);
+                    componentTypes[0] = Il2CppType.From(rectType);
+                    componentTypes[1] = Il2CppType.From(maskType);
+                    clipper = new GameObject("MystiaStewardCompanion.TargetOrderHighlight", componentTypes);
+                    if (clipper == null || !IsLiveUnityObject(clipper))
+                    {
+                        failure = "failed to create the private order body clipper";
+                        return false;
+                    }
+                    clipper.SetActive(false);
                 }
-
-                ActiveVisuals[target.IdentityKey] = new ActiveOrderVisual(
-                    targetSet.Generation,
-                    targetSet.SessionGeneration,
-                    target,
-                    clone,
-                    clonedImage,
-                    imageAccessors,
-                    registration,
-                    binding,
-                    Time.realtimeSinceStartup + HealthCheckIntervalSeconds);
-                _createdVisuals++;
-                clone = null;
+                if (RuntimeVisualWorkBudget.IsFrameBudgetActive)
+                {
+                    _preparedClipper = clipper;
+                    _preparedClipperSession = targetSet.SessionGeneration;
+                    clipper = null;
+                    failure = "";
+                    return true;
+                }
             }
-            failure = "";
+
+            using var timing = RuntimePerformanceDiagnostics.MeasureStage("ui.order.bindShell");
+            if (!TryBindActiveVisualLocked(clipper, targetSet, target, registration, binding, out failure))
+                return false;
+            // 只有最终目标原子复核和登记成功后，活动视觉才取得壳及其子图的所有权。
+            clipper = null;
             return true;
-        }
-        catch (TargetInvocationException ex)
-        {
-            failure = ex.InnerException?.GetBaseException().Message ?? ex.GetBaseException().Message;
-            return false;
         }
         catch (Exception ex)
         {
@@ -1011,8 +908,216 @@ internal static class RuntimeOrderHighlightService
         }
         finally
         {
-            if (clone != null) SafeDestroyOverlay(clone);
+            if (clipper != null) SafeDestroyOverlay(clipper);
         }
+    }
+
+    private static bool TryBindActiveVisualLocked(
+        GameObject clone,
+        RuntimeUiTargetSetSnapshot targetSet,
+        RuntimeUiTargetSnapshot target,
+        RegisteredElement registration,
+        RuntimeUiTargetOrderBinding binding,
+        out string failure)
+    {
+        // 父计时在调用方包住首次编译；四个子项各自跨过独立方法调用，包含其首次 JIT。
+        // 所有游戏包装都只存在于同一个同步主线程调用栈，不能用上个许可的模板提交新目标。
+        var classes = _imageClasses;
+        if (classes == null)
+        {
+            failure = "exact native image component classes are unavailable";
+            return false;
+        }
+        GameObject sourceObject;
+        Transform sourceTransform, parent;
+        using (RuntimePerformanceDiagnostics.MeasureStage("ui.order.source"))
+        {
+            if (!TryReadBindingSource(registration, classes, out sourceObject, out sourceTransform, out parent, out failure))
+                return false;
+        }
+        GameObject imageObject;
+        Component image;
+        ImageAccessors accessors;
+        using (RuntimePerformanceDiagnostics.MeasureStage("ui.order.clone"))
+        {
+            if (!TryCreateBindingImage(clone, sourceObject, sourceTransform, parent, classes,
+                    out imageObject, out image, out accessors, out failure)) return false;
+        }
+        using (RuntimePerformanceDiagnostics.MeasureStage("ui.order.geometry"))
+        {
+            if (!TryConstrainOverlayToBody(registration, clone, image, out failure)) return false;
+        }
+        using (RuntimePerformanceDiagnostics.MeasureStage("ui.order.activate"))
+            return TryActivateBinding(clone, imageObject, image, accessors, targetSet, target, registration, binding, out failure);
+    }
+
+    /// <summary>只接受当前订单、当前已登记的 HUD 及其精确背景；来源不参与跨帧缓存。</summary>
+    private static bool TryReadBindingSource(RegisteredElement registration, NativeImageClasses classes,
+        out GameObject sourceObject, out Transform sourceTransform, out Transform parent, out string failure)
+    {
+        sourceObject = null!;
+        sourceTransform = parent = null!;
+        if (!TryValidateRegisteredElementLocked(registration, out failure)) return false;
+        PropertyInfo? borderProperty;
+        Type? layoutGroupType;
+        lock (PatchRoot)
+        {
+            borderProperty = _currentBorderImageProperty;
+            layoutGroupType = _layoutGroupType;
+        }
+        if (borderProperty == null
+            || layoutGroupType == null)
+        {
+            failure = "verified current-order visual declarations are unavailable";
+            return false;
+        }
+
+        var sourceImage = borderProperty.GetValue(registration.Element);
+        if (sourceImage is not Component sourceImageComponent
+            || !IsLiveUnityObject(sourceImageComponent))
+        {
+            failure = "current-order border image is unavailable";
+            return false;
+        }
+
+        if (registration.Element is not Component elementComponent
+            || !IsLiveUnityObject(elementComponent))
+        {
+            failure = "registered OrderingElement component is unavailable";
+            return false;
+        }
+
+        sourceObject = sourceImageComponent.gameObject;
+        sourceTransform = sourceImageComponent.transform;
+        var elementTransform = elementComponent.transform;
+        if (sourceObject == null
+            || sourceTransform == null
+            || elementTransform == null
+            || !IsLiveUnityObject(sourceObject)
+            || !IsLiveUnityObject(sourceTransform)
+            || !IsLiveUnityObject(elementTransform)
+            || !sourceTransform.IsChildOf(elementTransform))
+        {
+            failure = "current-order border image is not owned by the registered OrderingElement";
+            return false;
+        }
+
+        if (!HasExactSafeImageComponents(
+                sourceObject,
+                sourceTransform,
+                sourceImageComponent,
+                classes,
+                out _,
+                out failure))
+        {
+            return false;
+        }
+
+        parent = sourceTransform.parent!;
+        if (parent == null || !IsLiveUnityObject(parent))
+        {
+            failure = "current-order border parent is unavailable";
+            return false;
+        }
+        if (!HasNoNativeLayoutGroup(parent, layoutGroupType, out failure)) return false;
+        return true;
+    }
+
+    /// <summary>在已核验来源下建立私有子图；任一步失败，都由外层统一释放整棵私有节点。</summary>
+    private static bool TryCreateBindingImage(GameObject clone, GameObject sourceObject, Transform sourceTransform,
+        Transform parent, NativeImageClasses classes, out GameObject imageObject, out Component image,
+        out ImageAccessors imageAccessors, out string failure)
+    {
+        image = null!;
+        imageAccessors = null!;
+        // 原背景是九宫格，缩小它会把桌号形状重新排到正文顶部。独立矩形裁剪容器
+        // 只截取正文；其子图保留原尺寸、位置和九宫格纹理，不重新压缩原图。
+        clone.layer = sourceObject.layer;
+        var cloneTransform = clone.transform;
+        cloneTransform.SetParent(parent, false);
+        cloneTransform.localPosition = sourceTransform.localPosition;
+        cloneTransform.localRotation = sourceTransform.localRotation;
+        cloneTransform.localScale = Vector3.one;
+        cloneTransform.SetSiblingIndex(Math.Min(sourceTransform.GetSiblingIndex() + 1, parent.childCount - 1));
+        imageObject = UnityEngine.Object.Instantiate(sourceObject, cloneTransform);
+        imageObject.name = "MystiaStewardCompanion.TargetOrderHighlight.Image";
+        // 同一次枚举同时验证三种精确原生 class，并取得原生 Image 对应的 Component。
+        // IL2CPP 的通用枚举可能返回基类包装；此处先核验原生身份再转换托管视图。
+        if (!HasExactSafeImageComponents(imageObject, imageObject.transform, null, classes,
+                out var candidate, out var cloneShapeFailure))
+        {
+            failure = $"cloned order border failed exact native shape verification: {cloneShapeFailure}";
+            return false;
+        }
+        var cast = RuntimeReflectionUtility.TryCastRuntimeObject(candidate, ImageTypeName);
+        if (cast is not Component clonedImage || !IsLiveUnityObject(clonedImage)
+            || clonedImage.Pointer != candidate!.Pointer)
+        {
+            failure = "cloned order border has no exact UnityEngine.UI.Image";
+            return false;
+        }
+        image = clonedImage;
+        imageAccessors = GetImageAccessors(clonedImage.GetType());
+        if (!imageAccessors.IsExact)
+        {
+            failure = "cloned order border Image accessors do not match the verified declarations";
+            return false;
+        }
+        imageAccessors.SetRaycastTarget!(clonedImage, false);
+        imageAccessors.SetMaskable!(clonedImage, true);
+        imageAccessors.SetEnabled!(clonedImage, true);
+        failure = "";
+        return true;
+    }
+
+    /// <summary>仅对已裁剪完成的私有节点启用渲染，最后一次核对业务代次和完整目标后登记。</summary>
+    private static bool TryActivateBinding(GameObject clone, GameObject imageObject, Component clonedImage,
+        ImageAccessors imageAccessors, RuntimeUiTargetSetSnapshot targetSet, RuntimeUiTargetSnapshot target,
+        RegisteredElement registration, RuntimeUiTargetOrderBinding binding, out string failure)
+    {
+        imageObject.SetActive(true);
+        clone.SetActive(true);
+        if (!clone.activeInHierarchy
+            || !imageAccessors.GetEnabled!(clonedImage)
+            || imageAccessors.GetSprite!(clonedImage) is not Sprite sprite
+            || !IsLiveUnityObject(sprite))
+        {
+            failure = "cloned order border is not renderable";
+            return false;
+        }
+
+        var color = RuntimeTargetHighlightStyle.BuildOrderHighlightColor(
+            target.Claim,
+            targetSet.Palette,
+            Time.realtimeSinceStartup);
+        imageAccessors.SetColor!(clonedImage, color);
+        lock (DesiredRoot)
+        {
+            var latest = Volatile.Read(ref _desiredTargetSet);
+            if (latest.Generation != targetSet.Generation
+                || !latest.TryGetTarget(target.IdentityKey, out var latestTarget)
+                || !latestTarget.HasSameValues(target))
+            {
+                failure = "target changed while creating order visual";
+                return false;
+            }
+
+            // 颜色已经写入私有 Image。连同所有权一起登记，避免下一次稳定帧再次写相同颜色
+            // 并触发 Unity 重新生成 UI 网格；随后目标或调色板改变仍走原有即时写色路径。
+            ActiveVisuals[target.IdentityKey] = new ActiveOrderVisual(
+                targetSet.Generation,
+                targetSet.SessionGeneration,
+                target,
+                clone,
+                clonedImage,
+                imageAccessors,
+                registration,
+                binding,
+                Time.realtimeSinceStartup + HealthCheckIntervalSeconds) { LastAppliedColor = color };
+            _createdVisuals++;
+        }
+        failure = "";
+        return true;
     }
 
     private static bool TryValidateActiveVisualLocked(
@@ -1023,7 +1128,7 @@ internal static class RuntimeOrderHighlightService
         if (!IsLiveUnityObject(active.Overlay)
             || !IsLiveUnityObject(active.Image)
             || !active.Overlay.activeInHierarchy
-            || active.ImageAccessors.GetEnabled?.Invoke(active.Image, null) is not true)
+            || active.ImageAccessors.GetEnabled?.Invoke(active.Image) is not true)
         {
             failure = "private order border image is unavailable or inactive";
             return false;
@@ -1075,14 +1180,15 @@ internal static class RuntimeOrderHighlightService
             var header = RuntimeReflectionUtility.TryCastRuntimeObject(label.transform, RectTransformTypeName) as RectTransform;
             var body = RuntimeReflectionUtility.TryCastRuntimeObject(overlay.transform, RectTransformTypeName) as RectTransform;
             var picture = RuntimeReflectionUtility.TryCastRuntimeObject(image.transform, RectTransformTypeName) as RectTransform;
+            var parent = source?.parent;
+            var elementTransform = element.transform;
             if (source == null || header == null || body == null
                 || picture == null || !IsLiveUnityObject(picture)
                 || !IsLiveUnityObject(source) || !IsLiveUnityObject(header) || !IsLiveUnityObject(body)
-                || !source.IsChildOf(element.transform) || !header.IsChildOf(element.transform)
-                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(source.parent, out var parent)
-                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(header.parent, out var headerParent)
-                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(body.parent, out var bodyParent)
-                || parent != headerParent || parent != bodyParent || source.Pointer == header.Pointer
+                || !source.IsChildOf(elementTransform) || !header.IsChildOf(elementTransform)
+                || parent == null || parent.Pointer == IntPtr.Zero
+                || header.parent?.Pointer != parent.Pointer || body.parent?.Pointer != parent.Pointer
+                || source.Pointer == header.Pointer
                 || !source.localRotation.Equals(Quaternion.identity) || !header.localRotation.Equals(Quaternion.identity))
             {
                 failure = "order body and desk label do not share the verified axis-aligned parent";
@@ -1092,13 +1198,14 @@ internal static class RuntimeOrderHighlightService
             var sourceRect = source.rect;
             var headerRect = header.rect;
             var sourcePosition = source.localPosition;
-            var headerBottom = header.localPosition.y + headerRect.yMin * header.localScale.y;
+            var headerScaleY = header.localScale.y;
+            var headerBottom = header.localPosition.y + headerRect.yMin * headerScaleY;
             var bottom = sourcePosition.y + sourceRect.yMin;
             var top = sourcePosition.y + sourceRect.yMax;
             var removed = top - headerBottom;
             if (!float.IsFinite(headerBottom) || !float.IsFinite(bottom) || !float.IsFinite(top)
                 || !float.IsFinite(sourceRect.width) || sourceRect.width <= 0
-                || !float.IsFinite(header.localScale.y) || header.localScale.y <= 0
+                || !float.IsFinite(headerScaleY) || headerScaleY <= 0
                 || headerRect.height <= 0 || removed <= 0 || headerBottom <= bottom)
             {
                 failure = "order body/desk label bounds are incomplete or do not form a header";
@@ -1106,22 +1213,29 @@ internal static class RuntimeOrderHighlightService
             }
             // 保留原图宽度、底边和锚点；仅私有裁剪容器的高度/中心改变。每次从source计算，
             // 可在字号或卡片尺寸变化后恢复正确高度，且不改变原背景、桌号或用户输入区域。
-            var size = new Vector2(source.sizeDelta.x, source.sizeDelta.y - removed);
-            var position = new Vector2(source.anchoredPosition.x,
-                source.anchoredPosition.y - removed * source.pivot.y);
-            if (!body.anchorMin.Equals(source.anchorMin)) body.anchorMin = source.anchorMin;
-            if (!body.anchorMax.Equals(source.anchorMax)) body.anchorMax = source.anchorMax;
-            if (!body.pivot.Equals(source.pivot)) body.pivot = source.pivot;
+            // 各 Unity 属性通过 interop 调用；仅在本次同步计算内复用数值。下一次健康检查
+            // 重新读取来源，而不是把上次尺寸或锚点当作当前游戏布局。
+            var sourceSize = source.sizeDelta;
+            var sourceAnchor = source.anchoredPosition;
+            var pivot = source.pivot;
+            var anchorMin = source.anchorMin;
+            var anchorMax = source.anchorMax;
+            var size = new Vector2(sourceSize.x, sourceSize.y - removed);
+            var position = new Vector2(sourceAnchor.x, sourceAnchor.y - removed * pivot.y);
+            if (!body.anchorMin.Equals(anchorMin)) body.anchorMin = anchorMin;
+            if (!body.anchorMax.Equals(anchorMax)) body.anchorMax = anchorMax;
+            if (!body.pivot.Equals(pivot)) body.pivot = pivot;
             if (!body.sizeDelta.Equals(size)) body.sizeDelta = size;
             if (!body.anchoredPosition.Equals(position)) body.anchoredPosition = position;
-            // 子图锚到容器轴心，坐标仍与原背景完全重合。特别保留拉伸布局计算后的
-            // 实际rect尺寸，不能复制sizeDelta到新父级，否则九宫格会再次被压缩。
-            if (!picture.anchorMin.Equals(body.pivot)) picture.anchorMin = body.pivot;
-            if (!picture.anchorMax.Equals(body.pivot)) picture.anchorMax = body.pivot;
-            if (!picture.pivot.Equals(source.pivot)) picture.pivot = source.pivot;
+            // 子图始终使用背景的实际 rect，保持拉伸布局与九宫格纹理。位置取自设置完毕的容器。
+            var bodyPivot = body.pivot;
+            if (!picture.anchorMin.Equals(bodyPivot)) picture.anchorMin = bodyPivot;
+            if (!picture.anchorMax.Equals(bodyPivot)) picture.anchorMax = bodyPivot;
+            if (!picture.pivot.Equals(pivot)) picture.pivot = pivot;
+            var bodyPosition = body.localPosition;
             var fullSize = new Vector2(sourceRect.width, sourceRect.height);
-            var fullPosition = new Vector3(sourcePosition.x - body.localPosition.x,
-                sourcePosition.y - body.localPosition.y, sourcePosition.z - body.localPosition.z);
+            var fullPosition = new Vector3(sourcePosition.x - bodyPosition.x,
+                sourcePosition.y - bodyPosition.y, sourcePosition.z - bodyPosition.z);
             if (!picture.sizeDelta.Equals(fullSize)) picture.sizeDelta = fullSize;
             if (!picture.localPosition.Equals(fullPosition)) picture.localPosition = fullPosition;
             if (!picture.localScale.Equals(Vector3.one)) picture.localScale = Vector3.one;
@@ -1143,23 +1257,28 @@ internal static class RuntimeOrderHighlightService
     private static bool TryValidateBodyClipper(GameObject overlay, Component image, out string failure)
     {
         Type? maskType;
-        lock (PatchRoot) maskType = _rectMaskType;
+        PropertyInfo? enabledProperty, paddingProperty, softnessProperty;
+        lock (PatchRoot)
+        {
+            maskType = _rectMaskType;
+            enabledProperty = _maskEnabled;
+            paddingProperty = _maskPadding;
+            softnessProperty = _maskSoftness;
+        }
         var maskObject = maskType == null ? null : overlay.GetComponent(Il2CppType.From(maskType));
         var mask = RuntimeReflectionUtility.TryCastRuntimeObject(maskObject, RectMaskTypeName);
+        var body = overlay.transform;
+        var picture = image.transform;
+        var accessors = GetImageAccessors(image.GetType());
         if (mask is not Component component || !IsLiveUnityObject(component)
-            || maskType == null || maskType.GetProperty("enabled")?.GetValue(mask) is not true
-            || maskType.GetProperty("padding")?.GetValue(mask) is not Vector4 padding
-            || !padding.Equals(new Vector4(0, 0, 0, 0))
-            || maskType.GetProperty("softness")?.GetValue(mask) is not Vector2Int softness
-            || !softness.Equals(new Vector2Int(0, 0))
-            || overlay.GetComponents<Component>().Length != 2 || overlay.transform.childCount != 1
-            || !overlay.transform.localScale.Equals(Vector3.one)
-            || !overlay.transform.localRotation.Equals(Quaternion.identity)
-            || !RuntimeReflectionUtility.TryReadNativeObjectPointer(image.transform.parent, out var imageParent)
-            || imageParent != overlay.transform.Pointer
-            || image.transform.childCount != 0
-            || GetImageAccessors(image.GetType()).GetRaycastTarget?.Invoke(image, null) is not false
-            || GetImageAccessors(image.GetType()).GetMaskable?.Invoke(image, null) is not true)
+            || enabledProperty?.GetValue(mask) is not true
+            || paddingProperty?.GetValue(mask) is not Vector4 padding || !padding.Equals(new Vector4(0, 0, 0, 0))
+            || softnessProperty?.GetValue(mask) is not Vector2Int softness || !softness.Equals(new Vector2Int(0, 0))
+            || overlay.GetComponents<Component>().Length != 2 || body.childCount != 1
+            || !body.localScale.Equals(Vector3.one) || !body.localRotation.Equals(Quaternion.identity)
+            || body.Pointer == IntPtr.Zero || picture.parent?.Pointer != body.Pointer || picture.childCount != 0
+            || accessors.GetRaycastTarget?.Invoke(image) is not false
+            || accessors.GetMaskable?.Invoke(image) is not true)
         {
             failure = "private order body clipper no longer owns the exact maskable image";
             return false;
@@ -1223,9 +1342,7 @@ internal static class RuntimeOrderHighlightService
             // 固定颜色在绝大多数帧不变，避免每帧跨IL2CPP反射写色并重复使UI网格变脏。
             if (active.LastAppliedColor.HasValue && active.LastAppliedColor.Value.Equals(color))
             { failure = ""; return true; }
-            active.ImageAccessors.SetColor.Invoke(
-                active.Image,
-                new object?[] { color });
+            active.ImageAccessors.SetColor(active.Image, color);
             active.LastAppliedColor = color;
             failure = "";
             return true;
@@ -1237,144 +1354,83 @@ internal static class RuntimeOrderHighlightService
         }
     }
 
-    private static bool HasExactSafeImageComponents(
-        GameObject sourceObject,
-        Transform sourceTransform,
-        Component sourceImage,
-        Type rectTransformType,
-        Type canvasRendererType,
-        Type imageType,
-        out string failure)
+    /// <summary>
+    /// 一次枚举核验叶节点的三种原生组件。Transform、来源 Image 必须与已知地址相同，第三个
+    /// 必须是精确 CanvasRenderer。基类包装不影响 IL2CPP 元数据中的实际 class。不会根据
+    /// 托管类型或名称放行派生组件，也不按三种类型重复执行 GetComponent 和指针反射。
+    /// </summary>
+    private static bool HasExactSafeImageComponents(GameObject sourceObject, Transform sourceTransform,
+        Component? sourceImage, NativeImageClasses classes, out Component? image, out string failure)
     {
-        try
+        image = null;
+        if (sourceTransform.childCount != 0)
         {
-            if (sourceObject.transform.childCount != 0)
-            {
-                failure = $"current-order border has {sourceObject.transform.childCount} child objects instead of a leaf-only visual shape";
-                return false;
-            }
-
-            var components = sourceObject.GetComponents<Component>();
-            if (components.Length != 3)
-            {
-                failure = $"current-order border has {components.Length} components instead of the exact visual-only shape";
-                return false;
-            }
-
-            var enumeratedPointers = new HashSet<nint>();
-            for (var index = 0; index < components.Length; index += 1)
-            {
-                var component = components[index];
-                if (component == null
-                    || !IsLiveUnityObject(component)
-                    || !RuntimeReflectionUtility.TryReadNativeObjectPointer(component, out var componentPointer)
-                    || !enumeratedPointers.Add(componentPointer))
-                {
-                    failure = $"current-order border component {index} has no unique live native identity";
-                    return false;
-                }
-            }
-
-            if (!TryGetExactNativeComponent(
-                    sourceObject,
-                    rectTransformType,
-                    RectTransformTypeName,
-                    out var rectTransformPointer,
-                    out failure)
-                || !TryGetExactNativeComponent(
-                    sourceObject,
-                    canvasRendererType,
-                    CanvasRendererTypeName,
-                    out var canvasRendererPointer,
-                    out failure)
-                || !TryGetExactNativeComponent(
-                    sourceObject,
-                    imageType,
-                    ImageTypeName,
-                    out var imagePointer,
-                    out failure))
-            {
-                return false;
-            }
-
-            if (!RuntimeReflectionUtility.TryReadNativeObjectPointer(sourceTransform, out var sourceTransformPointer)
-                || sourceTransformPointer != rectTransformPointer)
-            {
-                failure = "current-order border Transform does not match its exact native RectTransform";
-                return false;
-            }
-            if (!RuntimeReflectionUtility.TryReadNativeObjectPointer(sourceImage, out var sourceImagePointer)
-                || sourceImagePointer != imagePointer)
-            {
-                failure = "current-order border property does not match its exact native Image";
-                return false;
-            }
-
-            var exactPointers = new HashSet<nint>
-            {
-                rectTransformPointer,
-                canvasRendererPointer,
-                imagePointer,
-            };
-            if (exactPointers.Count != 3 || !enumeratedPointers.SetEquals(exactPointers))
-            {
-                failure = "current-order border components do not match the exact native RectTransform/CanvasRenderer/Image shape";
-                return false;
-            }
-
-            failure = "";
-            return true;
-        }
-        catch (Exception ex)
-        {
-            failure = $"current-order border component inspection failed: {ex.GetBaseException().Message}";
+            failure = $"current-order border has {sourceTransform.childCount} child objects instead of a leaf-only visual shape";
             return false;
         }
+        var components = sourceObject.GetComponents<Component>();
+        if (components.Length != 3)
+        {
+            failure = $"current-order border has {components.Length} components instead of the exact visual-only shape";
+            return false;
+        }
+        var transformPointer = sourceTransform.Pointer;
+        var imagePointer = sourceImage?.Pointer ?? IntPtr.Zero;
+        if (transformPointer == IntPtr.Zero || (sourceImage != null && imagePointer == IntPtr.Zero))
+        {
+            failure = "current-order border has no exact live native Transform/Image identity";
+            return false;
+        }
+        bool hasRect = false, hasRenderer = false;
+        for (var i = 0; i < components.Length; i++)
+        {
+            var component = components[i];
+            if (!IsLiveUnityObject(component) || component.Pointer == IntPtr.Zero)
+            {
+                failure = $"current-order border component {i} has no live native identity";
+                return false;
+            }
+            var pointer = component.Pointer;
+            var nativeClass = IL2CPP.il2cpp_object_get_class(pointer);
+            if (nativeClass == classes.Rect && pointer == transformPointer && !hasRect)
+                hasRect = true;
+            else if (nativeClass == classes.Renderer && !hasRenderer)
+                hasRenderer = true;
+            else if (nativeClass == classes.Image && (sourceImage == null || pointer == imagePointer) && image == null)
+                image = component;
+            else if (pointer == imagePointer && nativeClass != classes.Image)
+            {
+                failure = "current-order border native component is not the exact UnityEngine.UI.Image class";
+                return false;
+            }
+            // 多余、未知、重复项都占用三个固定槽中的一个。末尾必须集齐三种不同 class，
+            // 因此遇到这些项后缺少的正确组件一定被拒绝，保留可诊断的具体缺项名称。
+        }
+        if (!hasRect || !hasRenderer || image == null)
+        {
+            var missing = !hasRect ? RectTransformTypeName : !hasRenderer ? CanvasRendererTypeName : ImageTypeName;
+            failure = $"current-order border has no exact live native {missing}";
+            return false;
+        }
+        failure = "";
+        return true;
     }
 
-    private static bool TryGetExactNativeComponent(
-        GameObject owner,
-        Type componentType,
-        string componentTypeName,
-        out nint pointer,
-        out string failure)
+    /// <summary>只在真实主线程创建许可内取得精确 class，成功后复用元数据；未就绪允许后续重试。</summary>
+    private static bool TryPrepareImageClasses(Type rectType, Type imageType)
     {
-        pointer = 0;
-        try
-        {
-            var component = owner.GetComponent(Il2CppType.From(componentType));
-            if (component == null || !IsLiveUnityObject(component))
-            {
-                pointer = 0;
-                failure = $"current-order border has no exact live native {componentTypeName}";
-                return false;
-            }
-            pointer = component.Pointer;
-            if (pointer == 0)
-            {
-                failure = $"current-order border {componentTypeName} has no Il2CppObject pointer";
-                return false;
-            }
-            var expectedClassPointer = Il2CppClassPointerStore.GetNativeClassPointer(componentType);
-            var actualClassPointer = IL2CPP.il2cpp_object_get_class(pointer);
-            if (expectedClassPointer == IntPtr.Zero
-                || actualClassPointer == IntPtr.Zero
-                || actualClassPointer != expectedClassPointer)
-            {
-                pointer = 0;
-                failure = $"current-order border native component is not the exact {componentTypeName} class";
-                return false;
-            }
-
-            failure = "";
-            return true;
-        }
-        catch (Exception ex)
-        {
-            pointer = 0;
-            failure = $"current-order border exact {componentTypeName} query failed: {ex.GetBaseException().Message}";
+        if (_imageClasses != null) return true;
+        Type? rendererType;
+        lock (PatchRoot) rendererType = _canvasRendererType;
+        if (rendererType == null) return false;
+        var rect = Il2CppClassPointerStore.GetNativeClassPointer(rectType);
+        var renderer = Il2CppClassPointerStore.GetNativeClassPointer(rendererType);
+        var image = Il2CppClassPointerStore.GetNativeClassPointer(imageType);
+        if (rect == IntPtr.Zero || renderer == IntPtr.Zero || image == IntPtr.Zero
+            || rect == renderer || rect == image || renderer == image)
             return false;
-        }
+        _imageClasses = new NativeImageClasses(rect, renderer, image);
+        return true;
     }
 
     private static bool HasNoNativeLayoutGroup(
@@ -1412,17 +1468,46 @@ internal static class RuntimeOrderHighlightService
     {
         return ImageAccessorCache.GetOrAdd(imageType, static type =>
         {
-            var methods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            var getSprite = SingleMethod(methods, "get_sprite", Type.EmptyTypes, expectedReturnTypeName: "UnityEngine.Sprite");
-            var setColor = SingleMethod(methods, "set_color", new[] { typeof(Color) }, expectedReturnTypeName: "System.Void");
-            var setRaycastTarget = SingleMethod(methods, "set_raycastTarget", new[] { typeof(bool) }, expectedReturnTypeName: "System.Void");
-            var getRaycastTarget = SingleMethod(methods, "get_raycastTarget", Type.EmptyTypes, expectedReturnTypeName: "System.Boolean");
-            var getEnabled = SingleMethod(methods, "get_enabled", Type.EmptyTypes, expectedReturnTypeName: "System.Boolean");
-            var setEnabled = SingleMethod(methods, "set_enabled", new[] { typeof(bool) }, expectedReturnTypeName: "System.Void");
-            var getMaskable = SingleMethod(methods, "get_maskable", Type.EmptyTypes, expectedReturnTypeName: "System.Boolean");
-            var setMaskable = SingleMethod(methods, "set_maskable", new[] { typeof(bool) }, expectedReturnTypeName: "System.Void");
-            return new ImageAccessors(getSprite, setColor, setRaycastTarget, getEnabled, setEnabled, getMaskable, setMaskable, getRaycastTarget);
+            // UI.Image 来自游戏加载的程序集。只在声明审核时关闭泛型并建立开放实例委托，
+            // 不持有任何场景对象。首单与逐帧健康检查直接传入当前已验证的具体 Image。
+            var factory = typeof(RuntimeOrderHighlightService).GetMethod(nameof(BindImageAccessors),
+                BindingFlags.NonPublic | BindingFlags.Static)!;
+            return (ImageAccessors)factory.MakeGenericMethod(type).Invoke(null, null)!;
         });
+    }
+
+    private static ImageAccessors BindImageAccessors<TImage>() where TImage : Component
+    {
+        var type = typeof(TImage);
+        var methods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        var getSprite = SingleMethod(methods, "get_sprite", Type.EmptyTypes, expectedReturnTypeName: "UnityEngine.Sprite");
+        var setColor = SingleMethod(methods, "set_color", new[] { typeof(Color) }, expectedReturnTypeName: "System.Void");
+        var setRaycastTarget = SingleMethod(methods, "set_raycastTarget", new[] { typeof(bool) }, expectedReturnTypeName: "System.Void");
+        var getRaycastTarget = SingleMethod(methods, "get_raycastTarget", Type.EmptyTypes, expectedReturnTypeName: "System.Boolean");
+        var getEnabled = SingleMethod(methods, "get_enabled", Type.EmptyTypes, expectedReturnTypeName: "System.Boolean");
+        var setEnabled = SingleMethod(methods, "set_enabled", new[] { typeof(bool) }, expectedReturnTypeName: "System.Void");
+        var getMaskable = SingleMethod(methods, "get_maskable", Type.EmptyTypes, expectedReturnTypeName: "System.Boolean");
+        var setMaskable = SingleMethod(methods, "set_maskable", new[] { typeof(bool) }, expectedReturnTypeName: "System.Void");
+        return new ImageAccessors(Get<Sprite>(getSprite), Set<Color>(setColor), Set<bool>(setRaycastTarget),
+            Get<bool>(getEnabled), Set<bool>(setEnabled), Get<bool>(getMaskable), Set<bool>(setMaskable),
+            Get<bool>(getRaycastTarget));
+
+        // 已核验同名唯一成员和完整签名。极少数运行环境若无法建立开放委托，仍用同一个
+        // 已检查的 MethodInfo 调用；不可换用近似类型、动态成员名或基于 UI 属性猜测身份。
+        static Func<Component, TValue>? Get<TValue>(MethodInfo? method)
+        {
+            if (method == null) return null;
+            if (Delegate.CreateDelegate(typeof(Func<TImage, TValue>), method, false) is Func<TImage, TValue> getter)
+                return image => getter((TImage)image);
+            return image => (TValue)method.Invoke(image, null)!;
+        }
+        static Action<Component, TValue>? Set<TValue>(MethodInfo? method)
+        {
+            if (method == null) return null;
+            if (Delegate.CreateDelegate(typeof(Action<TImage, TValue>), method, false) is Action<TImage, TValue> setter)
+                return (image, value) => setter((TImage)image, value);
+            return (image, value) => method.Invoke(image, new object?[] { value });
+        }
     }
 
     private static MethodInfo? SingleMethod(
@@ -1561,14 +1646,25 @@ internal static class RuntimeOrderHighlightService
         ActiveVisuals.Remove(kind);
     }
 
+    private static void ReleasePreparedClipperLocked()
+    {
+        var clipper = _preparedClipper;
+        _preparedClipper = null;
+        _discardPreparedClipper = false;
+        _preparedClipperSession = 0;
+        if (clipper != null) SafeDestroyOverlay(clipper);
+    }
+
     private static void DestroyAllActiveVisualsLocked()
     {
+        ReleasePreparedClipperLocked();
         foreach (var kind in ActiveVisuals.Keys.ToList()) DestroyActiveVisualLocked(kind);
     }
 
     private static void AbandonAllActiveVisualsLocked()
     {
         ActiveVisuals.Clear();
+        _discardPreparedClipper = _preparedClipper is not null;
     }
 
     private static void SafeDestroyOverlay(GameObject overlay)
@@ -1591,31 +1687,6 @@ internal static class RuntimeOrderHighlightService
         {
             return RequiredPatchKeys.All(PatchedMethods.Contains)
                 && generation >= _firstCoveredBusinessGeneration;
-        }
-    }
-
-    private static bool IsLiveUnityObject(object target)
-    {
-        try
-        {
-            if (!typeof(UnityEngine.Object).IsInstanceOfType(target)
-                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(target, out _))
-            {
-                return false;
-            }
-
-            var cachedPointerProperty = typeof(UnityEngine.Object).GetProperty(
-                "m_CachedPtr",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
-            return cachedPointerProperty?.PropertyType == typeof(IntPtr)
-                && cachedPointerProperty.GetMethod?.IsStatic == false
-                && cachedPointerProperty.GetIndexParameters().Length == 0
-                && cachedPointerProperty.GetValue(target) is IntPtr cachedPointer
-                && cachedPointer != IntPtr.Zero;
-        }
-        catch
-        {
-            return false;
         }
     }
 
@@ -1655,7 +1726,7 @@ internal static class RuntimeOrderHighlightService
         ManualLogSource? log = null;
         lock (VisualRoot)
         {
-            _visualErrors++;
+            RecordVisualFailureLocked("reconcile", failure);
             DestroyAllActiveVisualsLocked();
             NextAttemptAt.Clear();
             SetFailureLocked(failure);
@@ -1666,6 +1737,20 @@ internal static class RuntimeOrderHighlightService
             }
         }
         log?.LogWarning($"Runtime order highlight visual failed: {NormalizeStatus(failure)}");
+    }
+
+    /// <summary>
+    /// 所有视觉错误计数入口共用的诊断记录；调用方已经持有 VisualRoot。
+    /// 只替换一个最长512字符的字符串，分类与原因一起限长并移除换行，避免异常文字破坏
+    /// 状态日志结构。当前失败/恢复状态、重试门闩以及视觉创建/销毁顺序仍由原调用方处理。
+    /// </summary>
+    private static void RecordVisualFailureLocked(string category, string failure)
+    {
+        _visualErrors++;
+        var reason = string.IsNullOrWhiteSpace(failure) ? "none" : failure.Trim().Replace('\r', ' ').Replace('\n', ' ');
+        var detail = $"{category}: {reason}";
+        _lastVisualFailure = detail.Length <= MaxVisualFailureLength
+            ? detail : detail[..(MaxVisualFailureLength - 3)] + "...";
     }
 
     private static void TryLogWarning(string message)
@@ -1708,7 +1793,7 @@ internal static class RuntimeOrderHighlightService
             long sessionGeneration,
             RuntimeUiTargetSnapshot target,
             GameObject overlay,
-            object image,
+            Component image,
             ImageAccessors imageAccessors,
             RegisteredElement element,
             RuntimeUiTargetOrderBinding binding,
@@ -1731,7 +1816,7 @@ internal static class RuntimeOrderHighlightService
         public long SessionGeneration { get; }
         public RuntimeUiTargetSnapshot Target { get; set; }
         public GameObject Overlay { get; }
-        public object Image { get; }
+        public Component Image { get; }
         public ImageAccessors ImageAccessors { get; }
         public RegisteredElement Element { get; }
         public nint OrderPointer { get; }
@@ -1755,14 +1840,14 @@ internal static class RuntimeOrderHighlightService
         float RegisteredAt);
 
     private sealed record ImageAccessors(
-        MethodInfo? GetSprite,
-        MethodInfo? SetColor,
-        MethodInfo? SetRaycastTarget,
-        MethodInfo? GetEnabled,
-        MethodInfo? SetEnabled,
-        MethodInfo? GetMaskable,
-        MethodInfo? SetMaskable,
-        MethodInfo? GetRaycastTarget)
+        Func<Component, Sprite>? GetSprite,
+        Action<Component, Color>? SetColor,
+        Action<Component, bool>? SetRaycastTarget,
+        Func<Component, bool>? GetEnabled,
+        Action<Component, bool>? SetEnabled,
+        Func<Component, bool>? GetMaskable,
+        Action<Component, bool>? SetMaskable,
+        Func<Component, bool>? GetRaycastTarget)
     {
         public bool IsExact => GetSprite != null
             && SetColor != null

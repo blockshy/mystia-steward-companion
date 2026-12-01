@@ -125,7 +125,9 @@ internal static class RuntimeOrderTraceIdService
             var sequence = kind == "normal" ? ++_normalSequence : ++_rareSequence;
             var traceId = $"{prefix}-{sequence:0000}";
             RecordsByStableKey[normalizedKey] = new TraceRecord(kind, traceId);
-            PruneLocked(kind);
+            // 两类共用一张表；全表尚未超过单类限额时一定没有待淘汰项。
+            // 进程首单不为清理空集合触发 LINQ 排序和迭代器的首次编译。
+            if (RecordsByStableKey.Count > MaxTrackedOrdersPerKind) PruneLocked(kind);
             return traceId;
         }
     }
@@ -207,17 +209,22 @@ internal static class RuntimeOrderTraceIdService
 
     private static void PruneLocked(string kind)
     {
-        var records = RecordsByStableKey
-            .Where(item => string.Equals(item.Value.Kind, kind, StringComparison.Ordinal))
-            .OrderByDescending(item => item.Value.LastSeenAtUtc)
-            .Skip(MaxTrackedOrdersPerKind)
-            .Select(item => item.Key)
-            .ToList();
-
-        foreach (var key in records)
+        // 每次新增前各类均在限额内，因此最多只需淘汰本类一项。原稳定降序在时间相同
+        // 时保留先枚举的记录，这里选最后枚举的最早时间项，避免在临界点引入新的冷排序。
+        var count = 0;
+        string? oldestKey = null;
+        var oldestTime = DateTime.MaxValue;
+        foreach (var pair in RecordsByStableKey)
         {
-            RecordsByStableKey.Remove(key);
+            if (pair.Value.Kind != kind) continue;
+            count++;
+            if (pair.Value.LastSeenAtUtc <= oldestTime)
+            {
+                oldestTime = pair.Value.LastSeenAtUtc;
+                oldestKey = pair.Key;
+            }
         }
+        if (count > MaxTrackedOrdersPerKind) RecordsByStableKey.Remove(oldestKey!);
     }
 
     private sealed class TraceRecord

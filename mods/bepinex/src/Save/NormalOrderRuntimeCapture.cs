@@ -52,6 +52,9 @@ public static class NormalOrderRuntimeCapture
     private static string _status = "not attached";
     private static long _firstCoveredBusinessGeneration = long.MaxValue;
     private static long _changeVersion;
+    // 失败或清空可能使事件覆盖不再连续；与逐订单修订分开，供纯值镜像撤销所有旧条目。
+    private static long _factEpoch;
+    internal static long FactEpoch { get { lock (SyncRoot) return _factEpoch; } }
     private static int _addCallbacks;
     private static int _removeCallbacks;
     private static int _capturedOrders;
@@ -219,6 +222,7 @@ public static class NormalOrderRuntimeCapture
     {
         lock (SyncRoot)
         {
+            _factEpoch++;
             if (Orders.Count > 0) MarkChangedLocked();
             Orders.Clear();
             LifecycleIndex.Clear();
@@ -862,6 +866,7 @@ public static class NormalOrderRuntimeCapture
             return 0;
         }
 
+        RuntimeHookPerformanceDiagnostics.RecordOrderBirth("hook.order.normal", source, lifecycleBefore.Generation, sequence);
         return sequence;
     }
 
@@ -1015,7 +1020,10 @@ public static class NormalOrderRuntimeCapture
 
     private static void RunTerminalPostfix(string source, Action callback)
     {
-
+        // 原生游戏调用栈中的Hook可能位于Overlay Update计时范围之外，单独观测完整同步成本。
+        // scope固定，不以source/订单名制造无界计时键；关联字段仅读取现有托管营业代次。
+        using var hook = RuntimeHookPerformanceDiagnostics.Measure("hook.order.normal", RuntimeNightBusinessLifecycle.Generation,
+            orderSource: source);
         try
         {
             callback();
@@ -1117,7 +1125,7 @@ public static class NormalOrderRuntimeCapture
         {
             var existing = Orders.Where(current => IsSameOrderSlot(current, order)).ToList();
             Orders.RemoveAll(current => IsSameNativeOrderSlot(current, order));
-            var next = existing.Aggregate(order, MergeCapturedOrder);
+            var next = existing.Aggregate(order, MergeCapturedOrder) with { FactRevision = _changeVersion + 1 };
             Orders.Add(next);
             _capturedOrders++;
             _lastCapture = $"{next.CaptureSource}: desk={next.DeskCode + 1}, food={next.FoodId}, beverage={next.BeverageId}, manual={next.ManualOrder}, manualCallback={(next.ManualEvaluationCallback == null ? "no" : "yes")}, manualBinding={DescribeManualEvaluationBinding(next.ManualEvaluationBindingObserved, next.ManualEvaluationBindingConflict, next.ManualEvaluationBindingCallback)}, obj={(next.OrderObject == null ? "no" : "yes")}/{(next.ControllerObject == null ? "no" : "yes")}";
@@ -1345,7 +1353,10 @@ public static class NormalOrderRuntimeCapture
     {
         lock (SyncRoot)
         {
+            _factEpoch++;
             _parseFailures++;
+            // 失败也属于事实失效事件；通知控制器及时重采，不能等低频周期才撤销旧镜像。
+            MarkChangedLocked();
             _lastParseFailure = $"{source}: {reason}";
             _status = BuildStatusLocked();
         }
@@ -1394,6 +1405,8 @@ public sealed record CapturedRuntimeNormalOrder(
     internal object? OrderObject { get; init; }
     internal object? ControllerObject { get; init; }
     internal long OrderLifecycleSequence { get; init; }
+    /// <summary>最近一次成功捕获此生命周期的修订；其它订单变化不修改它。</summary>
+    internal long FactRevision { get; init; }
     public bool ManualOrder { get; init; }
     public bool IsFulfilled { get; init; }
     internal object? ManualEvaluationCallback { get; init; }

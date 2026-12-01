@@ -1028,6 +1028,35 @@ internal static partial class RuntimeOrderPreparationService
         IReadOnlyList<CapturedRuntimeNormalOrder> capturedOrders;
         using (RuntimePerformanceDiagnostics.MeasureStage("action.lookup.normalCandidates"))
             capturedOrders = NormalOrderRuntimeCapture.SnapshotForLifecycle(request.OrderLifecycleSequence, TimeSpan.FromHours(6));
+        // 采集索引按生命周期查询时通常只有一项。先做相同评分，再执行完整现场校验；
+        // 空项和单项均无需构造用于多候选排序的闭包、候选列表及 LINQ 泛型比较器。
+        int candidateCount = 0;
+        RuntimeOrderMatch? match = null;
+        if (capturedOrders.Count == 1)
+        {
+            var captured = capturedOrders[0];
+            var score = ScoreCapturedNormalOrder(captured, request);
+            if (score > 0)
+            {
+                candidateCount = 1;
+                match = MatchLiveNormalCandidate(captured, request, manager, purpose, score, candidateCount);
+            }
+        }
+        else if (capturedOrders.Count > 1)
+        {
+            match = FindRankedNormalCandidate(capturedOrders, request, manager, purpose, out candidateCount);
+        }
+
+        return match ?? new RuntimeOrderMatch
+        {
+            Diagnostic = $"normalCapturedCandidates={candidateCount}, normalCapturedTotal={capturedOrders.Count}, normalCaptured=[{FormatCapturedNormalOrderSummary(capturedOrders)}]",
+        };
+    }
+
+    /// <summary>兼容未指定生命周期或一个生命周期含多项的快照，保留原有稳定排序和逐项失配回退。</summary>
+    private static RuntimeOrderMatch? FindRankedNormalCandidate(IReadOnlyList<CapturedRuntimeNormalOrder> capturedOrders,
+        OrderPreparationRequest request, object manager, RuntimeOrderLookupPurpose purpose, out int candidateCount)
+    {
         var candidates = capturedOrders
             .Select(captured => new
             {
@@ -1039,89 +1068,92 @@ internal static partial class RuntimeOrderPreparationService
             .ThenBy(candidate => candidate.Order.FirstCapturedAt)
             .ThenBy(candidate => candidate.Order.CapturedAt)
             .ToList();
-
+        candidateCount = candidates.Count;
         foreach (var candidate in candidates)
         {
-            using var liveTiming = RuntimePerformanceDiagnostics.MeasureStage("action.lookup.normalLive");
-            var captured = candidate.Order;
-            if (captured.OrderObject == null || captured.ControllerObject == null) continue;
+            var match = MatchLiveNormalCandidate(candidate.Order, request, manager, purpose, candidate.Score, candidateCount);
+            if (match != null) return match;
+        }
+        return null;
+    }
 
-            var requiresYuumaSettlementManualContext = purpose == RuntimeOrderLookupPurpose.YuumaSettlement;
-            var requiresYuyukoManualBinding = purpose == RuntimeOrderLookupPurpose.NativeEvaluation
-                && RequiresLiveYuyukoPhase3BossController(request);
-            try
-            {
-                var currentOrder = TryInvokeInstanceValue(captured.ControllerObject, "PeekOrders");
-                var ownedByController = currentOrder != null
-                    && CompareObjectIdentity(currentOrder, captured.OrderObject)
-                        == RuntimeObjectIdentityComparison.Same;
-                if (!ownedByController) continue;
-            }
-            catch
-            {
-                continue;
-            }
+    /// <summary>在当前主线程复核同一订单、控制器、客人请求及特殊经营回调。失败后允许尝试下一候选。</summary>
+    private static RuntimeOrderMatch? MatchLiveNormalCandidate(CapturedRuntimeNormalOrder captured,
+        OrderPreparationRequest request, object manager, RuntimeOrderLookupPurpose purpose, int score, int candidateCount)
+    {
+        using var liveTiming = RuntimePerformanceDiagnostics.MeasureStage("action.lookup.normalLive");
+        if (captured.OrderObject == null || captured.ControllerObject == null) return null;
 
-            try
-            {
-                if (!IsMatchingNormalOrder(captured.OrderObject, request, captured.ControllerObject)) continue;
-            }
-            catch
-            {
-                continue;
-            }
+        var requiresYuumaSettlementManualContext = purpose == RuntimeOrderLookupPurpose.YuumaSettlement;
+        var requiresYuyukoManualBinding = purpose == RuntimeOrderLookupPurpose.NativeEvaluation
+            && RequiresLiveYuyukoPhase3BossController(request);
+        try
+        {
+            var currentOrder = TryInvokeInstanceValue(captured.ControllerObject, "PeekOrders");
+            var ownedByController = currentOrder != null
+                && CompareObjectIdentity(currentOrder, captured.OrderObject)
+                    == RuntimeObjectIdentityComparison.Same;
+            if (!ownedByController) return null;
+        }
+        catch
+        {
+            return null;
+        }
 
-            var manualOrder = false;
-            object? manualEvaluationCallback = null;
-            var manualContextDiagnostic = "manual-context=not-required";
-            if (requiresYuumaSettlementManualContext
-                && !TryResolveNormalManualContext(
-                    captured.OrderObject,
-                    captured.ControllerObject,
-                    out manualOrder,
-                    out manualEvaluationCallback,
-                    out manualContextDiagnostic))
-            {
-                continue;
-            }
+        try
+        {
+            if (!IsMatchingNormalOrder(captured.OrderObject, request, captured.ControllerObject)) return null;
+        }
+        catch
+        {
+            return null;
+        }
 
-            var yuyukoManualBindingCaptured = false;
-            object? yuyukoManualEvaluationCallback = null;
-            var yuyukoManualBindingDiagnostic = "manual-binding=not-required";
-            if (requiresYuyukoManualBinding
-                && !TryResolveCapturedYuyukoPhase3ManualEvaluationBinding(
-                    captured.OrderObject,
-                    captured.ControllerObject,
-                    out yuyukoManualBindingCaptured,
-                    out yuyukoManualEvaluationCallback,
-                    out yuyukoManualBindingDiagnostic))
-            {
-                continue;
-            }
+        var manualOrder = false;
+        object? manualEvaluationCallback = null;
+        var manualContextDiagnostic = "manual-context=not-required";
+        if (requiresYuumaSettlementManualContext
+            && !TryResolveNormalManualContext(
+                captured.OrderObject,
+                captured.ControllerObject,
+                out manualOrder,
+                out manualEvaluationCallback,
+                out manualContextDiagnostic))
+        {
+            return null;
+        }
 
-            return new RuntimeOrderMatch
-            {
-                Manager = manager,
-                Controller = captured.ControllerObject,
-                Order = captured.OrderObject,
-                OrderLifecycleSequence = captured.OrderLifecycleSequence,
-                ManualOrder = requiresYuumaSettlementManualContext
-                    ? manualOrder
-                    : requiresYuyukoManualBinding && yuyukoManualBindingCaptured,
-                ManualEvaluationCallback = requiresYuumaSettlementManualContext
-                    ? manualOrder ? manualEvaluationCallback : null
-                    : requiresYuyukoManualBinding && yuyukoManualBindingCaptured
-                        ? yuyukoManualEvaluationCallback
-                        : null,
-                YuyukoManualBindingResolved = requiresYuyukoManualBinding,
-                YuyukoManualBindingCaptured = requiresYuyukoManualBinding && yuyukoManualBindingCaptured,
-                Diagnostic = $"normalCapturedCandidates={candidates.Count}, score={candidate.Score}, source={captured.CaptureSource}, capturedManual={captured.ManualOrder}, currentManual={manualOrder}, {manualContextDiagnostic}, {yuyukoManualBindingDiagnostic}",
-            };
+        var yuyukoManualBindingCaptured = false;
+        object? yuyukoManualEvaluationCallback = null;
+        var yuyukoManualBindingDiagnostic = "manual-binding=not-required";
+        if (requiresYuyukoManualBinding
+            && !TryResolveCapturedYuyukoPhase3ManualEvaluationBinding(
+                captured.OrderObject,
+                captured.ControllerObject,
+                out yuyukoManualBindingCaptured,
+                out yuyukoManualEvaluationCallback,
+                out yuyukoManualBindingDiagnostic))
+        {
+            return null;
         }
 
         return new RuntimeOrderMatch
         {
-            Diagnostic = $"normalCapturedCandidates={candidates.Count}, normalCapturedTotal={capturedOrders.Count}, normalCaptured=[{FormatCapturedNormalOrderSummary(capturedOrders)}]",
+            Manager = manager,
+            Controller = captured.ControllerObject,
+            Order = captured.OrderObject,
+            OrderLifecycleSequence = captured.OrderLifecycleSequence,
+            ManualOrder = requiresYuumaSettlementManualContext
+                ? manualOrder
+                : requiresYuyukoManualBinding && yuyukoManualBindingCaptured,
+            ManualEvaluationCallback = requiresYuumaSettlementManualContext
+                ? manualOrder ? manualEvaluationCallback : null
+                : requiresYuyukoManualBinding && yuyukoManualBindingCaptured
+                    ? yuyukoManualEvaluationCallback
+                    : null,
+            YuyukoManualBindingResolved = requiresYuyukoManualBinding,
+            YuyukoManualBindingCaptured = requiresYuyukoManualBinding && yuyukoManualBindingCaptured,
+            Diagnostic = $"normalCapturedCandidates={candidateCount}, score={score}, source={captured.CaptureSource}, capturedManual={captured.ManualOrder}, currentManual={manualOrder}, {manualContextDiagnostic}, {yuyukoManualBindingDiagnostic}",
         };
     }
 

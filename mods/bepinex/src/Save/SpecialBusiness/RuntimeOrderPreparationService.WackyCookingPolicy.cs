@@ -7,6 +7,9 @@ namespace MystiaStewardCompanion.Save;
 internal static partial class RuntimeOrderPreparationService
 {
     private static readonly List<string> RecentWackyRejectedRecipeKeys = new();
+    // 此锁只保护诊断去重表；日志限频不能等待开锅事务的业务锁，也不能反向阻塞真实动作。
+    // 拒绝配方表仍使用原来的 AutomationCookingJobLock，执行门禁不随诊断隔离而改变。
+    private static readonly object WackyBossRuntimeDiagnosticLock = new();
     private static readonly Dictionary<string, DateTime> RecentWackyBossRuntimeDiagnostics = new(StringComparer.Ordinal);
     private static readonly TimeSpan WackyBossRuntimeDiagnosticThrottle = TimeSpan.FromSeconds(3);
 
@@ -18,6 +21,18 @@ internal static partial class RuntimeOrderPreparationService
     {
         if (!AggregateModLogService.Enabled || !IsWackyRequestContext(request)) return;
 
+        AppendWackyRequestDiagnosticCore(eventName, request, traceId, orderKind);
+    }
+
+    // 小入口只执行原有适用性判断；未参与该挑战时，不让大型事实冻结方法进入首次编译路径。
+    // 禁止内联以保留此边界，诊断读取、异常处理和入队顺序仍全部位于同一次同步调用内。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AppendWackyRequestDiagnosticCore(
+        string eventName,
+        OrderPreparationRequest request,
+        string traceId,
+        string orderKind)
+    {
         try
         {
             // 请求诊断保留原有读取时机；细分上下文/格式化/提交耗时，便于区分日志异步化后
@@ -173,54 +188,88 @@ internal static partial class RuntimeOrderPreparationService
         string decision,
         string detail = "")
     {
-        if (!IsWackyKoishiBossRequest(request)) return;
-        if (ShouldThrottleWackyBossRuntimeDiagnostic(eventName, request, decision, detail)) return;
+        // 关闭日志时不读取回调、原生属性或完整经营状态，也不消耗该事件的限频额度。
+        // 角色判断只读取请求中的托管字段；所有原生读取仍在调用方的游戏主线程同步完成。
+        if (!AggregateModLogService.Enabled || !IsWackyKoishiBossRequest(request)) return;
 
-        SpecialBusinessDiagnostics.AppendWackySnapshot(
-            "Wacky Cooking Koishi Boss Runtime Diagnostic",
-            new[]
+        try
+        {
+            using var total = RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.total");
+            // 作用域从构造原限频键之前开始，包含诊断锁的等待；不将锁等待隐藏在未计时区域。
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.throttle"))
+                if (ShouldThrottleWackyBossRuntimeDiagnostic(eventName, request, decision, detail)) return;
+
+            // 固定大小字符串快照保持原字段、原顺序及读取次数。分组只增加计时边界，不缓存跨帧
+            // IL2CPP 对象、不复用旧 Status，也不把诊断中的回调检查当成执行资格校验。
+            string[] lines;
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.format"))
             {
-                $"event: {eventName}",
-                $"decision: {decision}",
-                $"detail: {detail}",
-                $"desk: {(request.DeskCode >= 0 ? request.DeskCode + 1 : -1)}",
-                $"orderKey: {request.OrderKey}",
-                $"traceId: {request.TraceId}",
-                $"guestId: {request.GuestId?.ToString() ?? ""}",
-                $"guestName: {request.GuestName}",
-                $"foodTag: {request.FoodTag}",
-                $"beverageTag: {request.BeverageTag}",
-                $"matchFoodId: {request.MatchFoodId}",
-                $"matchBeverageId: {request.MatchBeverageId}",
-                $"targetFood: {SpecialBusinessDiagnostics.FormatIdName(request.FoodId, request.RecipeName)}",
-                $"targetBeverage: {SpecialBusinessDiagnostics.FormatIdName(request.BeverageId, request.BeverageName)}",
-                $"controller: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Controller)}",
-                $"order: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order)}",
-                $"runtimeDiagnostic: {runtimeOrder.Diagnostic}",
-                $"orderGenerationCallback: {SpecialBusinessDiagnostics.DescribeObject(ReadKoishiBossControllerCallback(runtimeOrder.Controller, "OverrideOrderGenerationCallback"))}",
-                $"evaluationCallback: {SpecialBusinessDiagnostics.DescribeObject(ReadKoishiBossControllerCallback(runtimeOrder.Controller, "OverrideEvaluationCallback"))}",
-                $"controllerDeskCode: {ReadRuntimeInt(runtimeOrder.Controller, "DeskCode")}",
-                $"isControlled: {ReadRuntimeText(runtimeOrder.Controller, "IsControlled")}",
-                $"isHerself: {ReadRuntimeText(runtimeOrder.Controller, "IsHerself")}",
-                $"remainOrderCount: {ReadRuntimeText(runtimeOrder.Controller, "RemainOrderCount")}",
-                $"freeOrderCount: {ReadRuntimeText(runtimeOrder.Controller, "FreeOrderCount")}",
-                $"fund: {ReadRuntimeText(runtimeOrder.Controller, "GetFund")}",
-                $"baseFundCarry: {ReadRuntimeText(runtimeOrder.Controller, "BaseFundCarry")}",
-                $"maxFundCarry: {ReadRuntimeText(runtimeOrder.Controller, "MaxFundCarry")}",
-                $"extraFundByBuff: {ReadRuntimeText(runtimeOrder.Controller, "ExtraFundByBuff")}",
-                $"willPayMoney: {ReadRuntimeText(runtimeOrder.Controller, "WillPayMoney")}",
-                $"hasEvaluated: {ReadRuntimeText(runtimeOrder.Controller, "HasEvaluated")}",
-                $"servFood: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadOrderServedFood(runtimeOrder.Order))}",
-                $"servBeverage: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadOrderServedBeverage(runtimeOrder.Order))}",
-                $"servedFoodInAir: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadMember(runtimeOrder.Order, "ServedFoodInAir"))}",
-                $"servedBeverageInAir: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadMember(runtimeOrder.Order, "ServedBeverageInAir"))}",
-                $"orderFullfilled: {ReadRuntimeText(runtimeOrder.Order, "IsFullfilled")}",
-                $"koishiExecutionMode: {DescribeWackyKoishiExecutionMode(request)}",
-                $"koishiEvaluationMode: {DescribeWackyKoishiEvaluationMode(request)}",
-                $"requiresLiveController: {RequiresLiveWackyKoishiBossController(request)}",
-                $"shieldBroken: {RuntimeSpecialBusinessContextService.IsWackyKoishiShieldBroken}",
-                $"specialBusinessStatus: {RuntimeSpecialBusinessContextService.Status}",
-            });
+                lines = new string[40];
+                lines[0] = $"event: {eventName}";
+                lines[1] = $"decision: {decision}";
+                lines[2] = $"detail: {detail}";
+                lines[3] = $"desk: {(request.DeskCode >= 0 ? request.DeskCode + 1 : -1)}";
+                lines[4] = $"orderKey: {request.OrderKey}";
+                lines[5] = $"traceId: {request.TraceId}";
+                lines[6] = $"guestId: {request.GuestId?.ToString() ?? ""}";
+                lines[7] = $"guestName: {request.GuestName}";
+                lines[8] = $"foodTag: {request.FoodTag}";
+                lines[9] = $"beverageTag: {request.BeverageTag}";
+                lines[10] = $"matchFoodId: {request.MatchFoodId}";
+                lines[11] = $"matchBeverageId: {request.MatchBeverageId}";
+                lines[12] = $"targetFood: {SpecialBusinessDiagnostics.FormatIdName(request.FoodId, request.RecipeName)}";
+                lines[13] = $"targetBeverage: {SpecialBusinessDiagnostics.FormatIdName(request.BeverageId, request.BeverageName)}";
+                lines[14] = $"controller: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Controller)}";
+                lines[15] = $"order: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order)}";
+                lines[16] = $"runtimeDiagnostic: {runtimeOrder.Diagnostic}";
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.callbacks"))
+            {
+                lines[17] = $"orderGenerationCallback: {SpecialBusinessDiagnostics.DescribeObject(ReadKoishiBossControllerCallback(runtimeOrder.Controller, "OverrideOrderGenerationCallback"))}";
+                lines[18] = $"evaluationCallback: {SpecialBusinessDiagnostics.DescribeObject(ReadKoishiBossControllerCallback(runtimeOrder.Controller, "OverrideEvaluationCallback"))}";
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.controllerState"))
+            {
+                lines[19] = $"controllerDeskCode: {ReadRuntimeInt(runtimeOrder.Controller, "DeskCode")}";
+                lines[20] = $"isControlled: {ReadRuntimeText(runtimeOrder.Controller, "IsControlled")}";
+                lines[21] = $"isHerself: {ReadRuntimeText(runtimeOrder.Controller, "IsHerself")}";
+                lines[22] = $"remainOrderCount: {ReadRuntimeText(runtimeOrder.Controller, "RemainOrderCount")}";
+                lines[23] = $"freeOrderCount: {ReadRuntimeText(runtimeOrder.Controller, "FreeOrderCount")}";
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.funds"))
+            {
+                lines[24] = $"fund: {ReadRuntimeText(runtimeOrder.Controller, "GetFund")}";
+                lines[25] = $"baseFundCarry: {ReadRuntimeText(runtimeOrder.Controller, "BaseFundCarry")}";
+                lines[26] = $"maxFundCarry: {ReadRuntimeText(runtimeOrder.Controller, "MaxFundCarry")}";
+                lines[27] = $"extraFundByBuff: {ReadRuntimeText(runtimeOrder.Controller, "ExtraFundByBuff")}";
+                lines[28] = $"willPayMoney: {ReadRuntimeText(runtimeOrder.Controller, "WillPayMoney")}";
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.orderState"))
+            {
+                lines[29] = $"hasEvaluated: {ReadRuntimeText(runtimeOrder.Controller, "HasEvaluated")}";
+                lines[30] = $"servFood: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadOrderServedFood(runtimeOrder.Order))}";
+                lines[31] = $"servBeverage: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadOrderServedBeverage(runtimeOrder.Order))}";
+                lines[32] = $"servedFoodInAir: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadMember(runtimeOrder.Order, "ServedFoodInAir"))}";
+                lines[33] = $"servedBeverageInAir: {SpecialBusinessDiagnostics.DescribeObject(runtimeOrder.Order == null ? null : ReadMember(runtimeOrder.Order, "ServedBeverageInAir"))}";
+                lines[34] = $"orderFullfilled: {ReadRuntimeText(runtimeOrder.Order, "IsFullfilled")}";
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.contextStatus"))
+            {
+                lines[35] = $"koishiExecutionMode: {DescribeWackyKoishiExecutionMode(request)}";
+                lines[36] = $"koishiEvaluationMode: {DescribeWackyKoishiEvaluationMode(request)}";
+                lines[37] = $"requiresLiveController: {RequiresLiveWackyKoishiBossController(request)}";
+                lines[38] = $"shieldBroken: {RuntimeSpecialBusinessContextService.IsWackyKoishiShieldBroken}";
+                lines[39] = $"specialBusinessStatus: {RuntimeSpecialBusinessContextService.Status}";
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("action.wacky.bossLog.enqueue"))
+                SpecialBusinessDiagnostics.AppendWackySnapshot("Wacky Cooking Koishi Boss Runtime Diagnostic", lines);
+        }
+        catch
+        {
+            // 诊断读取、格式化、限频或提交失败只累计丢失计数；不得改变送酒、开锅或评价的结果。
+            // 不再尝试构造异常日志，避免同一损坏原生对象导致递归读取或二次异常。
+            AggregateModLogService.RecordFactFreezeFailure();
+        }
     }
 
     private static bool ShouldThrottleWackyBossRuntimeDiagnostic(
@@ -241,7 +290,7 @@ internal static partial class RuntimeOrderPreparationService
             DescribeWackyKoishiExecutionMode(request),
             DescribeWackyKoishiEvaluationMode(request));
 
-        lock (AutomationCookingJobLock)
+        lock (WackyBossRuntimeDiagnosticLock)
         {
             if (RecentWackyBossRuntimeDiagnostics.TryGetValue(key, out var last)
                 && now - last < WackyBossRuntimeDiagnosticThrottle)

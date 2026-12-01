@@ -15,6 +15,7 @@
 | 计算进程 | audit:business中的真实子进程协议与宿主epoch回归；完整目录另跑tests/companion-worker/full-catalog.mjs，比对相同输入的全部输出，保留传输和两侧分配口径 |
 | 完整包/更新 | Node/C#/Rust共同manifest负例、updater测试、隔离安装/故障回退、路径/链接拒绝 |
 | Mod | Release构建，真实.NET6宿主；按变化补现有runtime smoke |
+| 经营首单性能 | 同输入比较有序推荐与自动化动作，实机按进程和经营代次核对长帧、JIT 与首锅延迟。[经营首单性能与回归验证](night-business-performance.md) |
 | Mod数据布局/旧版升级 | [迁移验证](#mod-布局与旧版升级验证)：真实 ConfigFile 绑定、清理证据、公开旧包与实际新包的隔离升级 |
 | 文档 | 路径/链接/命令审查、git diff --check |
 | 仅源码注释 | 对照实现和调用方复核语义，检查源码词法单元或语法结构未变；执行相关语言分析/编译及现有回归，生成注释另做生成一致性检查 |

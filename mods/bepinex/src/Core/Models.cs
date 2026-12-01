@@ -272,7 +272,20 @@ public sealed class SpecialBusinessContext
 
 public sealed class NormalBusinessOrder
 {
-    public string TraceId { get; init; } = "";
+    private string _traceId = "";
+    public string TraceId { get => _traceId; init => _traceId = value; }
+
+    /// <summary>
+    /// 仅供快照服务对尚未发布的归并行补入关联号。投影已独占新建的两个偏好列表，
+    /// 调用方随后用副本替换原行，外界只会观察到一个所有者；不再构造临时订单或复制列表。
+    /// 保留 init 语义，晚到的后台读者及输入订单都不能被此操作修改。
+    /// </summary>
+    internal NormalBusinessOrder WithProjectedTraceId(string traceId)
+    {
+        var result = (NormalBusinessOrder)MemberwiseClone();
+        result._traceId = traceId;
+        return result;
+    }
     public string OrderKey { get; init; } = "";
     public long OrderLifecycleSequence { get; init; } = -1;
     public int DeskCode { get; init; }

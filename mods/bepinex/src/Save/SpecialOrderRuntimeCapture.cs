@@ -67,6 +67,9 @@ public static class SpecialOrderRuntimeCapture
     private static int _parseFailures;
     private static int _notApplicableCallbacks;
     private static long _changeVersion;
+    // 失败或清空可能使事件覆盖不再连续；与逐订单修订分开，供纯值镜像撤销所有旧条目。
+    private static long _factEpoch;
+    internal static long FactEpoch { get { lock (SyncRoot) return _factEpoch; } }
     private static string _lastCapture = "";
     private static string _lastParseFailure = "";
     private static string _lastNotApplicable = "";
@@ -260,6 +263,7 @@ public static class SpecialOrderRuntimeCapture
     {
         lock (SyncRoot)
         {
+            _factEpoch++;
             if (Orders.Count > 0) MarkChangedLocked();
             Orders.Clear();
             LifecycleIndex.Clear();
@@ -1038,6 +1042,7 @@ public static class SpecialOrderRuntimeCapture
             return 0;
         }
 
+        RuntimeHookPerformanceDiagnostics.RecordOrderBirth("hook.order.rare", source, lifecycleBefore.Generation, sequence);
         return sequence;
     }
 
@@ -1281,7 +1286,10 @@ public static class SpecialOrderRuntimeCapture
 
     private static void RunTerminalPostfix(string source, Action callback)
     {
-
+        // 原生游戏调用栈中的Hook可能位于Overlay Update计时范围之外，单独观测完整同步成本。
+        // scope固定，不以source/订单名制造无界计时键；关联字段仅读取现有托管营业代次。
+        using var hook = RuntimeHookPerformanceDiagnostics.Measure("hook.order.rare", RuntimeNightBusinessLifecycle.Generation,
+            orderSource: source);
         try
         {
             callback();
@@ -1318,7 +1326,7 @@ public static class SpecialOrderRuntimeCapture
             var existing = Orders.Where(current => CanMergeCapturedOrders(current, order)).ToList();
             Orders.RemoveAll(current => IsSameNativeOrderSlot(current, order));
 
-            var next = existing.Aggregate(order, MergeCapturedOrder);
+            var next = existing.Aggregate(order, MergeCapturedOrder) with { FactRevision = _changeVersion + 1 };
             Orders.Add(next);
             _capturedOrders++;
             _lastCapture = $"{next.CaptureSource}: desk={next.DeskCode}, guestId={next.GuestId?.ToString() ?? ""}, foodId={next.FoodTagId}, bevId={next.BeverageTagId}, free={next.IsFreeOrder}, manual={next.ManualOrder}, manualCallback={(next.ManualEvaluationCallback == null ? "no" : "yes")}, manualBinding={DescribeManualEvaluationBinding(next.ManualEvaluationBindingObserved, next.ManualEvaluationBindingConflict, next.ManualEvaluationBindingCallback)}";
@@ -1379,7 +1387,7 @@ public static class SpecialOrderRuntimeCapture
             if (existing.Count == 0) return;
 
             Orders.RemoveAll(current => CanMergeCapturedOrders(current, order));
-            var next = existing.Aggregate(order, MergeCapturedOrder);
+            var next = existing.Aggregate(order, MergeCapturedOrder) with { FactRevision = _changeVersion + 1 };
             if (!HasExactControllerBinding(next))
             {
                 Orders.AddRange(existing);
@@ -1827,7 +1835,10 @@ public static class SpecialOrderRuntimeCapture
         var shape = DescribeOrderShape(order);
         lock (SyncRoot)
         {
+            _factEpoch++;
             _parseFailures++;
+            // 失败也属于事实失效事件；通知控制器及时重采，不能等低频周期才撤销旧镜像。
+            MarkChangedLocked();
             _lastParseFailure = $"{source}: {reason}";
             _lastOrderShape = shape;
             AddRecentParseFailureLocked(source, reason, shape);
@@ -2056,6 +2067,8 @@ public sealed record CapturedRuntimeSpecialOrder(
     internal object? OrderObject { get; init; }
     internal object? ControllerObject { get; init; }
     internal long OrderLifecycleSequence { get; init; }
+    /// <summary>最近一次成功捕获此生命周期的修订；其它订单变化不修改它。</summary>
+    internal long FactRevision { get; init; }
     public bool ManualOrder { get; init; }
     internal object? ManualEvaluationCallback { get; init; }
     public bool ManualEvaluationBindingObserved { get; init; }

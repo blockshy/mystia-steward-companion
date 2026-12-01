@@ -37,6 +37,10 @@ internal static class RuntimeCookingGenerationTracker
     private static ManualLogSource? _log;
     private static long _nextGeneration;
     private static long _nextContentRevision;
+    // 与每口锅的content revision分离的纯托管事实水位。用于外层合并刷新，
+    // 只提供“需要重新读取”的信号，不能代替现场锅次/状态或作为执行许可。
+    private static long _changeVersion;
+    internal static long ChangeVersion { get { lock (SyncRoot) return _changeVersion; } }
     private static bool _patched;
     private static string _status = "not attached";
 
@@ -191,7 +195,7 @@ internal static class RuntimeCookingGenerationTracker
 
     public static void ClearForSceneChange()
     {
-        lock (SyncRoot) OwnershipByController.Clear();
+        lock (SyncRoot) { OwnershipByController.Clear(); _changeVersion++; }
     }
 
     private static void OnSetCookStarting(object __instance, out RuntimeCookingMutationToken __state)
@@ -238,6 +242,7 @@ internal static class RuntimeCookingGenerationTracker
         RuntimeCookingContentMutation mutation,
         bool startsNewGeneration)
     {
+        using var measured = RuntimeHookPerformanceDiagnostics.Measure("hook.cooker.begin", RuntimeNightBusinessLifecycle.Generation);
         try
         {
             return RecordContentMutation(cookController, mutation, startsNewGeneration);
@@ -253,6 +258,7 @@ internal static class RuntimeCookingGenerationTracker
         RuntimeCookingMutationToken token,
         bool originalRan)
     {
+        using var measured = RuntimeHookPerformanceDiagnostics.Measure("hook.cooker.complete", RuntimeNightBusinessLifecycle.Generation);
         try
         {
             CompleteContentMutation(token, originalRan);
@@ -272,7 +278,8 @@ internal static class RuntimeCookingGenerationTracker
 
         if (!TryReadNativePointer(cookController, out var pointer))
         {
-            lock (SyncRoot) _status = $"patched=3; last={mutation} controller pointer unavailable";
+            // 身份无法解析时不能保留“无变化”版本；由消费者下一帧完整重读现有厨具事实。
+            lock (SyncRoot) { _status = $"patched=3; last={mutation} controller pointer unavailable"; _changeVersion++; }
             return default;
         }
 
@@ -287,6 +294,7 @@ internal static class RuntimeCookingGenerationTracker
             }
 
             _nextContentRevision++;
+            _changeVersion++;
             OwnershipByController[pointer] = new RuntimeCookingOwnershipSnapshot(
                 generation,
                 _nextContentRevision,
@@ -317,6 +325,7 @@ internal static class RuntimeCookingGenerationTracker
             {
                 MutationCompleted = true,
             };
+            _changeVersion++;
             _status = $"patched=3; tracked={OwnershipByController.Count}; generation={current.Generation}; "
                 + $"contentRevision={current.ContentRevision}; mutation={current.LastMutation}; completed=True";
         }
@@ -327,7 +336,7 @@ internal static class RuntimeCookingGenerationTracker
         try
         {
             var message = exception.GetBaseException().Message;
-            lock (SyncRoot) _status = $"patched=3; {boundary} failed: {message}";
+            lock (SyncRoot) { _status = $"patched=3; {boundary} failed: {message}"; _changeVersion++; }
             _log?.LogWarning($"Cooking ownership tracker {boundary} failed: {message}");
         }
         catch

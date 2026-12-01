@@ -1,6 +1,6 @@
 # 开发文档索引
 
-复核日期：2026-11-07
+复核日期：2026-12-01
 
 本目录面向维护者，记录项目架构、开发流程和已经由代码、测试或游戏分析资料确认的实现边界。用户安装与操作说明仍以根目录 `README.md`、`mods/bepinex/README.md` 和伴随窗口内置帮助为准。
 
@@ -31,6 +31,7 @@
 | [本地开发与构建](local-development.md) | 锁定工具链、依赖安装、桌面/Mod 构建、便携产物准备及数据迁移测试输入 |
 | [Android 开发](android-development.md) | Android 工具链、签名、双 ABI APK 构建和本地排障 |
 | [验证指南](validation-guide.md) | 按范围选择验证层次；明确便携分发、原生存储、隔离升级与实际程序的证据边界 |
+| [经营首单性能与回归验证](night-business-performance.md) | 对齐游戏生成、Mod 首见、推荐就绪和开锅，比较首秒与两秒长帧并核对实际订单结果 |
 | [发布流程](local-release.md) | 正式/预览版发布、审批、资产事务、双 Windows ZIP 契约及旧版首次升级提示 |
 | [本地构建引用](../mods/bepinex/References/README.md) | 私有引用 bundle 的身份、恢复和校验 |
 | [协议宿主测试](../tests/flutter-contracts/README.md) | 隔离 HTTP 宿主的额外运行库准备、协议执行和管理接口验证 |

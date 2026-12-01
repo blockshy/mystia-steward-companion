@@ -33,6 +33,18 @@ internal static partial class RuntimeOrderPreparationService
     {
         if (!IsYuyukoRequestContext(request)) return;
 
+        AppendYuyukoRequestDiagnosticCore(eventName, request, traceId, orderKind);
+    }
+
+    // 保留原有谓词，不新增日志开关或改变挑战识别；非适用订单在小入口立即返回。
+    // 单独的方法体避免首次普通/怪诞请求顺带编译整份幽幽子诊断字符串构造。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AppendYuyukoRequestDiagnosticCore(
+        string eventName,
+        OrderPreparationRequest request,
+        string traceId,
+        string orderKind)
+    {
         SpecialBusinessDiagnostics.AppendYuyukoSnapshot(
             "Yuyuko Challenge Automation Request",
             new[]

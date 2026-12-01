@@ -58,7 +58,8 @@ internal static class AggregateModLogService
 
     /// <summary>队列中只有托管不可变值；绝不保存 LogEventArgs、Unity 对象或订单上下文引用。</summary>
     private sealed record LogRecord(RecordKind Kind, DateTimeOffset CapturedAt, int ProducerThread,
-        string Name, string Context, string Content, long ReservedBytes, DiagnosticFact[]? Facts = null);
+        string Name, string Context, string Content, long ReservedBytes, DiagnosticFact[]? Facts = null,
+        IFrozenPerformanceReport? PerformanceReport = null);
 
     /// <summary>
     /// 可跨线程传递的封闭诊断值类型；构造时复制集合，只允许字符串、整数与布尔值。
@@ -258,6 +259,23 @@ internal static class AggregateModLogService
     /// </summary>
     public static void AppendDeferredSection(string channel, string title, string content) => AppendSection(channel, title, content);
 
+    /// <summary>逐帧数值已经冻结。使用已有会话准入、保留字节额度及关闭排空，字符串只在日志消费者生成。</summary>
+    internal static void AppendFirstOrderFrames(RuntimeFirstOrderFrameTrace.Batch batch)
+        => AppendPerformanceReport("First order frame profile", batch);
+
+    internal static void AppendPerformanceReport(string title, IFrozenPerformanceReport batch)
+    {
+        var session = EnterProducer();
+        if (session == null) return;
+        try
+        {
+            Enqueue(session, RecordKind.Section, DateTimeOffset.Now, Environment.CurrentManagedThreadId,
+                "performance", title, "", frames: batch);
+        }
+        catch { CountDrop(session, RecordKind.Section); }
+        finally { ExitProducer(session); }
+    }
+
     /// <summary>
     /// 接纳已冻结的事实，并把文本渲染与重复合并留给日志消费者。repeatKey 仅用于请求/观察快照；
     /// 失败、终态和提交不确定事件必须传空键，以便逐条保留。时间戳仍为生产时刻。
@@ -332,10 +350,12 @@ internal static class AggregateModLogService
     }
 
     private static void Enqueue(LogSession session, RecordKind kind, DateTimeOffset capturedAt,
-        int producerThread, string name, string context, string content, DiagnosticFact[]? facts = null)
+        int producerThread, string name, string context, string content, DiagnosticFact[]? facts = null,
+        IFrozenPerformanceReport? frames = null)
     {
         var bytes = 2L * name.Length + 2L * context.Length + 2L * content.Length + 128L;
         if (facts != null) foreach (var fact in facts) bytes += fact.Bytes;
+        if (frames != null) bytes += frames.RetainedBytes;
         if (bytes > MaximumDeferredBytes)
         {
             Interlocked.Increment(ref session.OversizedRecords);
@@ -350,7 +370,7 @@ internal static class AggregateModLogService
             Interlocked.Add(ref session.Bytes, -bytes); Interlocked.Decrement(ref session.Count);
             CountDrop(session, kind); return;
         }
-        try { session.Queue.Enqueue(new LogRecord(kind, capturedAt, producerThread, name, context, content, bytes, facts)); }
+        try { session.Queue.Enqueue(new LogRecord(kind, capturedAt, producerThread, name, context, content, bytes, facts, frames)); }
         catch
         {
             Interlocked.Add(ref session.Bytes, -bytes); Interlocked.Decrement(ref session.Count);
@@ -422,7 +442,7 @@ internal static class AggregateModLogService
             Interlocked.Add(ref session.Bytes, -record.ReservedBytes);
             try
             {
-                if (record.Kind == RecordKind.Section) AppendSectionLocked(record.Name, record.Context, record.Content, record.CapturedAt);
+                if (record.Kind == RecordKind.Section) AppendSectionLocked(record.Name, record.Context, record.PerformanceReport?.Format() ?? record.Content, record.CapturedAt);
                 else if (record.Kind == RecordKind.Facts) AppendFactsLocked(session, record);
                 else if (record.Kind == RecordKind.Automation) AppendAutomationLocked(record);
                 else WriteLineLocked($"{record.CapturedAt:yyyy-MM-dd HH:mm:ss.fff zzz} [bepinex] level={record.Name} source={EscapeToken(record.Context)} thread={record.ProducerThread} {NormalizeMessage(record.Content)}");

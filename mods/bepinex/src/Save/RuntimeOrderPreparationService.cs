@@ -2016,6 +2016,11 @@ internal static partial class RuntimeOrderPreparationService
     {
         // 该公共日志出口不新写日志；只把现有同步 sink 的等待单独计时，便于与动作总量区分。
         using var timing = RuntimePerformanceDiagnostics.MeasureStage("action.log");
+        // start-ok 仅在已验证游戏厨具且成功登记自动锅次后发出。沿用当次绑定的纯值身份，
+        // 不为诊断重读 Unity，也不把发送开锅请求/扣料尝试误当成已成功开锅。
+        if (action == "start-ok" && target?.OrderBinding is { } bound)
+            RuntimePerformanceDiagnostics.ObserveRegisteredCook(bound.BusinessGeneration, bound.LifecycleSequence,
+                target.Kind == CookingCollectionTargetKind.NormalOrder, target.TraceId);
         AggregateModLogService.AppendAutomation(action, target?.ToLogContext(), message);
     }
 

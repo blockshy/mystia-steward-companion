@@ -47,6 +47,15 @@ const projects = [
   ['runtime-automation-control', 'RuntimeAutomationControlSmoke', true],
   // 主线程采集复用与整段日志写入使用独立托管夹具，串行纳入同一离线门禁。
   ['runtime-snapshot-read-cache', 'RuntimeSnapshotReadCacheSmoke', true],
+  // 事件只标记库存编号；真实getter增量投影与原完整读取逐字段相同，失败/重入/换代撤销缓存。
+  ['runtime-inventory-facts', 'RuntimeInventoryFactsSmoke', true],
+  ['runtime-inventory-changes', 'RuntimeInventoryChangesSmoke', true],
+  ['runtime-event-facts', 'RuntimeEventFactsSmoke', true],
+  ['runtime-special-context-projection', 'RuntimeSpecialContextProjectionSmoke', true],
+  ['runtime-recommendation-state-facts', 'RuntimeRecommendationStateFactsSmoke', true],
+  ['runtime-changed-state', 'RuntimeChangedStateSmoke', true],
+  // 静态事实按精确生命周期/单笔修订缓存，动态资金与送达等字段仍逐次读取。
+  ['runtime-order-fact-mirror', 'RuntimeOrderFactMirrorSmoke', true],
   // 非空订单的归并与首次观察独立验证，覆盖完整字段、经营换代及可变集合所有权。
   ['runtime-normal-order-projection', 'RuntimeNormalOrderProjectionSmoke', true],
   ['runtime-game-media', 'RuntimeGameMediaSmoke', true],
@@ -54,6 +63,12 @@ const projects = [
   // 隔离父/子测试进程验证环境继承，不启动游戏、管家或 Steam，不改变机器级配置。
   ['companion-process-environment', 'CompanionProcessEnvironmentSmoke', true],
   ['runtime-performance-diagnostics', 'RuntimePerformanceDiagnosticsSmoke', true],
+  // 实际开锅代码的同步边界故障注入；校验扣料、原生回调和精确锅次登记的顺序与失败屏障。
+  ['runtime-cooking-start', 'RuntimeCookingStartSmoke', true],
+  // 恋恋本体诊断必须隔离异常和业务锁，关闭时零原生读取；完整字段、读取顺序及限频分别验证。
+  ['runtime-wacky-boss-diagnostics', 'RuntimeWackyBossDiagnosticsSmoke', true],
+  // 托管准备只编译明确同模块方法，验证每帧上限、暂停、线程及依赖模块初始化器拒绝。
+  ['runtime-managed-code-preparation', 'RuntimeManagedCodePreparationSmoke', true],
   // 推荐诊断仅记录有界数值；覆盖关闭时零分配、线程所有权、异常隔离和逐请求采样。
   ['recommendation-diagnostics', 'RecommendationDiagnosticsSmoke', true],
   // 游戏内只读专注层用托管UGUI夹具验证输入隔离、几何、销毁与稳定帧开销。
@@ -76,6 +91,11 @@ const projects = [
 for (const [directory, name, smoke] of projects) {
   run('dotnet', ['build', `tests/${directory}/${name}.csproj`, '-c', 'Release', '-m:1', '-p:UseAppHost=false', '-p:NuGetAudit=false']);
   if (smoke) run('dotnet', [`tests/${directory}/bin/Release/net6.0/${name}.dll`]);
+}
+// 每种反例使用新进程：缺失/带初始化器/多身份歧义/唯一异上下文依赖均不能提前激活。
+run('dotnet', ['build', 'tests/runtime-managed-code-preparation/blocked/RuntimeManagedCodePreparationBlockedSmoke.csproj', '-c', 'Release', '-m:1', '-p:UseAppHost=false', '-p:NuGetAudit=false']);
+for (const mode of ['missing', 'initializer', 'ambiguous', 'foreign-context']) {
+  run('dotnet', ['tests/runtime-managed-code-preparation/blocked/bin/Release/net6.0/RuntimeManagedCodePreparationBlockedSmoke.dll', mode]);
 }
 // 双模式新增行为不能由冻结的旧 TypeScript oracle 表达，使用生产领域程序集验证。
 // 酒水专项直接调用正式作用域前缀，确认多目标完整传递；不将此结果当作 Harmony 注入证据。

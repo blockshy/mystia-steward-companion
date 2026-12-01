@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <!-- 调用脚本在SDK导入前通过MSBuild参数隔离恢复目录，不与同目录审计器共享obj状态。 -->
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 只下载构建工具；不把工具或它附带的运行时发布到游戏。精确摘要另由compiler.lock.json核验。 -->
+    <PackageDownload Include="Microsoft.NETCore.App.Crossgen2.win-x64" Version="[6.0.7]" />
+  </ItemGroup>
+</Project>

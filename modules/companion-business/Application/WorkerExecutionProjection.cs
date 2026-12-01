@@ -20,6 +20,10 @@ public static class WorkerExecutionProjection
         foreach (var row in J.Objects(result["recommendations"]))
         {
             var next = CopyFields(row, "order", "customer", "blockedMessages");
+            // 自动化等待说明必须保留首要阻断原因。只带代码、阶段和可读说明，不把候选计数、
+            // 库存诊断及长 stateSignature 重新复制回游戏进程；这些完整诊断仍留在原始结果中。
+            if (row["blockedDiagnostic"] is JsonObject diagnostic)
+                next["blockedDiagnostic"] = CopyFields(diagnostic, "code", "firstEmptyStage", "message");
             var plans = new JsonArray();
             var primary = J.Objects(row["executionPlans"]).FirstOrDefault();
             if (primary != null) plans.Add(J.Clone(primary));

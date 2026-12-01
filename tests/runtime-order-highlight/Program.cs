@@ -133,12 +133,19 @@ Assert(nativeImage.gameObject.GetComponent(typeof(Image))?.GetType() == typeof(C
     "The end-to-end visual probe must also reproduce a typed GetComponent cache miss.");
 
 Time.realtimeSinceStartup = 0f;
+var sourceTypedReadsBefore = nativeImage.gameObject.TypedComponentReads;
+var sourceEnumerationsBefore = nativeImage.gameObject.ComponentEnumerations;
 RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(
     2,
     CreateRareTarget(traceA, captureA.OrderLifecycleSequence, 0, $"hud:{traceA}:0")));
 RuntimeOrderHighlightService.Tick();
 Assert(GameObject.Instantiated.Count == 1, "The exact target order must create one private overlay despite another order sharing its desk.");
 var firstOverlay = FindLatestOverlay();
+var ownedImageObject = GameObject.Instantiated.Single();
+Assert(nativeImage.gameObject.TypedComponentReads == sourceTypedReadsBefore
+       && nativeImage.gameObject.ComponentEnumerations == sourceEnumerationsBefore + 1
+       && ownedImageObject.TypedComponentReads == 0 && ownedImageObject.ComponentEnumerations == 1,
+    "真实来源及私有子图各自一次完整原生枚举即可核验形状、准确组件身份；不可重复按类型查询。");
 var firstOverlayImage = InspectPrivateOverlay(firstOverlay);
 Assert(Math.Abs(firstOverlay.transform.rect.width - 32f) < 0.001f
        && Math.Abs(firstOverlay.transform.localPosition.y + firstOverlay.transform.rect.yMin + 33f) < 0.001f
@@ -891,15 +898,131 @@ Assert(LiveOverlays().Length == 0, "已撤回的待建订单不可在下一帧�
 RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404, CreateNormalTarget(budgetCapture, "budget:current")));
 RuntimeVisualWorkBudget.BeginFrame();
 RuntimeOrderHighlightService.Tick();
-Assert(LiveOverlays().Length == 1 && FindLiveOverlayFor(budgetElement) != null,
-    "下一帧获得预算后必须能推进重新核验的当前精确订单。");
+var pendingClipper = GameObject.CreatedWithComponents[^1];
+Assert(LiveOverlays().Length == 0 && !pendingClipper.activeSelf && pendingClipper.transform.parent == null && pendingClipper.transform.childCount == 0,
+    "首次许可只准备自有的隐藏裁剪壳，不应接入原游戏层级或复制订单图像。");
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeOrderHighlightService.Tick();
+Assert(LiveOverlays().Length == 1 && ReferenceEquals(FindLiveOverlayFor(budgetElement), pendingClipper),
+    "第二次许可必须复用空壳并依据当前精确订单重新绑定。");
 RuntimeVisualWorkBudget.BeginFrame();
 Assert(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "撤回夹具须保持预算耗尽。");
 RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404));
 RuntimeOrderHighlightService.Tick();
 Assert(LiveOverlays().Length == 0, "当前订单高亮撤回必须独立于重建预算立即执行。");
+// 替换或撤销发生在两个许可之间时，空壳不含上一次模板；即使预算被抢走，旧目标也不能闪现。
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404, CreateNormalTarget(budgetCapture, "budget:abandon")));
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeOrderHighlightService.Tick();
+var abandonedShell = GameObject.CreatedWithComponents[^1];
+Assert(!abandonedShell.activeSelf && abandonedShell.transform.childCount == 0, "弃置前应只取得隐藏壳。");
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404));
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
+RuntimeOrderHighlightService.Tick();
+Assert(abandonedShell.m_CachedPtr == IntPtr.Zero && LiveOverlays().Length == 0, "撤销时必须当帧释放空壳。");
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(404, CreateNormalTarget(budgetCapture, "budget:off-thread")));
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeOrderHighlightService.Tick();
+var disposalShell = GameObject.CreatedWithComponents[^1];
+Task.Run(() => RuntimeOrderHighlightService.Abandon("worker invalidation")).GetAwaiter().GetResult();
+Assert(disposalShell.m_CachedPtr != IntPtr.Zero, "非主线程退出不应访问 Unity。");
 RuntimeOrderHighlightService.Dispose("visual work budget regression complete");
+Assert(disposalShell.m_CachedPtr == IntPtr.Zero, "即使再无 Tick，主线程 Dispose 也应释放退出前的隐藏壳。");
 RuntimeVisualWorkBudget.Reset();
+
+// 累计视觉异常不能在随后成功的帧中失去原因。这里通过 Unity 替身触发真实生产 service
+// 的三个异常入口，再走原有重试和恢复流程，避免只测试私有字符串格式化函数。
+RuntimeNightBusinessLifecycle.Snapshot = new NightBusinessLifecycleSnapshot(true, 405, unityThreadId);
+RuntimeOrderHighlightService.Resume("retained visual failure regression");
+NormalOrderRuntimeCapture.Captures.Clear();
+SpecialOrderRuntimeCapture.Captures.Clear();
+Time.realtimeSinceStartup = 200f;
+var diagnosticOrder = new GuestsManager.OrderBase(deskCode: 0);
+var diagnosticCapture = AddNormalCapture(diagnosticOrder, new GuestsManager.OrderBase(), capturedAtA.AddHours(4), 0, 405);
+var diagnosticElement = CreateElement(new OrderController(), diagnosticOrder, 0);
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(405, CreateNormalTarget(diagnosticCapture, "diagnostic:create")));
+var diagnosticInitialCount = ReadVisualErrorCount();
+UnityEngine.Object.InstantiateFailureMessage = "creation-probe\r\n" + new string('x', 700);
+RuntimeOrderHighlightService.Tick();
+UnityEngine.Object.InstantiateFailureMessage = null;
+var retainedCreationFailure = ReadRetainedVisualFailure();
+Assert(LiveOverlays().Length == 0 && ReadVisualErrorCount() == diagnosticInitialCount + 1,
+    "真实创建失败必须保留原有撤回结果，并且只增加一次累计视觉错误。");
+Assert(retainedCreationFailure.StartsWith("create: ", StringComparison.Ordinal)
+       && retainedCreationFailure.Contains("creation-probe", StringComparison.Ordinal)
+       && retainedCreationFailure.Length <= 512
+       && !retainedCreationFailure.Contains('\r') && !retainedCreationFailure.Contains('\n'),
+    "创建失败必须保留分类及原因，统一截断到512字符以内且不污染状态日志行。");
+Time.realtimeSinceStartup += 0.6f;
+RuntimeOrderHighlightService.Tick();
+Assert(RuntimeOrderHighlightService.Status.StartsWith("active:1/1;", StringComparison.Ordinal)
+       && RuntimeOrderHighlightService.Status.Contains("; lastFailure=none;", StringComparison.Ordinal)
+       && ReadRetainedVisualFailure() == retainedCreationFailure,
+    "创建重试成功必须恢复当前状态，同时保留之前失败的有界诊断。");
+// 创建时已经写色并登记初值。验收从首次协调开始，避免紧接首单的帧重复弄脏 UI 网格。
+var writesAtCommit = InspectPrivateOverlay(FindLiveOverlayFor(diagnosticElement)).ColorWrites;
+RuntimeOrderHighlightService.Tick();
+var diagnosticOverlay = FindLiveOverlayFor(diagnosticElement);
+var diagnosticImage = InspectPrivateOverlay(diagnosticOverlay);
+var diagnosticColorWrites = diagnosticImage.ColorWrites;
+Assert(diagnosticColorWrites == writesAtCommit, "首次绑定后的相同颜色不应重复写入。");
+var diagnosticCreatedCount = GameObject.Instantiated.Count;
+var diagnosticWarningCount = log.Warnings.Count;
+for (var frame = 0; frame < 240; frame++)
+{
+    Time.realtimeSinceStartup += 1f / 165f;
+    RuntimeOrderHighlightService.Tick();
+    Assert(ReadVisualErrorCount() == diagnosticInitialCount + 1
+           && ReadRetainedVisualFailure() == retainedCreationFailure,
+        "反复健康帧不得清除诊断或重复增加累计错误。");
+}
+Assert(GameObject.Instantiated.Count == diagnosticCreatedCount && diagnosticImage.ColorWrites == diagnosticColorWrites
+       && log.Warnings.Count == diagnosticWarningCount && ReferenceEquals(diagnosticOverlay, FindLiveOverlayFor(diagnosticElement)),
+    "新增诊断不得在健康帧新增视觉创建、颜色写入或告警日志。");
+
+diagnosticImage.ColorFailureMessage = "color-probe";
+RuntimeOrderHighlightService.UpdateTargets(CreateHudTargetSet(405,
+    CreateNormalTarget(diagnosticCapture, "diagnostic:color", new RuntimeTargetHighlightColor(0x83, 0x51, 0xBF))));
+RuntimeOrderHighlightService.Tick();
+var retainedColorFailure = ReadRetainedVisualFailure();
+Assert(LiveOverlays().Length == 0 && ReadVisualErrorCount() == diagnosticInitialCount + 2
+       && retainedColorFailure.StartsWith("color-update: ", StringComparison.Ordinal)
+       && retainedColorFailure.Contains("color-probe", StringComparison.Ordinal),
+    "真实颜色写入失败必须撤回覆盖层，并以新分类/原因替换上一条历史错误。");
+Time.realtimeSinceStartup += 0.6f;
+RuntimeOrderHighlightService.Tick();
+Assert(RuntimeOrderHighlightService.Status.StartsWith("active:1/1;", StringComparison.Ordinal)
+       && RuntimeOrderHighlightService.Status.Contains("; lastFailure=none;", StringComparison.Ordinal)
+       && ReadRetainedVisualFailure() == retainedColorFailure,
+    "颜色更新失败后新节点成功恢复，不能抹去失败证据。");
+
+Time.ReadFailureMessage = "reconcile-probe";
+RuntimeOrderHighlightService.Tick();
+Time.ReadFailureMessage = null;
+var retainedReconcileFailure = ReadRetainedVisualFailure();
+Assert(LiveOverlays().Length == 0 && ReadVisualErrorCount() == diagnosticInitialCount + 3
+       && retainedReconcileFailure.StartsWith("reconcile: ", StringComparison.Ordinal)
+       && retainedReconcileFailure.Contains("reconcile-probe", StringComparison.Ordinal),
+    "Tick 最外层异常必须保留协调分类与原因，并沿用原有清理行为。");
+RuntimeOrderHighlightService.Tick();
+Assert(RuntimeOrderHighlightService.Status.StartsWith("active:1/1;", StringComparison.Ordinal)
+       && RuntimeOrderHighlightService.Status.Contains("; lastFailure=none;", StringComparison.Ordinal)
+       && ReadRetainedVisualFailure() == retainedReconcileFailure,
+    "协调异常的下一次成功恢复不得清除累计错误证据。");
+
+// 记录与累计 visualErrors 同为进程生命周期。退场、恢复、无对象放弃和销毁仅影响当前
+// 状态及已有资源；如果在这些入口清空错误文本，下一份快照仍会出现有计数却无原因的问题。
+foreach (var transition in new Action[]
+         {
+             () => RuntimeOrderHighlightService.Suspend("diagnostic lifecycle"),
+             () => RuntimeOrderHighlightService.Resume("diagnostic lifecycle"),
+             () => RuntimeOrderHighlightService.Abandon("diagnostic lifecycle"),
+             () => RuntimeOrderHighlightService.Dispose("diagnostic lifecycle"),
+         })
+{
+    transition();
+    Assert(ReadVisualErrorCount() == diagnosticInitialCount + 3
+           && ReadRetainedVisualFailure() == retainedReconcileFailure,
+        "所有生命周期入口必须让最近视觉错误与累计视觉错误计数保持一致的保留范围。");
+}
 
 var serviceSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeOrderHighlightService.cs");
 var traceSource = File.ReadAllText("mods/bepinex/src/Save/RuntimeOrderTraceIdService.cs");
@@ -910,18 +1033,19 @@ foreach (var required in new[]
              "RuntimeUiTargetOrderResolver.TryResolveCurrentCapture",
              "exact native order is claimed by both target kinds",
              "HasExactSafeImageComponents",
-             "sourceObject.transform.childCount != 0",
+             "sourceTransform.childCount != 0",
              "components.Length != 3",
              "HasNoNativeLayoutGroup(parent, layoutGroupType, out failure)",
              "LayoutGroupTypeName",
-             "enumeratedPointers.SetEquals(exactPointers)",
-             "GetComponent(Il2CppType.From(componentType))",
+             "nativeClass == classes.Rect && pointer == transformPointer && !hasRect",
+             "nativeClass == classes.Renderer && !hasRenderer",
+             "nativeClass == classes.Image && (sourceImage == null || pointer == imagePointer) && image == null",
              "GetComponent(Il2CppType.From(layoutGroupType))",
-             "Il2CppClassPointerStore.GetNativeClassPointer(componentType)",
+             "Il2CppClassPointerStore.GetNativeClassPointer(imageType)",
              "IL2CPP.il2cpp_object_get_class(pointer)",
              "pointer = component.Pointer",
              "UnityEngine.Object.Instantiate(sourceObject, cloneTransform)",
-             "SetRaycastTarget!.Invoke(clonedImage, new object?[] { false })",
+             "imageAccessors.SetRaycastTarget!(clonedImage, false)",
              "RuntimeTargetHighlightStyle.BuildOrderHighlightColor",
          })
 {
@@ -955,6 +1079,23 @@ foreach (var forbidden in new[]
 }
 
 Console.WriteLine($"Runtime order highlight smoke passed: {HudAssertionCounter.Count} assertions; direct callbacks, no game/Harmony injection.");
+
+/// <summary>从生产公开诊断状态读取累计视觉错误，验证实际对外可追踪内容。</summary>
+static long ReadVisualErrorCount()
+{
+    var match = System.Text.RegularExpressions.Regex.Match(RuntimeOrderHighlightService.Status,
+        @"; errors=binding:\d+,visual:(\d+);");
+    return match.Success ? long.Parse(match.Groups[1].Value) : throw new InvalidOperationException("缺失视觉错误计数。");
+}
+
+/// <summary>只读取追加在状态末尾的有界历史原因，不接触或调用生产私有诊断函数。</summary>
+static string ReadRetainedVisualFailure()
+{
+    const string prefix = "; lastVisualFailure=";
+    var status = RuntimeOrderHighlightService.Status;
+    var index = status.LastIndexOf(prefix, StringComparison.Ordinal);
+    return index >= 0 ? status[(index + prefix.Length)..] : throw new InvalidOperationException("缺失最近视觉错误诊断。");
+}
 
 static CapturedRuntimeSpecialOrder AddCapture(
     GuestsManager.OrderBase order,

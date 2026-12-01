@@ -242,7 +242,7 @@ try { RuntimeSeatHighlightService.Tick(); }
 finally { RuntimePerformanceDiagnostics.ClearStageRecorder(diagnosticOwner); }
 Assert(creationStages.Select(item => item.Key).SequenceEqual(new[] {
         "ui.seat.clone", "ui.seat.textureCreate", "ui.seat.pixelFill", "ui.seat.textureUpload", "ui.seat.spriteGeometry", "ui.seat.whiteSprite",
-        "ui.seat.prepareSprite", "ui.seat.create" })
+        "ui.seat.prepareSprite", "ui.seat.bind", "ui.seat.create" })
        && creationStages.All(item => double.IsFinite(item.Milliseconds) && item.Milliseconds >= 0),
     "真实首次创建应保持内部资源顺序，依次结束精灵准备/克隆/整体创建作用域；所有耗时均为有限非负值。");
 
@@ -871,7 +871,7 @@ try { RuntimeSeatHighlightService.Tick(); }
 finally { RuntimePerformanceDiagnostics.ClearStageRecorder(diagnosticOwner); }
 Assert(creationStages.Select(item => item.Key).SequenceEqual(new[] {
         "ui.seat.clone", "ui.seat.textureCreate", "ui.seat.pixelFill", "ui.seat.textureUpload", "ui.seat.whiteSprite",
-        "ui.seat.prepareSprite", "ui.seat.create" }),
+        "ui.seat.prepareSprite", "ui.seat.bind", "ui.seat.create" }),
     "上传失败也必须结束当前计时，但不能凭诊断继续创建 Sprite。");
 Texture2D.ThrowOnSetPixels32 = false;
 Assert(RuntimeSeatHighlightService.Status.Contains("rejected white pixel upload", StringComparison.Ordinal),
@@ -1144,12 +1144,19 @@ RuntimeVisualWorkBudget.BeginFrame();
 RuntimeSeatHighlightService.Tick();
 Assert(LiveSeatClones().Length == 1 && !LiveSeatClones()[0].activeSelf,
     "首个单位只准备隐藏克隆，不应叠加白精灵和最终绑定。");
+var previousTextureCount = Texture2D.Created.Count;
+var previousSpriteCount = Sprite.Created.Count;
 RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
-Assert(LiveSeatClones().Length == 1 && !LiveSeatClones()[0].activeSelf,
-    "第二个单位准备白精灵后仍须保持自有克隆隐藏，不得显示未绑定内容。");
+Assert(Texture2D.Created.Count == previousTextureCount + 1 && Sprite.Created.Count == previousSpriteCount
+    && !LiveSeatClones().Single().activeSelf && LiveSeatFillObjects().Length == 0,
+    "第二次许可只上传受保护的白纹理，不能同时构造几何或启用模板。");
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+Assert(Sprite.Created.Count == previousSpriteCount + 1 && Texture2D.Created.Count == previousTextureCount + 1
+    && !LiveSeatClones().Single().activeSelf && LiveSeatFillObjects().Length == 0,
+    "第三次许可复用上次纹理并准备精灵，尚未绑定填充或材质。");
 RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
 Assert(LiveSeatClones().Length == 1 && LiveSeatFillObjects().Length == 1,
-    "第三个单位必须完成当前身份的精确绑定。");
+    "第四次许可必须完成当前身份的精确绑定。");
 RuntimeVisualWorkBudget.BeginFrame();
 Assert(RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus), "撤回夹具须保持预算耗尽。");
 RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100));
@@ -1157,7 +1164,7 @@ RuntimeSeatHighlightService.Tick();
 Assert(LiveSeatClones().Length == 0, "座位撤回必须独立于重建预算立即执行。");
 RuntimeSeatHighlightService.Dispose("visual work budget regression complete");
 // 在每一个中间阶段撤回，都必须释放当时已经取得所有权的隐藏节点/白纹理。
-for (var stopAfter = 1; stopAfter <= 2; stopAfter++)
+for (var stopAfter = 1; stopAfter <= 3; stopAfter++)
 {
     RuntimeSeatHighlightService.Resume("staged cancellation");
     RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
@@ -1179,16 +1186,32 @@ manager.Desks[0] = (new InteractableTile(sourceSprite), originalDesk.Position);
 RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
 Assert(oldPendingClone.m_CachedPtr == IntPtr.Zero && LiveSeatClones().Length == 0,
     "同桌号替换原生tile后仍发布旧阶段的自有克隆。");
-for (var step = 0; step < 3; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+for (var step = 0; step < 4; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
 Assert(LiveSeatFillObjects().Length == 1, "来源换代不应进入失败退避或永久丢失新身份显示。");
 RuntimeSeatHighlightService.Dispose("staged source replacement complete");
 manager.Desks[0] = originalDesk;
 
-// 白精灵在第二个视觉单位已创建，但尚未交给 SpriteRenderer；这个真实跨帧空窗
+// 已上传白纹理之后，来源几何写入仍可能失败。不得把前一帧的自有纹理交给任何渲染器。
+RuntimeSeatHighlightService.Resume("staged geometry rollback");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+for (var step = 0; step < 2; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+var stagedFailureTexture = Texture2D.Created[^1];
+var stagedFailureClone = LiveSeatClones().Single();
+var oldSpriteCount = Sprite.Created.Count;
+Sprite.ThrowOnOverrideGeometry = true;
+try { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+finally { Sprite.ThrowOnOverrideGeometry = false; }
+Assert(stagedFailureTexture.m_CachedPtr == IntPtr.Zero && stagedFailureClone.m_CachedPtr == IntPtr.Zero
+    && Sprite.Created.Count == oldSpriteCount + 1 && Sprite.Created[^1].m_CachedPtr == IntPtr.Zero
+    && LiveSeatFillObjects().Length == 0 && sourceSprite.m_CachedPtr != IntPtr.Zero,
+    "几何异常必须释放前三步取得的全部自有资源，同时保留游戏源精灵。");
+RuntimeSeatHighlightService.Dispose("staged geometry rollback complete");
+
+// 白精灵在第三个视觉单位已创建，但尚未交给 SpriteRenderer；这个真实跨帧空窗
 // 不能只依赖 CLR 引用。模拟资源卸载只针对这两个尚未绑定的自有资产。
 RuntimeSeatHighlightService.Resume("pending asset unload protection");
 RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
-for (var step = 0; step < 2; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
+for (var step = 0; step < 3; step++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick(); }
 var protectedPendingSprite = Sprite.Created[^1];
 var protectedPendingTexture = Texture2D.Created[^1];
 Assert(protectedPendingSprite.hideFlags == HideFlags.HideAndDontSave
@@ -1206,7 +1229,7 @@ Assert(protectedPendingSprite.m_CachedPtr == IntPtr.Zero && protectedPendingText
 
 // Abandon 和非主线程 Dispose 只转移所有权，不调用 Unity；之后可能再无 Tick。
 // 分别覆盖隐藏克隆、隐藏白资产、已激活视觉，验证主线程 Dispose 能直接排空释放队列。
-for (var completedSteps = 1; completedSteps <= 3; completedSteps++)
+for (var completedSteps = 1; completedSteps <= 4; completedSteps++)
 {
     for (var offThread = 0; offThread < 2; offThread++)
     {

@@ -1,5 +1,21 @@
 using System.Reflection;
 
+// 这些类型只验证精确反射签名/容量，不伪装游戏入口，也不持有任何Unity对象。
+internal sealed class PointMethodProbe<T>
+{
+    public float Offset;
+    public UnityEngine.Vector3 GetCellCenterWorld(UnityEngine.Vector3Int point) => new(point.x + Offset, point.y, point.z);
+}
+internal sealed class OverloadedPointMethodProbe
+{
+    public UnityEngine.Vector3 GetCellCenterWorld(UnityEngine.Vector3Int point) => new(point.x, point.y, point.z);
+    public UnityEngine.Vector3 GetCellCenterWorld(int ignored) => throw new InvalidOperationException("错误重载");
+}
+internal sealed class WrongPointResultProbe
+{ public int GetCellCenterWorld(UnityEngine.Vector3Int point) => 0; }
+internal sealed class WrongPointParameterProbe
+{ public UnityEngine.Vector3 GetCellCenterWorld(float point) => default; }
+
 // 替身验证资源所有权、几何属性及线程访问，不模拟 GPU 排序、真实 IL2CPP 生命周期或输入。
 namespace UnityEngine
 {
@@ -90,8 +106,17 @@ namespace UnityEngine
                 Add((Component)Activator.CreateInstance(types[index].Managed)!);
         }
         public T Add<T>(T component) where T : Component { component.gameObject = this; Components.Add(component); return component; }
-        public Component? GetComponent(Il2CppSystem.Type type) => Components.SingleOrDefault(component => type.Managed.IsInstanceOfType(component));
-        public void SetActive(bool value) => activeSelf = value;
+        // 观测真实调用边界，避免只断言最终网格而漏掉中间步骤重复查询诊断组件。
+        public int SortingDiagnosticReads;
+        public Action? BeforeDiagnosticRead;
+        public Component? GetComponent(Il2CppSystem.Type type)
+        {
+            if (type.Managed == typeof(UnityEngine.Tilemaps.TilemapRenderer) || type.Managed == typeof(UnityEngine.Rendering.SortingGroup))
+            { SortingDiagnosticReads++; BeforeDiagnosticRead?.Invoke(); }
+            return Components.SingleOrDefault(component => type.Managed.IsInstanceOfType(component));
+        }
+        public Action? BeforeSetActive;
+        public void SetActive(bool value) { BeforeSetActive?.Invoke(); activeSelf = value; }
     }
     public class Renderer : Component
     { public Material? sharedMaterial; public bool enabled = true; public int sortingLayerID; public int sortingOrder; }
@@ -114,9 +139,12 @@ namespace UnityEngine
     {
         public Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Vector3> vertices = new(0);
         public Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Vector2> uv = new(0);
-        public Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Color32> colors32 = new(0);
+        private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Color32> _colors = new(0);
+        public Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Color32> colors32
+        { get => _colors; set { _colors = value; ColorUploads++; } }
         public Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<int> triangles = new(0);
         public int Uploads;
+        public int ColorUploads;
         public void Clear() => Uploads++;
         public void RecalculateBounds() { }
     }
@@ -129,6 +157,7 @@ namespace UnityEngine
     {
         private Color32[] _pixels;
         public static int ReadPixelsCalls;
+        public static Action? BeforeReadPixels;
         public static bool FailNextReadPixels, FailNextGetPixels32, FailNextGetPixels, FailNextSetPixels32, FailNextApply;
         public FilterMode filterMode = FilterMode.Bilinear;
         public TextureWrapMode wrapMode;
@@ -202,6 +231,7 @@ namespace UnityEngine
         public void ReadPixels(Rect source, int destinationX, int destinationY, bool recalculateMipMaps)
         {
             ReadPixelsCalls++;
+            BeforeReadPixels?.Invoke();
             if (FailNextReadPixels) { FailNextReadPixels = false; throw new InvalidOperationException("injected ReadPixels failure"); }
             RequireReadable();
             var target = RenderTexture.active ?? throw new InvalidOperationException("没有活动RT。");
@@ -413,7 +443,11 @@ namespace UnityEngine
     public sealed class Grid : Object
     {
         public float Width = 1, Height = 1;
-        public Vector3 GetCellCenterWorld(Vector3Int point) => new(point.x * Width + Width / 2, point.y * Height + Height / 2, point.z);
+        public int CenterReads;
+        // 同步边界回调可撤销目标或完成整次拓扑变更，验证准备阶段不携带旧许可。
+        public Action? BeforeCenterRead;
+        public Vector3 GetCellCenterWorld(Vector3Int point)
+        { CenterReads++; BeforeCenterRead?.Invoke(); return new(point.x * Width + Width / 2, point.y * Height + Height / 2, point.z); }
     }
     public readonly record struct Color(float r, float g, float b, float a)
     { public static Color white => new(1, 1, 1, 1); public static Color clear => default; }
@@ -497,8 +531,11 @@ namespace UnityEngine.Tilemaps
     {
         public Tilemap() { var owner = new UnityEngine.GameObject("NativeTilemap"); owner.Add(this); owner.Add(new TilemapRenderer()); }
         public UnityEngine.Matrix4x4 CellTransform = UnityEngine.Matrix4x4.identity;
-        public UnityEngine.Vector3 GetCellCenterWorld(UnityEngine.Vector3Int point) => NightScene.MapManager.Instance.referenceGrid.GetCellCenterWorld(point);
-        public UnityEngine.Matrix4x4 GetTransformMatrix(UnityEngine.Vector3Int point) => CellTransform;
+        public int CenterReads, TransformReads;
+        public UnityEngine.Vector3 GetCellCenterWorld(UnityEngine.Vector3Int point)
+        { CenterReads++; return NightScene.MapManager.Instance.referenceGrid.GetCellCenterWorld(point); }
+        public UnityEngine.Matrix4x4 GetTransformMatrix(UnityEngine.Vector3Int point)
+        { TransformReads++; return CellTransform; }
     }
     public sealed class TilemapRenderer : UnityEngine.Renderer { }
 }
@@ -510,7 +547,8 @@ namespace NightScene.Tiles
     {
         public UnityEngine.SpriteRenderer[] Renderers = Array.Empty<UnityEngine.SpriteRenderer>();
         public int SurfaceReads;
-        public T[] GetObjects<T>() { SurfaceReads++; return Renderers.Cast<T>().ToArray(); }
+        public Action? BeforeSurfaceRead;
+        public T[] GetObjects<T>() { SurfaceReads++; BeforeSurfaceRead?.Invoke(); return Renderers.Cast<T>().ToArray(); }
     }
     public sealed class TileManager
     {
@@ -519,8 +557,9 @@ namespace NightScene.Tiles
         public readonly Dictionary<UnityEngine.Vector3Int, InteractableTile> TilesByPosition = new();
         public UnityEngine.Tilemaps.Tilemap interactable = new();
         public SelectionCluster onSelection = null!;
+        public Action? BeforeTileRead;
         public int GetInteractableType(UnityEngine.Vector3Int position, out InteractableTile tile)
-        { SurfaceReads++; tile = TilesByPosition.TryGetValue(position, out var mapped) ? mapped : Tile; return tile.type; }
+        { SurfaceReads++; BeforeTileRead?.Invoke(); tile = TilesByPosition.TryGetValue(position, out var mapped) ? mapped : Tile; return tile.type; }
         public int SurfaceReads;
     }
 }

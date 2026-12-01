@@ -8,6 +8,7 @@ internal sealed partial class StewardOverlayController
     private GameFocusOverlayStore? _gameFocusOverlayStore;
     private RuntimeGameFocusOverlay? _gameFocusOverlay;
     private LocalApiSnapshot? _gameFocusLiveSnapshot;
+    private long _gameFocusPublishedUpdate = -1;
     private LocalApiSnapshot? _gameFocusAppliedSnapshot;
     private GameFocusOverlayPlans? _gameFocusAppliedPlans;
     private GameFocusOverlayState? _gameFocusAppliedState;
@@ -48,23 +49,44 @@ internal sealed partial class StewardOverlayController
         // 永久穿透的面板没有任何输入、拖动保存或自动暂停回调。
         _gameFocusOverlay ??= new RuntimeGameFocusOverlay(
             (generation, key) => _gameMediaService?.Image(generation, key), message => _log?.LogWarning(message));
+        // 只读取快照内已冻结的两个列表长度，完整性与内容过滤和 Compose 共用同一判定。
+        // 配置或媒体切换立即应用。让帧时不提前读权限作用域，也不标记此快照已消费。
+        if (visible && (_gameFocusAppliedState == null || ReferenceEquals(state, _gameFocusAppliedState)
+                && mediaGeneration == _gameFocusMediaGeneration)
+            && !ReferenceEquals(snapshot, _gameFocusAppliedSnapshot)
+            && _gameFocusOverlay.DeferFirstRows(lifecycle.Generation, _gameFocusPublishedUpdate == _runtimeUpdateSequence,
+                GameFocusOverlayProjection.HasCandidateRows(snapshot!, state.Settings.Content))) return;
         var plans = _localApiServer?.FocusOverlayPlans ?? GameFocusOverlayPlans.Empty;
+        var firstProjectionStarted = _gameFocusOverlay.TakeDeferredProjection(lifecycle.Generation)
+            ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var sourceScope = snapshot == null ? null : _localApiServer?.ReadFocusOverlaySourceScope(snapshot);
         if (!ReferenceEquals(state, _gameFocusAppliedState) || !ReferenceEquals(snapshot, _gameFocusAppliedSnapshot)
             || !ReferenceEquals(plans, _gameFocusAppliedPlans) || visible != _gameFocusVisible
             || !ReferenceEquals(sourceScope, _gameFocusAppliedSourceScope)
             || mediaGeneration != _gameFocusMediaGeneration)
         {
-            _gameFocusOverlay.Apply(state.Settings,
-                visible ? GameFocusOverlayProjection.Compose(snapshot!, plans, state.Settings, mediaGeneration, sourceScope) : GameFocusOverlayFrame.Hidden);
+            var frame = GameFocusOverlayFrame.Hidden;
+            if (visible)
+            {
+                using var compose = RuntimePerformanceDiagnostics.MeasureFrameDetail("ui.focus.compose");
+                frame = GameFocusOverlayProjection.Compose(snapshot!, plans, state.Settings, mediaGeneration, sourceScope);
+            }
+            using (RuntimePerformanceDiagnostics.MeasureFrameDetail("ui.focus.apply"))
+                _gameFocusOverlay.Apply(state.Settings, frame);
             _gameFocusAppliedState = state;
             _gameFocusAppliedSnapshot = snapshot;
             _gameFocusAppliedPlans = plans;
             _gameFocusAppliedSourceScope = sourceScope;
             _gameFocusVisible = visible;
             _gameFocusMediaGeneration = mediaGeneration;
+            // 空面板已经接收最新模型。首次投影若耗尽软预算，把创建节点留给下次 Tick；
+            // 仅对这一次非空投影生效，隐藏、撤销和已有卡片的内容校验始终在 Apply 内完成。
+            if (firstProjectionStarted != 0 && frame.Rows.Count > 0
+                && !RuntimeVisualWorkBudget.CanContinueBatch(firstProjectionStarted, 0)) return;
         }
         if (preparing) _gameFocusOverlay.PrepareResources(state.Settings);
+        using var render = _gameFocusOverlay.HasPendingPresentation
+            ? RuntimePerformanceDiagnostics.MeasureFrameDetail("ui.focus.tick") : default;
         _gameFocusOverlay.Tick(); // 绕过准备场景的特殊经营仍由正常Work显示入口完成初始化。
     }
 

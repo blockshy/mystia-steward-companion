@@ -7,7 +7,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/IFrozenPerformanceReport.cs" Link="IFrozenPerformanceReport.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeFirstOrderFrameTrace.cs" Link="RuntimeFirstOrderFrameTrace.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="RuntimePerformanceDiagnostics.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeHookPerformanceDiagnostics.cs" Link="RuntimeHookPerformanceDiagnostics.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeManagedPreparationGate.cs" Link="RuntimeManagedPreparationGate.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeFrameStallDiagnostics.cs" Link="RuntimeFrameStallDiagnostics.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeFrameStallDiagnostics.Arrivals.cs" Link="RuntimeFrameStallDiagnostics.Arrivals.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCommittedActionRefresh.cs" Link="RuntimeCommittedActionRefresh.cs" />

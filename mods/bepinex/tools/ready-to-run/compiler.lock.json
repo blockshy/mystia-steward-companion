@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "package": "Microsoft.NETCore.App.Crossgen2.win-x64",
+  "version": "6.0.7",
+  "runtimeIdentifier": "win-x64",
+  "packageSize": 40013656,
+  "packageSha256": "bb7c727b8b1e15d43c912542795cf96eb060e71b33e2d9c07e67350c480bd6ca",
+  "source": "https://api.nuget.org/v3/index.json"
+}

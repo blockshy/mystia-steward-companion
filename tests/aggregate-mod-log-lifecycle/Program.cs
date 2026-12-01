@@ -22,6 +22,8 @@ try
     DeferredDiagnosticTests.Run(root);
     QueuedEntryTests.Run(root);
     FrozenFactTests.Run(root);
+    VerifyFirstOrderFrameBatch(root);
+    VerifyOrderHookBatch(root);
     VerifyProductionSourceContract();
     // 配置文件中的历史越界值也按同一 1–30 上限收敛，不能只约束表单。
     AssertEqual(1, AggregateModLogService.NormalizeMaxFileCount(0), "日志数量下界失效。");
@@ -41,6 +43,49 @@ finally
 {
     AggregateModLogService.Shutdown();
     TryDeleteDirectory(root);
+}
+
+// 通过正式日志队列接受纯值报告，然后换代覆盖原环，并立即关闭写入器。
+// 关闭返回后报告必须已写完，且只含捕获时的代次、身份和帧成本。
+static void VerifyFirstOrderFrameBatch(string root)
+{
+    var path = NewPath(root, "first-order-frames");
+    AggregateModLogService.Configure(true, path, 3);
+    var trace = new RuntimeFirstOrderFrameTrace();
+    Action<RuntimeFirstOrderFrameTrace.Batch> sink = AggregateModLogService.AppendFirstOrderFrames;
+    trace.Begin(4, 100, 1000, 7, true, sink);
+    trace.Observe(7, 31, true, "N-original");
+    trace.Record(RuntimeFirstOrderFrameTrace.Stage.Update, 35, 22, 12345);
+    trace.Begin(1, 108, 1000, 8, true, sink);
+    trace.Record(RuntimeFirstOrderFrameTrace.Stage.Update, 75, 40, 99999);
+    AggregateModLogService.Shutdown();
+    var result = File.ReadAllText(path);
+    AssertContains(result, "MSC-FIRST-ORDER-FRAMES v1", "队列关闭前必须真实渲染逐帧报告。");
+    AssertContains(result, "generation=7; kind=normal; lifecycle=31; trace=N-original; frame=4; interrupted=True", "换代覆盖了未写完的报告。");
+    AssertContains(result, "frame: 4,0,na,35,22,12345", "后台必须渲染冻结时精确数值。");
+    Console.WriteLine("PASS: queued cold frame batch preserves exact identity and measured values through generation rollover and shutdown.");
+}
+
+// 在入队前复用同一个主线程计数器。消费者必须得到第一批快照的精确字段，
+// 日志关闭后所有已接纳数据都应落盘，旧对象不得调用生产线程的 Unity 帧号委托。
+static void VerifyOrderHookBatch(string root)
+{
+    var path = NewPath(root, "order-hook-frames");
+    var owner = new object();
+    RuntimeHookPerformanceDiagnostics.Bind(owner, static () => 3160);
+    RuntimeHookPerformanceDiagnostics.BeginInterval(owner, 2, 51);
+    RuntimeHookPerformanceDiagnostics.Measure("hook.order.normal", 2, 1, "ControllerOrderAdd").Dispose();
+    if (!RuntimeHookPerformanceDiagnostics.TryDrain(owner, out var first)) throw new Exception("缺少首单回调窗口");
+    RuntimeHookPerformanceDiagnostics.BeginInterval(owner, 3, 17);
+    RuntimeHookPerformanceDiagnostics.Measure("hook.order.normal", 3, 42, "OrderRemove.After").Dispose();
+    RuntimeHookPerformanceDiagnostics.Clear(owner);
+    AggregateModLogService.Configure(true, path, 3);
+    AggregateModLogService.AppendPerformanceReport("Game callback performance window", first);
+    AggregateModLogService.Shutdown();
+    var result = File.ReadAllText(path);
+    AssertContains(result, "source=ControllerOrderAdd; generation=2; lifecycle=1; intervalFrame=51; exitIntervalFrame=51; unityFrame=3160",
+        "退出排空时首单回调身份或同步帧号变化。");
+    if (result.Contains("OrderRemove.After")) throw new Exception("回调窗口持有可变状态，混入下一窗数据");
 }
 
 static void VerifyRepeatedAutomationRecreatesDeletedActivePath(string root)

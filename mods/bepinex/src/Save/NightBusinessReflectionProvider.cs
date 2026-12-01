@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using MystiaStewardCompanion.Core;
 using UnityEngine;
 using static MystiaStewardCompanion.Save.RuntimeReflectionUtility;
@@ -39,6 +40,16 @@ internal sealed class NightBusinessReflectionProvider
     private readonly HashSet<string> _guestReadFailures = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> _performanceMs = new(StringComparer.Ordinal);
     private readonly RuntimeSnapshotReadCache _readCache = new();
+    // 只跨帧保留目录投影的纯值。活动稀客名单、财务、特殊角色与送达状态仍在本轮读取，
+    // 不把尚无完整事件覆盖的动态原生字段放进静态镜像。
+    private static readonly ConditionalWeakTable<DataRepository, RareFactMirrorScope> FactMirrors = new();
+    private readonly RuntimeOrderFactMirror<RareStaticFacts> _facts;
+    /// <summary>仅返回托管映射计数；稀客的名单、资金与送达现场读取不计入StaticReads。</summary>
+    internal static RuntimeOrderFactMirrorDiagnostics GetFactDiagnostics(DataRepository repository) =>
+        FactMirrors.TryGetValue(repository, out var scope) ? scope.Diagnostics : default;
+    private readonly HashSet<RuntimeOrderFactKey> _liveFactKeys = new();
+    private long _factLease, _factGeneration, _factEpoch, _captureVersion;
+    private bool _factReadStarted, _loading;
 
     public IReadOnlyDictionary<string, double> PerformanceMs => _performanceMs;
 
@@ -50,6 +61,7 @@ internal sealed class NightBusinessReflectionProvider
         RuntimeStaticDataSnapshot? staticDataSnapshot = null)
     {
         _repository = repository;
+        _facts = FactMirrors.GetValue(repository, static _ => new RareFactMirrorScope()).Acquire(mappedGuestSnapshot, staticDataSnapshot);
         _mappedGuestSnapshot = mappedGuestSnapshot;
         _staticDataSnapshot = staticDataSnapshot;
         _diagnosticsEnabled = diagnosticsEnabled;
@@ -60,10 +72,26 @@ internal sealed class NightBusinessReflectionProvider
     /// 开始一次采集，分别维护名单和订单的完整性；部分来源失败仍可返回已确认数据及错误原因。
     /// 帧内读取缓存每次清空，不以旧帧身份或展示条目补造当前活动控制器。
     /// </summary>
-    public NightBusinessContext LoadContext()
+    public NightBusinessContext LoadContext(bool reconcileFacts = false)
+    {
+        // 同一实例同步重入会覆盖帧内租约字段；在清空本轮状态前撤销并拒绝。正常控制器
+        // 使用新实例，各实例之间仍由目录镜像的共享租约保证较早调用栈不能覆盖较新事实。
+        if (_loading)
+        {
+            _facts.Invalidate();
+            throw new InvalidOperationException("稀客事实采集发生同步重入，已撤销本轮镜像。");
+        }
+        _loading = true;
+        try { return LoadContextCore(reconcileFacts); }
+        finally { _loading = false; }
+    }
+
+    private NightBusinessContext LoadContextCore(bool reconcileFacts)
     {
         _performanceMs.Clear();
         _readCache.Clear();
+        _liveFactKeys.Clear();
+        _factReadStarted = false;
         _guestReadFailures.Clear();
         var guests = new List<NightBusinessGuest>();
         var orders = new List<NightBusinessOrder>();
@@ -87,6 +115,11 @@ internal sealed class NightBusinessReflectionProvider
         try
         {
             runtimeOrders = Measure("runtimeCapture.snapshot", () => SpecialOrderRuntimeCapture.Snapshot(RuntimeCapturedOrderMaxAge));
+            _factGeneration = RuntimeNightBusinessLifecycle.Snapshot.Generation;
+            _factEpoch = SpecialOrderRuntimeCapture.FactEpoch;
+            _captureVersion = SpecialOrderRuntimeCapture.ChangeVersion;
+            _factLease = _facts.Begin(_factGeneration, _factEpoch, reconcileFacts || _diagnosticsEnabled);
+            _factReadStarted = true;
             runtimeCaptureReadSucceeded = true;
             sourceStats.Add($"RuntimeCaptureCache={runtimeOrders.Count}");
         }
@@ -222,6 +255,15 @@ internal sealed class NightBusinessReflectionProvider
             place,
             placeLabel));
         _candidateDiagnostics = null;
+
+        if (_factReadStarted && (!IsFactReadCurrent() || !_facts.IsCurrent(_factLease)))
+        {
+            _facts.Invalidate();
+            throw new InvalidOperationException("稀客订单事实采集期间生命周期或事件修订发生变化。");
+        }
+        if (runtimeCaptureReady && runtimeCaptureReadSucceeded && acceptedRuntimeOrders.Count == runtimeOrders.Count)
+            _facts.Retain(_factLease, _liveFactKeys);
+        else _facts.Invalidate();
 
         return new NightBusinessContext
         {
@@ -682,14 +724,28 @@ internal sealed class NightBusinessReflectionProvider
                 continue;
             }
 
-            var identity = ResolveRareCustomerIdentity(captured.GuestId, captured.GuestName);
             var classification = SpecialBusinessOrderClassifier.Classify(captured.OrderObject, captured.ControllerObject);
-            var guestId = identity?.Id ?? captured.GuestId ?? activeGuest?.GuestId;
+            TryReadNativeObjectPointer(captured.OrderObject, out var orderPointer);
+            TryReadNativeObjectPointer(captured.ControllerObject, out var controllerPointer);
+            var key = new RuntimeOrderFactKey(_factGeneration, activeLifecycleSequence, orderPointer, controllerPointer);
+            if (!_facts.TryGet(_factLease, key, captured.FactRevision, out var facts) || facts == null)
+            {
+                _facts.NoteStaticRead();
+                var identity = ResolveRareCustomerIdentity(captured.GuestId, captured.GuestName);
+                facts = new RareStaticFacts(identity?.Id, identity?.Name,
+                    ResolveTagTextFromMap(captured.FoodTagId, useFoodTagMap: true),
+                    ResolveTagTextFromMap(captured.BeverageTagId, useFoodTagMap: false));
+                // 未知目录/标签可能只是暂时未就绪，不缓存失败值，以便下一次事件恢复时重读。
+                if (facts.IdentityId.HasValue && facts.FoodTag.Length > 0 && facts.BeverageTag.Length > 0
+                    && IsFactReadCurrent()) _facts.Put(_factLease, key, captured.FactRevision, facts);
+            }
+            if (key.IsValid) _liveFactKeys.Add(key);
+            var guestId = facts.IdentityId ?? captured.GuestId ?? activeGuest?.GuestId;
             var fallbackGuestName = !string.IsNullOrWhiteSpace(captured.GuestName)
                 ? captured.GuestName
                 : activeGuest?.GuestName ?? "";
-            var foodTag = ResolveTagTextFromMap(captured.FoodTagId, useFoodTagMap: true);
-            var beverageTag = ResolveTagTextFromMap(captured.BeverageTagId, useFoodTagMap: false);
+            var foodTag = facts.FoodTag;
+            var beverageTag = facts.BeverageTag;
             if (string.IsNullOrWhiteSpace(foodTag) || string.IsNullOrWhiteSpace(beverageTag))
             {
                 RecordCandidate(
@@ -706,7 +762,7 @@ internal sealed class NightBusinessReflectionProvider
                 DeskCode = captured.DeskCode,
                 GuestId = guestId,
                 RuntimeGuestId = captured.GuestId,
-                GuestName = identity?.Name ?? ResolveRareGuestName(guestId, fallbackGuestName),
+                GuestName = facts.IdentityName ?? ResolveRareGuestName(guestId, fallbackGuestName),
                 SpecialBusinessRole = classification.Role,
                 SpecialBusinessRoleLabel = classification.RoleLabel,
                 AutomationAllowed = classification.AutomationAllowed,
@@ -734,6 +790,36 @@ internal sealed class NightBusinessReflectionProvider
             };
 
             yield return order;
+        }
+    }
+
+    private bool IsFactReadCurrent()
+    {
+        var lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
+        return lifecycle.IsActive && lifecycle.Generation == _factGeneration
+            && SpecialOrderRuntimeCapture.FactEpoch == _factEpoch
+            && SpecialOrderRuntimeCapture.ChangeVersion == _captureVersion;
+    }
+
+    /// <summary>只有不可变标量；不会把DataRepository条目或游戏包装暴露到跨帧缓存。</summary>
+    private sealed record RareStaticFacts(int? IdentityId, string? IdentityName, string FoodTag, string BeverageTag);
+
+    /// <summary>
+    /// 目录实例之外，运行时标签映射和稀客映射也可能独立换代。这里只记住纯托管快照的
+    /// 精确引用身份，任一替换都撤销镜像；不以易碰撞的哈希或时间戳替代目录版本。
+    /// </summary>
+    private sealed class RareFactMirrorScope
+    {
+        private readonly RuntimeOrderFactMirror<RareStaticFacts> _mirror = new(32);
+        public RuntimeOrderFactMirrorDiagnostics Diagnostics => _mirror.Diagnostics;
+        private RuntimeMappedGuestCatalogSnapshot? _mapped;
+        private RuntimeStaticDataSnapshot? _static;
+        public RuntimeOrderFactMirror<RareStaticFacts> Acquire(RuntimeMappedGuestCatalogSnapshot? mapped, RuntimeStaticDataSnapshot? data)
+        {
+            if (!ReferenceEquals(_mapped, mapped) || !ReferenceEquals(_static, data)) _mirror.Invalidate();
+            _mapped = mapped;
+            _static = data;
+            return _mirror;
         }
     }
 

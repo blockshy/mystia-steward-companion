@@ -191,6 +191,52 @@ foreach (var invalidFirst in new[] { false, true })
     Check(OrderRecommendationService.SafePlan(Obj(result.Plans[0]), rule), "轻量资格与公共 JSON 资格不一致");
 }
 
+// 本轮怪诞 P2 的“目标恰好被顾客厌恶”会产生真实 ExGood，但旧无厌恶预筛把整组删掉。
+// 对照关闭组剪枝的完整搜索与开启剪枝的 Top-K，并复核公共 JSON 资格，防止只修其中一层。
+var forcedRule = SpecialBusinessRules.BuildOrderRule(Object(("active", true), ("challengeTypeAvailable", true),
+    ("challengeType", SpecialBusinessRules.WackyChallenge), ("phase", "Phase2"), ("foodTargetTags", new JsonArray("厌恶"))), "wacky-rare-guest");
+var forcedOptions = Object(("customer", customer), ("requiredFoodTag", "点菜"), ("requiredBeverageTag", "点酒"),
+    ("context", new JsonObject()), ("sortContext", new JsonObject()));
+var forcedFoods = new[] { Food(901, 3, 20, negative: true), Food(902, 0, 20, negative: true), Food(903, 4, 20) };
+var forcedDrinks = new[] { Drink(904, 1, 10), Drink(905, 0, 10) };
+var forcedFull = Run(forcedOptions, forcedFoods, forcedDrinks, int.MaxValue, forcedRule, new JsonObject(), false);
+var forcedTop = Run(forcedOptions, forcedFoods, forcedDrinks, 80, forcedRule, new JsonObject(), true);
+Check(forcedFull.Count == 2 && forcedTop.Count == 2 && forcedTop.Plans.ToJsonString() == forcedFull.Plans.ToJsonString(),
+    "强制目标厌恶只保留两份实际达到 ExGood 的组合；组剪枝不能提前排除");
+foreach (var plan in Objects(forcedTop.Plans))
+{
+    Check(OrderRecommendationService.SafePlan(plan, forcedRule), "完整方案与轻量强制目标资格一致");
+    var native = NativeEvaluation.EvaluateCandidatePair(plan["food"], plan["beverage"], plan["demand"]);
+    Check(native.NegativeCount == 1 && native.EvaluationScore == 4, "强制厌恶保留真实扣分，不伪造最高评价");
+    var extraHate = Obj(Clone(plan));
+    Arr(Obj(extraHate["demand"])["customer"]?["negativeTags"]).Add("其它厌恶");
+    Arr(Obj(extraHate["food"])["activeTags"]).Add("其它厌恶");
+    Check(!OrderRecommendationService.SafePlan(extraHate, forcedRule), "目标例外不放行其它料理厌恶");
+    var hatedDrink = Obj(Clone(plan));
+    Obj(Obj(hatedDrink["demand"])["customer"])["beverageNegativeTags"] = new JsonArray("厌酒");
+    Arr(Obj(hatedDrink["beverage"])["activeTags"]).Add("厌酒");
+    Check(!OrderRecommendationService.SafePlan(hatedDrink, forcedRule), "目标例外不放行酒水厌恶");
+    foreach (var field in new[] { "meetsRequiredFood", "meetsRequiredBeverage" })
+    {
+        var missing = Obj(Clone(plan)); Obj(missing[field == "meetsRequiredFood" ? "food" : "beverage"])[field] = false;
+        Check(!OrderRecommendationService.SafePlan(missing, forcedRule), "强制目标不能绕过原点单");
+    }
+}
+// 删除窄例外后必须恢复旧严格行为；其它挑战与阶段根本不能构造该开关。
+var strictForced = Obj(Clone(forcedRule)); strictForced.Remove("allowWackyForcedFoodNegativeTag");
+Check(Run(forcedOptions, forcedFoods, forcedDrinks, 80, strictForced, new JsonObject(), true).Count == 0, "原无厌恶策略未被全局放宽");
+foreach (var (challenge, phase, role) in new[] {
+    ("Story_Basic", "Phase2", ""), ("Challenge_Yuyuko", "Phase2", SpecialBusinessRules.YuyukoRole),
+    ("Challenge_Yuyuko", "Phase3", SpecialBusinessRules.YuyukoRole), (SpecialBusinessRules.YuumaChallenge, "Phase2", SpecialBusinessRules.YuumaRole),
+    (SpecialBusinessRules.WackyChallenge, "Phase1", "wacky-rare-guest"), (SpecialBusinessRules.WackyChallenge, "Phase3", "wacky-rare-guest") })
+{
+    var unchanged = SpecialBusinessRules.BuildOrderRule(Object(("active", true), ("challengeTypeAvailable", true),
+        ("challengeType", challenge), ("phase", phase), ("foodTargetTags", new JsonArray("厌恶", "点菜"))), role);
+    Check(!Bool(unchanged["allowWackyForcedFoodNegativeTag"]), "普通/幽幽子/尤魔/怪诞其它阶段不得取得目标厌恶例外");
+}
+var ambiguous = Obj(Clone(forcedRule)); Arr(Obj(ambiguous["foodTarget"])["tags"]).Add("另一目标");
+Check(Run(forcedOptions, forcedFoods, forcedDrinks, 80, ambiguous, new JsonObject(), true).Count == 0, "多目标歧义不能扩大厌恶例外");
+
 var baselineArgument = System.Array.IndexOf(args, "--baseline");
 checks += PopularityChecks.Run();
 var baselinePath = baselineArgument >= 0 && baselineArgument + 1 < args.Length ? args[baselineArgument + 1] : null;

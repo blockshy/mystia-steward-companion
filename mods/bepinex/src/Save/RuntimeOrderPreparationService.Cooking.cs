@@ -79,7 +79,78 @@ internal static partial class RuntimeOrderPreparationService
         int? cookerGridZ,
         CookingCollectionTarget collectionTarget)
     {
-        // 只围绕现有同步调用细分计时，不预热/缓存原生对象，不移动任何身份、拓扑或扣料门禁。
+        // 四段只划分同步调用栈和诊断范围，不建立跨帧续接；ref struct 禁止工作帧本身逃逸到堆或任务。
+        // 其中的原生 wrapper 仅供下列同步 helper 借用，不得另存到缓存、闭包或异步操作中。
+        var frame = new CookingStartFrame
+        {
+            RecipeId = recipeId,
+            RecipeName = recipeName,
+            ExtraIngredientIds = extraIngredientIds,
+            CookerControllerIndex = cookerControllerIndex,
+            CookerControllerIdentity = cookerControllerIdentity,
+            CookerGridX = cookerGridX,
+            CookerGridY = cookerGridY,
+            CookerGridZ = cookerGridZ,
+            CollectionTarget = collectionTarget,
+        };
+        CookingStartResult? earlyResult;
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.precheck"))
+            earlyResult = PrepareCookingStart(ref frame);
+        if (earlyResult != null) return earlyResult;
+
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.validate"))
+            earlyResult = ValidateCookingStart(ref frame);
+        if (earlyResult != null) return earlyResult;
+
+        // commit 包含内部 register 和原有叶子计时，均为包含耗时，禁止把嵌套值相加归因。
+        // 从第一笔扣料直到回调后验证、job 登记完成，始终在本次主线程调用中执行。
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.commit"))
+            return CommitCookingStart(ref frame);
+    }
+
+    /// <summary>仅在同次开锅调用的栈内借用 wrapper；不是缓存、快照或跨帧继续执行的凭据。</summary>
+    private ref struct CookingStartFrame
+    {
+        public int RecipeId;
+        public string? RecipeName;
+        public IReadOnlyList<int>? ExtraIngredientIds;
+        public int CookerControllerIndex;
+        public string? CookerControllerIdentity;
+        public int? CookerGridX;
+        public int? CookerGridY;
+        public int? CookerGridZ;
+        public CookingCollectionTarget? CollectionTarget;
+
+        // 以下值只有前一段成功后才写入并被下一段读取；失败立即原样返回，不保存半完成工作。
+        public object? Recipe;
+        public object? FinalFood;
+        public int TargetFoodId;
+        public YuumaCookerTopologyLease? YuumaTopologyLease;
+        public RuntimeCookerReservation CookerReservation;
+        public int RecipeCookerType;
+        public object? CookController;
+        public object? Cooker;
+        public int[]? BaseIngredientIds;
+        public nint ControllerPointer;
+        public nint RecipePointer;
+        public string? CookerValidationMessage;
+        public int[]? IngredientIds;
+        public long SpecialFoodTargetRevision;
+    }
+
+    /// <summary>读取配方、绑定预约并生成产物；不扣除材料，不写入厨具，也不登记 job。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CookingStartResult? PrepareCookingStart(ref CookingStartFrame frame)
+    {
+        var recipeId = frame.RecipeId;
+        var recipeName = frame.RecipeName!;
+        var extraIngredientIds = frame.ExtraIngredientIds!;
+        var cookerControllerIndex = frame.CookerControllerIndex;
+        var cookerControllerIdentity = frame.CookerControllerIdentity!;
+        var cookerGridX = frame.CookerGridX;
+        var cookerGridY = frame.CookerGridY;
+        var cookerGridZ = frame.CookerGridZ;
+        var collectionTarget = frame.CollectionTarget!;
         object? recipe;
         using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.recipe"))
             recipe = InvokeStatic(DataBaseCoreTypeName, "RefRecipe", new object?[] { recipeId });
@@ -190,6 +261,35 @@ internal static partial class RuntimeOrderPreparationService
         }
 
         var finalFood = cookResult ?? baseFood;
+
+        frame.Recipe = recipe;
+        frame.FinalFood = finalFood;
+        frame.TargetFoodId = targetFoodId;
+        frame.YuumaTopologyLease = yuumaTopologyLease;
+        frame.CookerReservation = cookerReservation;
+        frame.RecipeCookerType = recipeCookerType;
+        frame.CookController = cookController;
+        frame.Cooker = cooker;
+        frame.BaseIngredientIds = baseIngredientIds;
+        return null;
+    }
+
+    /// <summary>在同帧真实对象上验证产物、库存、厨具与订单；任何失败仍在首笔扣料之前返回。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CookingStartResult? ValidateCookingStart(ref CookingStartFrame frame)
+    {
+        var recipeName = frame.RecipeName!;
+        var extraIngredientIds = frame.ExtraIngredientIds!;
+        var collectionTarget = frame.CollectionTarget!;
+        var recipe = frame.Recipe!;
+        var finalFood = frame.FinalFood!;
+        var yuumaTopologyLease = frame.YuumaTopologyLease;
+        var cookerReservation = frame.CookerReservation;
+        var recipeCookerType = frame.RecipeCookerType;
+        var cookController = frame.CookController!;
+        var cooker = frame.Cooker!;
+        var baseIngredientIds = frame.BaseIngredientIds!;
+        var target = collectionTarget;
         if (!TryValidateMizuchiFoodModifier(
                 target,
                 finalFood,
@@ -242,7 +342,16 @@ internal static partial class RuntimeOrderPreparationService
             return CookingStartResult.WaitForCooker(string.IsNullOrWhiteSpace(productDiagnostic)
                 ? "料理产物身份尚未确认，尚未扣料。" : productDiagnostic);
 
-        var ingredientIds = baseIngredientIds.Concat(extraIngredientIds).ToArray();
+        // 上一阶段已验证基础材料与加料合计最多五槽。无加料时复用本次读取的私有数组，
+        // 有加料时只复制一次；顺序、重复槽位与随后逐槽扣料的语义保持一致。
+        var ingredientIds = baseIngredientIds;
+        if (extraIngredientIds.Count > 0)
+        {
+            ingredientIds = new int[baseIngredientIds.Length + extraIngredientIds.Count];
+            baseIngredientIds.CopyTo(ingredientIds, 0);
+            for (var i = 0; i < extraIngredientIds.Count; i++)
+                ingredientIds[baseIngredientIds.Length + i] = extraIngredientIds[i];
+        }
         if (!HasEnoughIngredients(ingredientIds, out var missingIngredientId))
         {
             // 此处尚未调用扣料或SetCook，可明确等待新的库存/推荐；不能将同一临时资源
@@ -290,6 +399,30 @@ internal static partial class RuntimeOrderPreparationService
                 + preDeductionOrderDiagnostic);
         }
 
+
+        frame.ControllerPointer = controllerPointer;
+        frame.RecipePointer = recipePointer;
+        frame.CookerValidationMessage = cookerValidationMessage;
+        frame.IngredientIds = ingredientIds;
+        frame.SpecialFoodTargetRevision = specialFoodTargetRevision;
+        return null;
+    }
+
+    /// <summary>执行不可跨帧拆开的提交链；扣料后任一不确定结果沿用原有安全屏障，禁止自动重试。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CookingStartResult CommitCookingStart(ref CookingStartFrame frame)
+    {
+        var recipeName = frame.RecipeName!;
+        var collectionTarget = frame.CollectionTarget!;
+        var recipe = frame.Recipe!;
+        var finalFood = frame.FinalFood!;
+        var yuumaTopologyLease = frame.YuumaTopologyLease;
+        var cookerReservation = frame.CookerReservation;
+        var recipeCookerType = frame.RecipeCookerType;
+        var cookController = frame.CookController!;
+        var cooker = frame.Cooker!;
+        var ingredientIds = frame.IngredientIds!;
+        var target = collectionTarget;
         if (ingredientIds.Length > 0)
         {
             try
@@ -437,6 +570,35 @@ internal static partial class RuntimeOrderPreparationService
                 TryInvokeInstance(cookSystem, "CallCookerStartCallback", new object?[] { finalFood, recipe });
         }
 
+
+        // 此处只是同步方法边界，不是事务结束；原生回调后的复核和登记仍必须紧接执行。
+        using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.register"))
+            return CompleteCookingStartRegistration(ref frame, ownershipSnapshot, ownershipDiagnostic, qteResult);
+    }
+
+    /// <summary>复核原生回调后的拓扑及锅次所有权，然后登记精确 job；失败仍保留原安全屏障。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CookingStartResult CompleteCookingStartRegistration(
+        ref CookingStartFrame frame,
+        RuntimeCookingOwnershipSnapshot ownershipSnapshot,
+        string ownershipDiagnostic,
+        CookingQteResult qteResult)
+    {
+        var recipeId = frame.RecipeId;
+        var recipeName = frame.RecipeName!;
+        var extraIngredientIds = frame.ExtraIngredientIds!;
+        var collectionTarget = frame.CollectionTarget!;
+        var recipe = frame.Recipe!;
+        var finalFood = frame.FinalFood!;
+        var targetFoodId = frame.TargetFoodId;
+        var yuumaTopologyLease = frame.YuumaTopologyLease;
+        var cookerReservation = frame.CookerReservation;
+        var cookController = frame.CookController!;
+        var controllerPointer = frame.ControllerPointer;
+        var recipePointer = frame.RecipePointer;
+        var cookerValidationMessage = frame.CookerValidationMessage!;
+        var specialFoodTargetRevision = frame.SpecialFoodTargetRevision;
+        var target = collectionTarget;
         if (yuumaTopologyLease != null
             && !YuumaCookerTopologyObserver.TryValidateFreshLease(
                 yuumaTopologyLease,
@@ -2025,7 +2187,15 @@ internal static partial class RuntimeOrderPreparationService
             parameters =>
             {
                 if (parameters.Length != 2 || !parameters[0].ParameterType.IsInstanceOfType(recipe)) return null;
-                foreach (var modifiers in BuildIntArrayArgumentCandidates(parameters[1].ParameterType, extraIngredientIds))
+                // 已核实的游戏签名为 (Recipe, int[])，interop 用 Il2CppStructArray<int> 表示。
+                // 当前构造器已通过实际配方类型复核，精确数组一次创建即满足参数；仅未知兼容
+                // 声明继续原候选顺序与逐参检查。由外层遍历维持构造器之间的原优先级。
+                var modifiersType = parameters[1].ParameterType;
+                if (modifiersType == typeof(Il2CppStructArray<int>))
+                    return new object?[] { recipe, BuildIl2CppIntArray(extraIngredientIds) };
+                if (modifiersType == typeof(int[]))
+                    return new object?[] { recipe, extraIngredientIds.ToArray() };
+                foreach (var modifiers in BuildIntArrayArgumentCandidates(modifiersType, extraIngredientIds))
                 {
                     var values = new object?[] { recipe, modifiers };
                     if (CanUseParameters(parameters, values)) return values;
@@ -2275,15 +2445,17 @@ internal static partial class RuntimeOrderPreparationService
     /// <remarks>
     /// 相同材料会先聚合数量再比较库存，避免重复材料配方被误判为只需一份材料。
     /// </remarks>
-    private static bool HasEnoughIngredients(IEnumerable<int> ingredientIds, out int missingIngredientId)
+    private static bool HasEnoughIngredients(int[] ingredientIds, out int missingIngredientId)
     {
-        var required = ingredientIds
-            .Where(id => id >= 0)
-            .GroupBy(id => id)
-            .ToDictionary(group => group.Key, group => group.Count());
-
-        foreach (var (ingredientId, count) in required)
+        // 原生料理上限为五槽。直接在本单的短数组中统计同种材料，首次遇到时读取一次
+        // 当场库存；沿用原来的首遇顺序、负 ID 跳过和负库存无限供应约定。
+        for (var i = 0; i < ingredientIds.Length; i++)
         {
+            var ingredientId = ingredientIds[i];
+            if (ingredientId < 0 || Array.IndexOf(ingredientIds, ingredientId, 0, i) >= 0) continue;
+            var count = 1;
+            for (var j = i + 1; j < ingredientIds.Length; j++)
+                if (ingredientIds[j] == ingredientId) count++;
             var current = GetIngredientQuantity(ingredientId);
             if (current >= 0 && current < count)
             {

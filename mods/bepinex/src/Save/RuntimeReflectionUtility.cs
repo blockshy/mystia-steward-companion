@@ -599,14 +599,21 @@ internal static class RuntimeReflectionUtility
     {
         return MethodCache.GetOrAdd(MethodCacheKey.ForCount(type, methodName, isStatic, argCount), static key =>
         {
-            return new CachedLookup<MethodInfo>(key.Type
-                .GetMethods(key.Flags)
-                .FirstOrDefault(method => method.Name == key.MethodName && method.GetParameters().Length == key.ArgumentCount));
+            // 首笔订单会探测多个 getter 的兼容名称。先让运行时按名称选出同一组继承层级
+            // 的方法，避免每个未命中都分配整个包装类型的方法数组。保留原返回顺序，
+            // 仍做精确名称检查，防止 Type.GetMember 将末尾星号解释为前缀查询。
+            foreach (var candidate in key.Type.GetMember(key.MethodName, MemberTypes.Method, key.Flags))
+                if (candidate is MethodInfo method && method.Name == key.MethodName
+                    && method.GetParameters().Length == key.ArgumentCount) return new CachedLookup<MethodInfo>(method);
+            return new CachedLookup<MethodInfo>(null);
         }).Value;
     }
 
     private static MethodInfo? FindMethod(Type type, string methodName, object?[] args, bool isStatic)
     {
+        // 空形参的“兼容”和“个数为零”原本共用同一缓存键和同一候选；直接复用可免去
+        // 创建空参数签名、闭包和 LINQ 迭代器。多参数兼容规则和未命中后的回退次序保持。
+        if (args.Length == 0) return FindMethod(type, methodName, 0, isStatic);
         return MethodCache.GetOrAdd(MethodCacheKey.ForArguments(type, methodName, isStatic, args), key =>
         {
             foreach (var method in key.Type.GetMethods(key.Flags).Where(method => method.Name == key.MethodName))

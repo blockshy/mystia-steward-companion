@@ -16,7 +16,9 @@ public static partial class OrderRecommendationService
         // 恋破防的原生加分只读取料理/酒水等级映射；标签厌恶不参与该回调，不能继续据此排除方案。
         if (!Bool(rule["requiresHighEvaluation"])) return true;
         var positive = Strings(f["matchedPositiveTags"]).ToHashSet(StringComparer.Ordinal);
-        return !Strings(f["matchedNegativeTags"]).Any(tag => tag != required && !positive.Contains(tag));
+        var forced = WackyEvaluation.ForcedFoodNegativeTag(rule);
+        return !Strings(f["matchedNegativeTags"]).Any(tag => tag != required && !positive.Contains(tag)
+            && (forced.Length == 0 || tag != forced));
     }
     /// <summary>强制和禁止加料均按精确材料编号验证；损坏或重复的规则编号不能被当作空规则放行。</summary>
     private static bool ExtrasAllowed(JsonObject f, JsonObject rule)
@@ -56,7 +58,9 @@ public static partial class OrderRecommendationService
         if (Bool(rule["preferYuyukoPositiveSpell"])) return YuyukoEvaluation.IsPositiveSpellPlan(p);
         if (!Bool(rule["requiresHighEvaluation"])) return true;
         var evaluation = NativeEvaluation.EvaluateCandidatePair(f, b, p["demand"]);
-        return evaluation.NegativeCount == 0 && evaluation.ExtraPreferenceScore >= Num(rule["highEvaluationMinPreferenceMatches"]) && evaluation.EvaluationScore >= 4;
+        return WackyEvaluation.HighEvaluationAllowed(rule, evaluation,
+            evaluation.NegativeCount > 0 && WackyEvaluation.ForcedFoodNegativeTag(rule).Length > 0
+                ? NativeEvaluation.MatchedNegativeTags(f, p["demand"], true) : System.Array.Empty<string>());
     }
 
     /// <summary>轻量执行资格与公共 JSON 入口共用同样规则；不为筛选临时建立完整方案值树。</summary>
@@ -71,8 +75,8 @@ public static partial class OrderRecommendationService
         if (mode == "story-level-sum") return p.Evaluation.BaseDemandScore == 2 && YuyukoEvaluation.StoryScore(YuyukoEvaluation.LevelSum(f, b)) is >= 3 and <= 4;
         if (mode == "retake-tag-order") return p.Evaluation.BaseDemandScore == 2 && p.Evaluation.NegativeCount == 0 && p.Evaluation.EvaluationScore >= 3;
         if (Bool(rule["preferYuyukoPositiveSpell"])) return p.Evaluation.BaseDemandScore == 2 && p.Evaluation.NegativeCount == 0 && p.Evaluation.EvaluationScore >= 4;
-        return !Bool(rule["requiresHighEvaluation"]) || p.Evaluation.NegativeCount == 0
-            && p.Evaluation.ExtraPreferenceScore >= Num(rule["highEvaluationMinPreferenceMatches"]) && p.Evaluation.EvaluationScore >= 4;
+        return !Bool(rule["requiresHighEvaluation"]) || WackyEvaluation.HighEvaluationAllowed(rule,
+            p.Evaluation, p.FoodValue.NativeNegativeTags);
     }
     private static string IngredientLabel(double id) => id == 5002 ? "噗噗呦果" : id == 5005 ? "辣椒水" : $"#{Key(id)}";
     private static JsonObject AddReasons(JsonObject plan, JsonObject rule, JsonObject sort, JsonObject? planning = null)
@@ -105,7 +109,9 @@ public static partial class OrderRecommendationService
         if (Count(rule, "requiredExtraIngredientIds") > 0) messages.Add($"特殊经营要求料理额外加入材料：{string.Join("、", Numbers(rule["requiredExtraIngredientIds"]).Select(IngredientLabel))}。");
         if (Count(rule, "forbiddenExtraIngredientIds") > 0) messages.Add($"特殊经营禁止把以下材料作为额外加料：{string.Join("、", Numbers(rule["forbiddenExtraIngredientIds"]).Select(IngredientLabel))}。");
         if (Bool(rule["requiresBaseOrderMatch"])) messages.Add("特殊经营要求先满足原订单料理和酒水。");
-        if (Bool(rule["requiresHighEvaluation"])) messages.Add($"特殊经营要求最高评价，当前组合至少需要 {Key(Num(rule["highEvaluationMinPreferenceMatches"]))} 个喜好命中且不能包含厌恶 Tag。");
+        if (Bool(rule["requiresHighEvaluation"])) messages.Add(WackyEvaluation.ForcedFoodNegativeTag(rule) is { Length: > 0 } forced
+            ? $"特殊经营要求最高评价，至少需要 {Key(Num(rule["highEvaluationMinPreferenceMatches"]))} 个喜好命中；仅允许强制料理目标「{forced}」的厌恶扣分，扣分后仍须达到完美（ExGood）。"
+            : $"特殊经营要求最高评价，当前组合至少需要 {Key(Num(rule["highEvaluationMinPreferenceMatches"]))} 个喜好命中且不能包含厌恶 Tag。");
         return messages;
     }
     private static bool BudgetBlocks(JsonNode? budget, string policy) => policy == "block" && budget != null && Bool(Obj(budget)["willPayMoney"], true) && NullableNumber(Obj(budget)["remainingBudget"]) != null;

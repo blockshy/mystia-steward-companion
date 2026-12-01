@@ -116,20 +116,36 @@ internal static class GameFocusOverlayProjection
                 ?? new(BusinessDisplayContext.Build(snapshot, "", 0, 0, "").ToJsonString(), ""));
     }
 
+    // 首行调度与实际投影必须使用同一来源门禁。不完整的读数、禁用的类型和旧方案均不能
+    // 单独触发首卡；身份校验与排序仍由 Compose 在真正呈现的那一帧完成。
+    private static bool HasRareSource(LocalApiSnapshot snapshot, GameFocusOverlayContent content) =>
+        content.ShowRare && snapshot.NightBusiness is { OrdersReadComplete: true } rare && string.IsNullOrEmpty(rare.Error);
+
+    private static bool HasNormalSource(LocalApiSnapshot snapshot, GameFocusOverlayContent content) =>
+        content.ShowNormal && snapshot.NormalBusiness is { OrdersReadComplete: true } normal && string.IsNullOrEmpty(normal.Error);
+
+    internal static bool HasCandidateRows(LocalApiSnapshot snapshot, GameFocusOverlayContent content) =>
+        HasRareSource(snapshot, content) && snapshot.NightBusiness!.Orders is { Count: > 0 } ||
+        HasNormalSource(snapshot, content) && snapshot.NormalBusiness!.Orders is { Count: > 0 };
+
     public static GameFocusOverlayFrame Compose(LocalApiSnapshot snapshot, GameFocusOverlayPlans plans,
         GameFocusOverlaySettings settings, string mediaGeneration = "", GameFocusOverlaySourceScope? sourceScope = null)
     {
         if (!settings.Enabled || snapshot.NightBusinessGeneration <= 0 || snapshot.NightBusinessLifecyclePhase != "Active")
             return GameFocusOverlayFrame.Hidden;
         var content = settings.Content;
-        var current = new List<LiveOrder>();
-        // 当前现场事实单独读取，旧方案不能复活消失的订单；只在快照变化时处理少量订单。
-        if (content.ShowRare && snapshot.NightBusiness is { OrdersReadComplete: true } rare && string.IsNullOrEmpty(rare.Error))
-            current.AddRange(rare.Orders.Select(order => Live(JsonSerializer.SerializeToNode(order, JsonOptions)!.AsObject(), true)));
-        if (content.ShowNormal && snapshot.NormalBusiness is { OrdersReadComplete: true } normal && string.IsNullOrEmpty(normal.Error))
-            current.AddRange(normal.Orders.Select(order => Live(JsonSerializer.SerializeToNode(order, JsonOptions)!.AsObject(), false)));
-        var duplicates = current.GroupBy(order => order.Id).Where(group => group.Count() != 1).Select(group => group.Key).ToHashSet();
-        current = current.Where(order => order.Id.IsValid && !duplicates.Contains(order.Id)).ToList();
+        // 只有本次完整读取、且启用展示的订单可以生成卡片。旧计划和参与队列都不能单独生成行。
+        var rareOrders = HasRareSource(snapshot, content) ? snapshot.NightBusiness!.Orders : null;
+        var normalOrders = HasNormalSource(snapshot, content) ? snapshot.NormalBusiness!.Orders : null;
+        var contextMatches = MatchesSource(snapshot, plans, sourceScope);
+        var current = new List<LiveOrder>((rareOrders?.Count ?? 0) + (normalOrders?.Count ?? 0));
+        if (rareOrders != null)
+            foreach (var order in rareOrders)
+                current.Add(Live(JsonSerializer.SerializeToNode(order, JsonOptions)!.AsObject(), true));
+        if (normalOrders != null)
+            foreach (var order in normalOrders)
+                current.Add(Live(JsonSerializer.SerializeToNode(order, JsonOptions)!.AsObject(), false));
+        RemoveAmbiguousOrders(current);
         var ordered = OrderIdentityAndSorting.SortPresentation(current.Select((order, index) => (
             Kind: order.Id.Rare ? "rare" : "normal",
             Order: new JsonObject {
@@ -181,12 +197,6 @@ internal static class GameFocusOverlayProjection
                     if (entries[index].Managed && !entries[index].Participating) paused.Add(ids[index]);
             }
         }
-        // 旧方案必须同时属于当前完整展示作用域。这里的默认构建只服务纯托管调用/测试；
-        // 生产控制器传入缓存scope，稳定帧既不进入Compose，也不重复编码上下文。
-        sourceScope ??= GameFocusOverlaySourceScope.FromSnapshot(snapshot, CompanionAuthorityDisplayScope.Empty, "");
-        var contextMatches = plans.Generation == snapshot.NightBusinessGeneration
-            && plans.Scene == snapshot.ActiveSceneName && plans.CatalogSignature == snapshot.RuntimeDataSignature
-            && plans.SourceScope != null && plans.SourceScope == sourceScope;
         // 暂停分组始终最后，优先于用户的稀客优先选项；其余分组和点单/参与顺序不变。
         // 只读排序不会启用暂停单，也不会授予自动化或原生高亮资格。
         var rows = ordered.OrderBy(order => paused.Contains(order.Id) ? 1 : 0)
@@ -197,6 +207,41 @@ internal static class GameFocusOverlayProjection
     }
 
     private static LiveOrder Live(JsonObject values, bool rare) => new(Identity(values, rare), values);
+
+    /// <summary>单笔直接核实身份，多笔遇到相同身份则撤下该身份的全部行。各入口共用后续的
+    /// 排序和卡片构造，避免把通用展示路径的首次执行全部推迟到第二笔订单。</summary>
+    private static void RemoveAmbiguousOrders(List<LiveOrder> current)
+    {
+        // 常见的几桌订单用栈上删除标记；找到重复时同时标两行，在比较全部结束后再删，
+        // 原始顺序和第三个重复项都能保留正确语义。更大的批次用散列表避免平方级比较。
+        if (current.Count <= 8)
+        {
+            Span<bool> remove = stackalloc bool[8];
+            remove.Clear();
+            for (var i = 0; i < current.Count; i++)
+            {
+                var id = current[i].Id;
+                if (!id.IsValid) { remove[i] = true; continue; }
+                for (var previous = 0; previous < i; previous++)
+                    if (current[previous].Id == id) remove[i] = remove[previous] = true;
+            }
+            for (var i = current.Count - 1; i >= 0; i--)
+                if (remove[i]) current.RemoveAt(i);
+            return;
+        }
+        var seen = new HashSet<GameFocusOrderIdentity>();
+        HashSet<GameFocusOrderIdentity>? rejected = null;
+        foreach (var row in current)
+            if (!row.Id.IsValid || !seen.Add(row.Id)) (rejected ??= new()).Add(row.Id);
+        if (rejected != null) current.RemoveAll(row => rejected.Contains(row.Id));
+    }
+
+    /// <summary>校验方案所属经营、目录和展示来源。只有可能命中时才需要构建调用方未提供的来源。</summary>
+    private static bool MatchesSource(LocalApiSnapshot snapshot, GameFocusOverlayPlans plans,
+        GameFocusOverlaySourceScope? sourceScope)
+        => plans.Generation == snapshot.NightBusinessGeneration && plans.Scene == snapshot.ActiveSceneName
+            && plans.CatalogSignature == snapshot.RuntimeDataSignature && plans.SourceScope != null
+            && plans.SourceScope == (sourceScope ?? GameFocusOverlaySourceScope.FromSnapshot(snapshot, CompanionAuthorityDisplayScope.Empty, ""));
 
     private static GameFocusOverlayRow BuildRow(LiveOrder live, GameFocusOverlayPlans plans, GameFocusOverlayContent content,
         long generation, bool contextMatches, bool mediaMatches, bool schedulingPaused)

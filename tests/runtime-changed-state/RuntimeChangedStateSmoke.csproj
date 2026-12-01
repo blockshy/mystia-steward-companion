@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 完整链接两个生产provider入口；只替代原生边界，不手写窄读取实现。 -->
+    <Compile Include="../../mods/bepinex/src/Core/Models.cs" Link="Production/Models.cs" />
+    <Compile Include="../../mods/bepinex/src/Core/DataRepository.cs" Link="Production/DataRepository.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeReflectionRecommendationStateProvider.cs" Link="Production/Provider.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeInventoryFactMirror.cs" Link="Production/InventoryMirror.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeRecommendationStateFacts.cs" Link="Production/StateFacts.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeStorageStateProjection.cs" Link="Production/StorageProjection.cs" />
+  </ItemGroup>
+</Project>

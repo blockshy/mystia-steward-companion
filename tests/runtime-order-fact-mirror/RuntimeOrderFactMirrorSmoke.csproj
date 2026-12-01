@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Core/Models.cs" Link="Production/Models.cs" />
+    <Compile Include="../../mods/bepinex/src/Core/DataRepository.cs" Link="Production/DataRepository.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeOrderFactMirror.cs" Link="Production/RuntimeOrderFactMirror.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeNormalOrderSnapshotService.cs" Link="Production/RuntimeNormalOrderSnapshotService.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeNormalOrderProjection.cs" Link="Production/RuntimeNormalOrderProjection.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeSnapshotReadCache.cs" Link="Production/RuntimeSnapshotReadCache.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeGuestImageIdentity.cs" Link="Production/RuntimeGuestImageIdentity.cs" />
+  </ItemGroup>
+  <!-- 普客链接完整生产服务；稀客只提取完整订单投影及身份方法，隔离无关Unity名单诊断。
+       基线由环境变量明确指向本轮冻结源码；未提供时只运行当前实现功能专项，不冒称旧新差分。 -->
+  <Target Name="ExtractOrderFacts" BeforeTargets="CoreCompile">
+    <Exec Command="node &quot;$(MSBuildProjectDirectory)/generate.mjs&quot; &quot;$(IntermediateOutputPath).&quot;" />
+    <ItemGroup><Compile Include="$(IntermediateOutputPath)OrderFactsExtracted.cs" /></ItemGroup>
+  </Target>
+</Project>

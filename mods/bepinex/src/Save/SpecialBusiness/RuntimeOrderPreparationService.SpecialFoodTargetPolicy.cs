@@ -465,6 +465,18 @@ internal static partial class RuntimeOrderPreparationService
     {
         if (!IsYuumaBossRequest(request)) return;
 
+        AppendYuumaAutomationDiagnosticCore(eventName, request, traceId, decision, detail);
+    }
+
+    // 只有原有尤魔谓词通过后才进入大型诊断体；保留实时目标读取和去重键的原始求值顺序。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AppendYuumaAutomationDiagnosticCore(
+        string eventName,
+        OrderPreparationRequest request,
+        string traceId,
+        string decision,
+        string detail)
+    {
         RuntimeSpecialBusinessContextService.TryGetActiveYuumaFoodTargetState(
             out var activePolicy,
             out var activeRevision);

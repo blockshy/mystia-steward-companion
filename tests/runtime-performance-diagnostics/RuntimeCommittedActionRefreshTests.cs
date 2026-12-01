@@ -96,7 +96,7 @@ internal static class RuntimeCommittedActionRefreshTests
             "专用重采必须在下一命令之前且不受普通自动刷新开关限制。");
         check(controller.Contains("NightBusinessAutomationAllowed = automationGate.Allowed,")
             && controller.Contains("        ProcessAutomationCookingJobs();"), "事实等待不能修改全局运行时门禁或删除已提交任务推进。");
-        check(controller.Contains("inventoryRead = TryRefreshRuntimeState(manual: false);")
+        check(controller.Contains("inventoryRead = TryRefreshRuntimeState(manual: false, reconcileInventory: false);")
             && controller.Contains("_rareContextReadRevision != before")
             && controller.Contains("_normalContextReadRevision != before"), "必须证明本轮实际读取，不能用旧context非空代替。");
         var methodStart = controller.IndexOf("    private bool TryRefreshRuntimeState", StringComparison.Ordinal);

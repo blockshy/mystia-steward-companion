@@ -1320,10 +1320,26 @@ static void VerifyProductionOrderReceiptBoundary()
         "Order receipt binding is not fenced by an exact active lifecycle and stable business generation.");
 
     var start = ExtractSourceBlock(cooking, "private static CookingStartResult TryStartCooking(");
+    var precheck = ExtractSourceBlock(cooking, "private static CookingStartResult? PrepareCookingStart(");
+    var validate = ExtractSourceBlock(cooking, "private static CookingStartResult? ValidateCookingStart(");
+    var commit = ExtractSourceBlock(cooking, "private static CookingStartResult CommitCookingStart(");
+    // 不再把所有门禁放在一个大型方法里，但必须显式确认入口调用顺序与失败短路，不能用 -1 < -1 误通过。
+    AssertContains(precheck, "!target.OrderBinding.HasValue",
+        "Cooking precheck no longer requires an exact order/controller receipt identity.");
+    AssertContains(commit, "InvokeRuntimeStorageOut(\"IngredientOut\"",
+        "The synchronous commit no longer owns ingredient deduction.");
     AssertTrue(
-        start.IndexOf("!target.OrderBinding.HasValue", StringComparison.Ordinal)
-            < start.IndexOf("InvokeRuntimeStorageOut(\"IngredientOut\"", StringComparison.Ordinal),
-        "Cooking can deduct ingredients before requiring an exact order/controller receipt identity.");
+        start.IndexOf("PrepareCookingStart(ref frame)", StringComparison.Ordinal) >= 0
+        && start.IndexOf("PrepareCookingStart(ref frame)", StringComparison.Ordinal)
+            < start.IndexOf("ValidateCookingStart(ref frame)", StringComparison.Ordinal)
+        && start.IndexOf("ValidateCookingStart(ref frame)", StringComparison.Ordinal)
+            < start.IndexOf("CommitCookingStart(ref frame)", StringComparison.Ordinal)
+        && start.Split("if (earlyResult != null) return earlyResult;", StringSplitOptions.None).Length == 3,
+        "Cooking can reach ingredient deduction without passing both synchronous preparation gates.");
+    AssertContains(validate, "\"before-ingredient-deduction\"",
+        "Cooking validation lost the current-frame order lifecycle gate.");
+    AssertContains(cooking, "private ref struct CookingStartFrame",
+        "The synchronous cooking frame can escape to a heap, task or cross-frame continuation.");
     AssertDoesNotContain(start, "CookingCollectionTarget?",
         "Cooking restored the dead nullable target compatibility path.");
     AssertDoesNotContain(start, "CookingCollectionTarget.ForRareOrder(new OrderPreparationRequest",

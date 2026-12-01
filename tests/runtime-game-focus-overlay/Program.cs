@@ -488,6 +488,27 @@ Console.WriteLine($"PASS: game focus mirror {count} assertions; 10000 stable ord
 // 真实主菜单允许准备已启用功能的自有资源；未知/加载场景以及未完成加载的Day不得放行。
 // 门槛仅接收既有托管事实，不通过名称查找游戏节点、不执行原生订单或动作来预热。
 var preparationGate = new GameFocusResourcePreparationGate();
+// 使用生产渲染器的同一个门禁。首单等待期间换单或撤销，不得出现迟到的旧卡片，
+// 一次延期也不能因下一帧又收到新快照或后台方案而无限续期。
+using (var firstCard = new RuntimeGameFocusOverlay((_, _) => null, failures.Add))
+{
+    var empty = new GameFocusOverlayFrame(true, 51, "test", Array.Empty<GameFocusOverlayRow>());
+    firstCard.Apply(settings, empty);
+    Check(!firstCard.DeferFirstRows(51, true, false), "空单不能消耗首行的让帧机会");
+    Check(firstCard.DeferFirstRows(51, true, true) && !firstCard.DeferFirstRows(51, true, true),
+        "同代首笔只在首次发布时让一帧");
+    Check(firstCard.TakeDeferredProjection(51) && !firstCard.TakeDeferredProjection(51),
+        "新的快照不能重复延后首次布局");
+    firstCard.Apply(settings, empty with { Rows = new[] { Row("first-replaced") } });
+    Check(firstCard.HasPendingPresentation && !firstCard.DeferFirstRows(52, true, true),
+        "已有可见模型必须立即清理，不能拖到下一代继续显示");
+    firstCard.Apply(settings, GameFocusOverlayFrame.Hidden);
+    Check(!firstCard.HasPendingPresentation, "收店隐藏必须当帧生效");
+    Check(firstCard.DeferFirstRows(53, true, true) && !firstCard.TakeDeferredProjection(54),
+        "换代不能获得前一代的延期布局许可");
+    Check(!firstCard.DeferFirstRows(54, false, true) && !firstCard.DeferFirstRows(54, true, true),
+        "非发布帧已处理首笔后，不得将下一单当首笔");
+}
 foreach (var scene in new[] { "", "Splash", "Load", "Loading", "Unknown", "Day", "Work" })
     Check(!preparationGate.Observe(scene, true, false, false), "未知或尚未就绪场景错误触发资源准备");
 Check(!preparationGate.Observe("Main", true, false, false), "不能在首次观察场景的同一Update立即准备");
@@ -503,3 +524,62 @@ Check(lateOverlay.PresentationDiagnostics.Contains("scope=overlay-lifetime; comp
     && lateOverlay.PresentationDiagnostics.Contains("ready=visible-content-with-image-placeholders", StringComparison.Ordinal),
     "卡片等待帧诊断未明确累计范围和图片占位边界");
 Console.WriteLine($"PASS: early resource preparation and property-delta coverage; totalAssertions={count}; {lateOverlay.PresentationDiagnostics}");
+
+// 按完整身份复用卡片的差分行为：排序/中间删除只移动自有矩形，不重测正文或重写Text。
+// 使用不同标题把Unity节点与行身份对应起来，不读取生产类私有字段来镜像其实现。
+RuntimeVisualWorkBudget.Reset();
+using (var identityOverlay = new RuntimeGameFocusOverlay((_, _) => null, failures.Add))
+{
+    GameFocusOverlayRow IdentityRow(string id) => new(id, id, Array.Empty<string>(), Array.Empty<GameFocusOverlayTag>(), "#FF8055",
+        new[] { new GameFocusOverlayGroup("料理", new[] { new GameFocusOverlayTag("正文-" + id, GameFocusOverlayTone.Recipe) }) });
+    var identitySettings = new GameFocusOverlaySettings { Enabled = true, Layout = new(.1, .1, .5, .8) };
+    var rowA = IdentityRow("identity-A"); var rowB = IdentityRow("identity-B"); var rowC = IdentityRow("identity-C");
+    var identityFrame = new GameFocusOverlayFrame(true, 901, "identity-media", new[] { rowA, rowB, rowC });
+    identityOverlay.Apply(identitySettings, identityFrame); identityOverlay.Tick();
+    GameObject IdentityCard(string title) => Active("OrderHeading").Single(node => node.Get<Text>().text == title).transform.Parent!.gameObject;
+    var cardA = IdentityCard(rowA.Heading); var cardB = IdentityCard(rowB.Heading); var cardC = IdentityCard(rowC.Heading);
+    var textNodes = Probe.Objects.Where(node => node.Exists && node.Maybe<Text>() != null).Select(node => node.Get<Text>()).ToArray();
+    var measurementBeforeMove = textNodes.Sum(text => text.WidthReads + text.HeightReads);
+    var textWritesBeforeMove = textNodes.Sum(text => text.TextWrites);
+    var createdBeforeMove = Probe.Created; var destroyedBeforeMove = Probe.Destroyed;
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = new[] { rowC, rowB, rowA } }); identityOverlay.Tick();
+    Check(ReferenceEquals(IdentityCard(rowA.Heading), cardA) && ReferenceEquals(IdentityCard(rowB.Heading), cardB)
+        && ReferenceEquals(IdentityCard(rowC.Heading), cardC), "重排没有保留精确身份的自有卡片");
+    Check(cardC.Get<RectTransform>().anchoredPosition.y > cardB.Get<RectTransform>().anchoredPosition.y
+        && cardB.Get<RectTransform>().anchoredPosition.y > cardA.Get<RectTransform>().anchoredPosition.y,
+        "身份复用后位置没有按新顺序更新");
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = new[] { rowC, rowA } });
+    Check(!cardB.Active, "中间身份被移除后未在Apply时立即隐藏");
+    identityOverlay.Tick();
+    Check(ReferenceEquals(IdentityCard(rowA.Heading), cardA) && ReferenceEquals(IdentityCard(rowC.Heading), cardC)
+        && textNodes.Sum(text => text.WidthReads + text.HeightReads) == measurementBeforeMove
+        && textNodes.Sum(text => text.TextWrites) == textWritesBeforeMove,
+        "仅排序/移除使未变化卡片重复测字或重写正文");
+    Check(Probe.Created == createdBeforeMove && Probe.Destroyed == destroyedBeforeMove, "重排/删除创建或销毁了自有资源");
+    var rowD = IdentityRow("identity-D");
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = new[] { rowD, rowA, rowC } }); identityOverlay.Tick();
+    Check(ReferenceEquals(IdentityCard(rowA.Heading), cardA) && ReferenceEquals(IdentityCard(rowC.Heading), cardC)
+        && ReferenceEquals(IdentityCard(rowD.Heading), cardB), "新行抢走后续存活身份的卡片，或未复用空闲卡片");
+    Check(Probe.Created == createdBeforeMove && Probe.Destroyed == destroyedBeforeMove, "插入新身份没有使用有界空闲卡片");
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = new[] { rowC, rowA with { Heading = "identity-A-updated" }, rowD } });
+    Check(!cardA.Active && cardC.Active && cardB.Active, "仅正文改变撤回了其它未改变身份，或未隐藏旧正文");
+    identityOverlay.Tick();
+    Check(ReferenceEquals(IdentityCard("identity-A-updated"), cardA), "同一身份正文变化重新创建卡片");
+    var duplicate = IdentityRow("duplicate");
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = new[] { duplicate, duplicate with { Heading = "duplicate-second" } } });
+    identityOverlay.Tick();
+    Check(Active("OrderCard").Count() == 2 && !ReferenceEquals(IdentityCard("duplicate"), IdentityCard("duplicate-second")),
+        "重复身份错误共享同一Unity卡片");
+    var sixtyFive = Enumerable.Range(0, 65).Select(index => IdentityRow("bound-" + index)).ToArray();
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = sixtyFive }); identityOverlay.Tick();
+    Check(Probe.Objects.Count(node => node.Exists && node.name == "OrderCard") == 64 && Active("OrderCard").Count() == 64,
+        "身份卡片池超过既有64行显示上限");
+    var pooledCreated = Probe.Created;
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = Array.Empty<GameFocusOverlayRow>() }); identityOverlay.Tick();
+    Check(!Active("OrderCard").Any(), "清空列表后池中卡片仍可见");
+    identityOverlay.Apply(identitySettings, identityFrame with { Rows = sixtyFive.Select(row => row with { Identity = "next-" + row.Identity }).ToArray() });
+    identityOverlay.Tick();
+    Check(Probe.Created == pooledCreated && Active("OrderCard").Count() == 64, "满池换代继续无界创建卡片");
+    Console.WriteLine($"FOCUS-IDENTITY reuseReorder=true; middleRemoval=true; unchangedTextMeasurements=0; unchangedTextWrites=0; maximumCards=64; checks={count}");
+}
+Check(!Active("OrderCard").Any() && Probe.Fonts.All(font => font.Destroyed), "身份卡片池退出未释放自有视觉/字体");

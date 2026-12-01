@@ -47,6 +47,8 @@ pwsh -ExecutionPolicy Bypass -File mods\bepinex\tools\build-release.ps1 -Flutter
 
 Mod项目自动构建Business、Contracts与Worker三个依赖DLL。完整构建另发布自包含Windows x64计算进程到 `worker/`；打包时两侧共享DLL字节必须一致。主DLL、完整Flutter运行目录、worker运行目录、updater和清单必须成套交付，不能只复制主DLL或客户端EXE。完整构建还运行真实HTTP及计算子进程隔离宿主；先按 [References测试依赖说明](References/README.md#测试专用引用)准备额外运行库，7个编译引用校验成功不代表宿主运行依赖完整。
 
+正式 Windows 构建另使用锁定的 .NET 6.0.7 Crossgen2 预编译 Mod 主 DLL，降低首次调用时的主线程 JIT 工作。原 IL 与 ReadyToRun 产物分目录保留；打包必须通过源码、输入/输出摘要及完整 IL 语义审计，不允许缺少证据时回落。三个共享库保持原 IL，既有运行时预热路径保持不变。普通 `dotnet build` 及纯业务 CI 仍只生成 IL；操作与验证边界见[ReadyToRun 分发](../../docs/local-release.md#readytorun-mod-分发)。
+
 修改纯业务规则后执行 `corepack pnpm audit:business`，该入口使用固定迁移前提交的 TypeScript oracle、人工 fixture 和模拟游戏委托，不启动真实游戏。“冻结 main”指已记录的来源 SHA，不随当前 `main` 分支移动；历史整理不能更新预期结果来掩盖生产差异。
 
 ## 专题入口

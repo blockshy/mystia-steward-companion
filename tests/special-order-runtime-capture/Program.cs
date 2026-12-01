@@ -36,6 +36,7 @@ try
     VerifySkippedManualSetterDoesNotCapture();
     VerifyOrdinaryOrderIsNotAParseFailure();
     LifecycleIndexTests.Run();
+    FactRevisionTests.Run();
     Console.WriteLine("PASS: special-order capture uses exact raw signed Tag identity without text getters or text fallback.");
     return 0;
 }

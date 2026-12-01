@@ -38,6 +38,8 @@ internal sealed partial class RuntimeFrameStallDiagnostics
     private long _generation;
     private bool _hasFrame;
     private long _frameSequence;
+    /// <summary>供首单明细复用现有帧号，与 Correlated frame stalls 交叉定位。</summary>
+    internal long CurrentFrameSequence => _hasFrame ? _frameSequence : 0;
     private Frame _frame;
 
     /// <summary>

@@ -229,11 +229,11 @@ internal static class CookingMetadataCacheChecks
         public int MethodScans => Volatile.Read(ref _methodScans);
         public int ConstructorScans => Volatile.Read(ref _constructorScans);
         public CountingType(Type type) : base(type) { }
-        public override MethodInfo[] GetMethods(BindingFlags bindingAttr)
+        public override MemberInfo[] GetMember(string name, MemberTypes type, BindingFlags bindingAttr)
         {
             var count = Interlocked.Increment(ref _methodScans);
             if (count == 1 && FailFirstMethodScan) throw new ProbeException();
-            return base.GetMethods(bindingAttr);
+            return base.GetMember(name, type, bindingAttr);
         }
         public override ConstructorInfo[] GetConstructors(BindingFlags bindingAttr)
         {

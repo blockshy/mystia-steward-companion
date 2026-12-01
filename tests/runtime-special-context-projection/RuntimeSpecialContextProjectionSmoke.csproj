@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Core/FoodTags.cs" Link="FoodTags.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeKoishiRuleState.cs" Link="RuntimeKoishiRuleState.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/SpecialBusiness/SpecialBusinessIds.cs" Link="SpecialBusinessIds.cs" />
+  </ItemGroup>
+  <!-- 直接提取正式纯投影方法；原生模式读取不模拟成功，测试显式提供实际边界输入。 -->
+  <Target Name="ExtractProjection" BeforeTargets="CoreCompile">
+    <Exec Command="node &quot;$(MSBuildProjectDirectory)/generate.mjs&quot; &quot;$(IntermediateOutputPath)ProjectionExtracted.cs&quot;" />
+    <ItemGroup><Compile Include="$(IntermediateOutputPath)ProjectionExtracted.cs" /></ItemGroup>
+  </Target>
+</Project>

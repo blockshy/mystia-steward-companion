@@ -187,9 +187,11 @@ internal static class OrderPatienceTests
         cache.ReadVisibleNormal((nint)24, "source-a", () => normal);
         var reused = cache.ReadVisibleNormal((nint)24, "source-b", () => throw new InvalidOperationException("must reuse"));
         SameExcept(normal, reused!, "source");
-        var copied = (NormalBusinessOrder)typeof(RuntimeNormalOrderSnapshotService).GetMethod("CopyWithFirstSeen", BindingFlags.NonPublic | BindingFlags.Static)!
-            .Invoke(null, new object[] { normal, DateTime.UnixEpoch })!;
-        SameExcept(normal, copied, "firstSeenAtUtc");
+        // 真实首见投影已写好时间，随后只补关联号。副本保留耐心和所有字段，原行的编号仍独立。
+        var copied = normal.WithProjectedTraceId("N-0099");
+        SameExcept(normal, copied, "traceId");
+        Check(copied.TraceId == "N-0099" && normal.TraceId != copied.TraceId, "补关联号覆盖了原普客行。");
+        VerifyTraceCapacity();
         var merge = typeof(RuntimeNormalOrderSnapshotService).GetMethod("MergeOrderGroup", BindingFlags.NonPublic | BindingFlags.Static)!;
         NormalBusinessOrder Merge(params NormalBusinessOrder[] rows) => (NormalBusinessOrder)merge.Invoke(null, new object[] { rows })!;
         Check(Merge(normal, normal).PatienceRemainingRatio == .8, "多来源一致观察丢失。");
@@ -214,6 +216,34 @@ internal static class OrderPatienceTests
     }
 
     /// <summary>同一观察变化必须刷新API，但不能变成推荐需求变化；测试直接调用生产边界。</summary>
+    /// <summary>填满两类独立限额，同时覆盖相同时间的稳定淘汰、命中续期和跨类保留。</summary>
+    private static void VerifyTraceCapacity()
+    {
+        const string normalPrefix = "trace-capacity-normal-";
+        const string rarePrefix = "trace-capacity-rare-";
+        var numbers = new string[512];
+        var rares = new string[512];
+        for (var i = 0; i < numbers.Length; i++)
+        {
+            numbers[i] = RuntimeOrderTraceIdService.GetRequestTraceId(OrderTraceKind.Normal, "", normalPrefix + i);
+            rares[i] = RuntimeOrderTraceIdService.GetRequestTraceId(OrderTraceKind.Rare, "", rarePrefix + i);
+        }
+        // 独立托管测试进程中设定两个完全同时的最早条目；不依赖机器时钟精度或 Sleep。
+        var records = (System.Collections.IDictionary)typeof(RuntimeOrderTraceIdService)
+            .GetField("RecordsByStableKey", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        var tied = records.Keys.Cast<string>().Where(key => key == normalPrefix + 1 || key == normalPrefix + 2).ToArray();
+        Check(tied.Length == 2, "填满单类限额后，模拟的近期键缺失。");
+        foreach (var key in tied)
+        {
+            var record = records[key]!;
+            record.GetType().GetProperty("LastSeenAtUtc")!.SetValue(record, DateTime.UnixEpoch);
+        }
+        Check(RuntimeOrderTraceIdService.GetRequestTraceId(OrderTraceKind.Normal, "", normalPrefix + 0) == numbers[0], "命中应续期并保留编号。");
+        RuntimeOrderTraceIdService.GetRequestTraceId(OrderTraceKind.Normal, "", normalPrefix + "overflow");
+        Check(records.Contains(tied[0]) && !records.Contains(tied[1]), "相同最早时间必须淘汰稳定枚举末项。");
+        Check(RuntimeOrderTraceIdService.GetRequestTraceId(OrderTraceKind.Rare, "", rarePrefix + 0) == rares[0], "普客满额淘汰了稀客编号。");
+    }
+
     private static void CheckSnapshotsAndRecommendationPayload()
     {
         var signature = typeof(StewardOverlayController).GetMethod("BuildLocalApiSnapshotContentSignature", BindingFlags.NonPublic | BindingFlags.Static)!;

@@ -216,7 +216,8 @@ namespace UnityEngine.UI
         private string _text = "";
         private int _fontSize;
         private UnityEngine.Color _color;
-        public string text { get => _text; set { _text = value; UnityEngine.Probe.Writes++; } }
+        public int TextWrites;
+        public string text { get => _text; set { _text = value; TextWrites++; UnityEngine.Probe.Writes++; } }
         public int fontSize { get => _fontSize; set { _fontSize = value; UnityEngine.Probe.Writes++; } }
         public UnityEngine.Color color { get => _color; set { _color = value; UnityEngine.Probe.Writes++; UnityEngine.Probe.ColorWrites++; } }
         public bool supportRichText { get; set; }

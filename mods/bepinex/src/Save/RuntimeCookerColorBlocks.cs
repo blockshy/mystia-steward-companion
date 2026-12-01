@@ -17,6 +17,7 @@ internal sealed class RuntimeCookerColorBlocks
     private readonly List<BackgroundBandVertex> _input = new();
     private readonly List<int> _indices = new();
     private readonly List<BackgroundBandVertex> _output = new();
+    private readonly List<int> _outputBands = new();
     private readonly RuntimeTargetHighlightColor[] _colors = new RuntimeTargetHighlightColor[8];
     private GameObject? _root;
     private Mesh? _mesh;
@@ -32,13 +33,49 @@ internal sealed class RuntimeCookerColorBlocks
     private SourceShape? _readShape, _committedShape;
     private GeometryWork? _work;
     private int _colorCount = -1;
+    private bool _disposed;
     // 仅网格实际上传时生成，目录诊断复用纯文本；不为正常热帧引入额外 Unity 属性读取。
     internal string GeometryStatus { get; private set; } = "mesh:not-uploaded";
 
-    internal bool IsAlive => _root != null && _mesh != null && _renderer != null && _material != null
+    internal bool IsAlive => !_disposed && _root != null && _mesh != null && _renderer != null && _material != null
         && (_colorCount < 0 || _work != null || _borrowedTexture != null && (_usesOriginalTexture || _mask?.IsAlive == true));
 
     internal void Hide() { if (_root != null && _root.activeSelf) _root.SetActive(false); }
+
+    // 空单期间只能保留已经完整提交的自有显示；未完成构造可能已换遮罩但仍持旧网格，
+    // 不可把这种中间态收入池中。取消工作也不授予显示许可，下一次必须重新核验来源。
+    internal bool CanRetainIdle => _work == null && _committedShape != null && IsAlive;
+    internal bool HasPreparedStep => _work?.Step is 1 or 2;
+    internal bool PreparedStepNeedsTexture => _work?.Step == 1;
+    internal void CancelPreparedStep()
+    {
+        Hide();
+        // 中间构图/遮罩可能已替换暂存输出；撤销后不得用旧committedKey把它当作可调色的已发布网格。
+        if (_work != null) _committedShape = null;
+        _work = null;
+    }
+
+    /// <summary>
+    /// 只推进隐藏中间态：遮罩阶段消费本栈已重新核对身份的纹理，构图只消费冻结的纯值。
+    /// 不调用Show、不提交网格；最终ApplyStep仍完整重读表面和全部Sprite形状才允许发布，
+    /// 因此同Sprite的OverrideGeometry不会因缓存了指针而漏过校验。
+    /// </summary>
+    internal void AdvancePreparedStep(Texture2D? texture)
+    {
+        var work = _work ?? throw new InvalidOperationException("cooker prepared work unavailable");
+        if (work.Step == 1)
+        {
+            if (texture == null) throw new InvalidOperationException("cooker prepared texture unavailable");
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.geometryMask")) AcquireMask(texture, work.Shape);
+            work.Step = 2;
+        }
+        else if (work.Step == 2)
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.geometryBuild")) BuildGeometry(work);
+            work.Step = 3;
+        }
+        else throw new InvalidOperationException("cooker prepared stage is not hidden work");
+    }
 
     /// <summary>颜色声明改变时立即撤回旧画面；仅比较八个纯值，不读取表面或消耗重建预算。</summary>
     internal void HideIfColorsChanged(RuntimeUiTargetKinds claims, RuntimeTargetHighlightPalette palette)
@@ -126,6 +163,16 @@ internal sealed class RuntimeCookerColorBlocks
             || (!_usesOriginalTexture && _mask?.IsAlive != true);
         for (var index = 0; index < count; index++) changed |= colors[index] != _colors[index];
         if (_work == null && !changed) { Show(surface); return true; }
+        // 源几何和分区数不变时只更新顶点颜色。仍先读取完整当前shape；不改变源UV、
+        // 透明轮廓、索引、分隔边与排序，也不重新读回遮罩或触发Mesh.Clear/顶点上传。
+        if (_work == null && _committedKey == key && ReferenceEquals(_committedShape, shape)
+            && count == _colorCount && (_usesOriginalTexture || _mask?.IsAlive == true)
+            && _output.Count > 0 && _outputBands.Count == _output.Count)
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.colorUpload")) CommitColors(colors[..count]);
+            Show(surface);
+            return true;
+        }
         if (_work == null || _work.Key != key || !ReferenceEquals(_work.Shape, shape)
             || !colors[..count].SequenceEqual(_work.Colors))
         {
@@ -140,69 +187,114 @@ internal sealed class RuntimeCookerColorBlocks
         {
             case 1:
                 using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.geometryMask"))
-                {
-                    var acquired = RuntimeCookerAlphaMask.TryAcquireCached(texture, shape.MinimumUv, shape.MaximumUv,
-                        out var nextMask, out var maskFailure);
-                    var previous = _mask; _mask = nextMask;
-                    _usesOriginalTexture = !acquired;
-                    _maskStatus = acquired ? "white-alpha" : "source-fallback:" + maskFailure;
-                    previous?.Dispose();
-                }
+                    AcquireMask(texture, shape);
                 work.Step = 2;
                 return false;
             case 2:
                 using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.geometryBuild"))
-                {
-                    _input.Clear(); _indices.Clear();
-                    for (var index = 0; index < shape.Vertices.Length; index++)
-                    {
-                        var vertex = shape.Vertices[index];
-                        var position = surface.Geometry.MultiplyPoint3x4(new Vector3(vertex.x, vertex.y, 0));
-                        var uv = _mask?.MapUv(shape.Uv[index]) ?? shape.Uv[index];
-                        _input.Add(new(position, Vector3.back, new Vector4(1, 0, 0, 1),
-                            new Color32(255, 255, 255, 220), new Vector4(uv.x, uv.y, 0, 0),
-                            Vector4.zero, Vector4.zero, Vector4.zero));
-                    }
-                    _indices.AddRange(shape.Indices);
-                    if (!RuntimeBackgroundBandMesh.TryBuild(_input, _indices, work.Colors, _output, out var failure,
-                        BackgroundBandDirection.LeftToRight, EdgeSeparatorFraction))
-                        throw new InvalidOperationException("cooker background bands invalid: " + failure);
-                }
+                    BuildGeometry(work);
                 work.Step = 3;
                 return false;
             default:
                 using (RuntimePerformanceDiagnostics.MeasureStage("ui.cooker.geometryUpload"))
-                {
-                    var positions = new Il2CppStructArray<Vector3>(_output.Count);
-                    var texcoords = new Il2CppStructArray<Vector2>(_output.Count);
-                    var vertexColors = new Il2CppStructArray<Color32>(_output.Count);
-                    var outputIndices = new Il2CppStructArray<int>(_output.Count);
-                    var minimum = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-                    var maximum = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-                    for (var index = 0; index < _output.Count; index++)
-                    {
-                        var vertex = _output[index];
-                        positions[index] = vertex.Position;
-                        texcoords[index] = new Vector2(vertex.Uv0.x, vertex.Uv0.y);
-                        vertexColors[index] = vertex.Color; outputIndices[index] = index;
-                        minimum = new Vector3(MathF.Min(minimum.x, vertex.Position.x), MathF.Min(minimum.y, vertex.Position.y), MathF.Min(minimum.z, vertex.Position.z));
-                        maximum = new Vector3(MathF.Max(maximum.x, vertex.Position.x), MathF.Max(maximum.y, vertex.Position.y), MathF.Max(maximum.z, vertex.Position.z));
-                    }
-                    _mesh.Clear(); _mesh.vertices = positions; _mesh.uv = texcoords;
-                    _mesh.colors32 = vertexColors; _mesh.triangles = outputIndices; _mesh.RecalculateBounds();
-                    var displayTexture = _mask?.Texture ?? texture;
-                    _material.mainTexture = displayTexture; _borrowedTexture = texture;
-                    _committedKey = key; _committedShape = shape;
-                    _colorCount = count;
-                    for (var index = 0; index < count; index++) _colors[index] = colors[index];
-                    GeometryStatus = $"mesh:{_output.Count}v/{count}bands/axis:x/edge:0.04/alpha:220/localBounds:"
-                        + $"{minimum.x:F3},{minimum.y:F3},{minimum.z:F3}..{maximum.x:F3},{maximum.y:F3},{maximum.z:F3}"
-                        + $"/texture:{texture.width}x{texture.height}/sample:{displayTexture.width}x{displayTexture.height}/mode:{_maskStatus}";
-                    _work = null;
-                }
+                    CommitGeometry(texture, key, shape, colors[..count]);
                 Show(surface);
                 return true;
         }
+    }
+
+    // 固定scope位于调用处，禁止内联使首次方法入口也落在对应原子阶段内。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void AcquireMask(Texture2D texture, SourceShape shape)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(RuntimeCookerColorBlocks));
+        var acquired = RuntimeCookerAlphaMask.TryAcquireCached(texture, shape.MinimumUv, shape.MaximumUv,
+            out var nextMask, out var maskFailure);
+        if (_disposed)
+        {
+            // 原生图像操作同步触发拓扑/关闭时，Dispose可能先于TryAcquireCached返回；
+            // 此时新租约尚未赋给字段，必须在当前栈归还，避免已销毁节点随后重新持有遮罩。
+            nextMask?.Dispose(); RuntimeCookerAlphaMask.ReleaseUnused();
+            throw new ObjectDisposedException(nameof(RuntimeCookerColorBlocks));
+        }
+        var previous = _mask; _mask = nextMask;
+        _usesOriginalTexture = !acquired;
+        _maskStatus = acquired ? "white-alpha" : "source-fallback:" + maskFailure;
+        previous?.Dispose();
+    }
+
+    // 固定scope位于调用处，禁止内联使首次方法入口也落在对应原子阶段内。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void BuildGeometry(GeometryWork work)
+    {
+        var shape = work.Shape;
+        _input.Clear(); _indices.Clear();
+        for (var index = 0; index < shape.Vertices.Length; index++)
+        {
+            var vertex = shape.Vertices[index];
+            var position = work.Key.Geometry.MultiplyPoint3x4(new Vector3(vertex.x, vertex.y, 0));
+            var uv = _mask?.MapUv(shape.Uv[index]) ?? shape.Uv[index];
+            _input.Add(new(position, Vector3.back, new Vector4(1, 0, 0, 1),
+                new Color32(255, 255, 255, 220), new Vector4(uv.x, uv.y, 0, 0),
+                Vector4.zero, Vector4.zero, Vector4.zero));
+        }
+        _indices.AddRange(shape.Indices);
+        if (!RuntimeBackgroundBandMesh.TryBuild(_input, _indices, work.Colors, _output, out var failure,
+            BackgroundBandDirection.LeftToRight, EdgeSeparatorFraction, _outputBands))
+            throw new InvalidOperationException("cooker background bands invalid: " + failure);
+    }
+
+    /// <summary>色带编号来自同一次裁剪，不按RGB或顶点坐标猜分区，保留所有固定外缘像素。</summary>
+    private void CommitColors(ReadOnlySpan<RuntimeTargetHighlightColor> colors)
+    {
+        var vertexColors = new Il2CppStructArray<Color32>(_output.Count);
+        for (var index = 0; index < _output.Count; index++)
+        {
+            var value = _output[index];
+            var band = _outputBands[index];
+            if (band >= 0)
+            {
+                var color = colors[band];
+                value = value with { Color = new Color32(color.R, color.G, color.B, value.Color.a) };
+                _output[index] = value;
+            }
+            vertexColors[index] = value.Color;
+        }
+        _mesh!.colors32 = vertexColors;
+        for (var index = 0; index < colors.Length; index++) _colors[index] = colors[index];
+    }
+
+    // 固定scope位于调用处，禁止内联使首次方法入口也落在对应原子阶段内。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void CommitGeometry(Texture texture, SourceKey key, SourceShape shape, ReadOnlySpan<RuntimeTargetHighlightColor> colors)
+    {
+        var count = colors.Length;
+        var positions = new Il2CppStructArray<Vector3>(_output.Count);
+        var texcoords = new Il2CppStructArray<Vector2>(_output.Count);
+        var vertexColors = new Il2CppStructArray<Color32>(_output.Count);
+        var outputIndices = new Il2CppStructArray<int>(_output.Count);
+        var minimum = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        var maximum = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        for (var index = 0; index < _output.Count; index++)
+        {
+            var vertex = _output[index];
+            positions[index] = vertex.Position;
+            texcoords[index] = new Vector2(vertex.Uv0.x, vertex.Uv0.y);
+            vertexColors[index] = vertex.Color; outputIndices[index] = index;
+            minimum = new Vector3(MathF.Min(minimum.x, vertex.Position.x), MathF.Min(minimum.y, vertex.Position.y), MathF.Min(minimum.z, vertex.Position.z));
+            maximum = new Vector3(MathF.Max(maximum.x, vertex.Position.x), MathF.Max(maximum.y, vertex.Position.y), MathF.Max(maximum.z, vertex.Position.z));
+        }
+        _mesh!.Clear(); _mesh.vertices = positions; _mesh.uv = texcoords;
+        _mesh.colors32 = vertexColors; _mesh.triangles = outputIndices; _mesh.RecalculateBounds();
+        var displayTexture = _mask?.Texture ?? texture;
+        _material!.mainTexture = displayTexture; _borrowedTexture = texture;
+        _committedKey = key; _committedShape = shape;
+        _colorCount = count;
+        for (var index = 0; index < count; index++) _colors[index] = colors[index];
+        GeometryStatus = $"mesh:{_output.Count}v/{count}bands/axis:x/edge:0.04/alpha:220/localBounds:"
+            + $"{minimum.x:F3},{minimum.y:F3},{minimum.z:F3}..{maximum.x:F3},{maximum.y:F3},{maximum.z:F3}"
+            + $"/texture:{texture.width}x{texture.height}/sample:{displayTexture.width}x{displayTexture.height}/mode:{_maskStatus}";
+        _work = null;
     }
 
     private void Show(RuntimeCookerBackgroundSurface surface)
@@ -268,11 +360,13 @@ internal sealed class RuntimeCookerColorBlocks
     /// <summary>只销毁自有根、网格和材质并归还遮罩租约；有界会话缓存可复用空闲遮罩，原图集不变。</summary>
     internal void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         try { if (_root != null) _root.SetActive(false); } catch { }
         SafeDestroy(_root); SafeDestroy(_mesh); SafeDestroy(_material);
         _mask?.Dispose(); _mask = null;
         _root = null; _mesh = null; _renderer = null; _material = null; _borrowedTexture = null;
-        _input.Clear(); _indices.Clear(); _output.Clear();
+        _input.Clear(); _indices.Clear(); _output.Clear(); _outputBands.Clear();
         _work = null; _readShape = _committedShape = null;
     }
 

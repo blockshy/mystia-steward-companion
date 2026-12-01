@@ -56,6 +56,22 @@ assert.doesNotMatch(sources.publish, /"--notes",\s*\$Notes/u);
 assert.doesNotMatch(sources.build, /SkipPreflight|Assert-BuildReferences|RequiredReferenceFiles/u);
 assert.match(sources.build, /preflight\.ps1'\) -ReferenceDir \$ReferenceDir/u);
 
+// 正式Windows成套包必须消费当前IL身份对应的R2R Mod；普通dotnet build仍保留IL。
+// 此处只约束调用顺序和失效拒绝，PE语义与字节负例由真实C#审计专项验证。
+const readyToRunBuild = sources.build.indexOf("'compile-mod-ready-to-run.ps1'");
+const readyToRunNegativeTest = sources.build.indexOf('ReadyToRunAuditSmoke.dll');
+const packageBuild = sources.build.indexOf("'package-release.ps1'");
+assert.ok(readyToRunBuild >= 0 && readyToRunBuild < readyToRunNegativeTest && readyToRunNegativeTest < packageBuild,
+  'The official Windows build must compile R2R, test its audit gate, and then package.');
+assert.match(sources.packagePowerShell, /\[string\]\$ReadyToRunDirectory/u);
+const readyToRunPackageGate = sources.packagePowerShell.indexOf('-ReferenceDir $ReferenceDir -VerifyOnly');
+assert.ok(readyToRunPackageGate >= 0 && readyToRunPackageGate < sources.packagePowerShell.indexOf('[void][IO.Directory]::CreateDirectory($package)'),
+  'Standalone packaging must reject stale or missing R2R proof before creating a package transaction.');
+assert.match(sources.packagePowerShell, /Join-Path \$ReadyToRunDirectory \$name/u);
+assert.match(sources.packagePowerShell, /\.Hash -ine \$readyToRunVerification\.CandidateSha256/u);
+assert.match(sources.packagePowerShell, /\$readyToRunVerification\.InputFiles/u);
+assert.match(sources.packagePowerShell, /\.Hash -ine \$inputProof\[0\]\.sha256/u);
+
 const repositoryReleases = extractPowerShellFunction(sources.publish, 'Get-MystiaRepositoryReleases');
 assert.match(repositoryReleases, /api --paginate --slurp "repos\/\$Repo\/releases\?per_page=100"/u);
 assert.match(repositoryReleases, /if \(\$LASTEXITCODE -ne 0\)[\s\S]*Unable to read the complete GitHub Release list/u);

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <!-- 从当前正式文件提取完整方法，避免为隔离一个诊断入口而模拟整个动作系统。 -->
+  <Target Name="ExtractWackyBossDiagnostics" BeforeTargets="CoreCompile">
+    <Exec Command="node &quot;$(MSBuildProjectDirectory)/generate.mjs&quot; &quot;$(IntermediateOutputPath)WackyBossDiagnosticsExtracted.cs&quot;" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)WackyBossDiagnosticsExtracted.cs" />
+    </ItemGroup>
+  </Target>
+</Project>

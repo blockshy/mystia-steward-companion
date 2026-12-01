@@ -81,6 +81,10 @@ public static class SpecialBusinessRules
             r["foodTarget"] = Object(("enforcement", tags.Length > 0 ? "require" : "none"), ("match", "any"), ("tags", Array(tags)));
             r["requiresBaseOrderMatch"] = qualified; r["requiresHighEvaluation"] = qualified;
             r["highEvaluationMinPreferenceMatches"] = qualified ? 2 : 0;
+            // 二阶段原生回调只要求基础评价为 ExGood 并命中当轮目标；目标恰为顾客厌恶时，
+            // 扣分仍可能被其它喜好抵消。只为已读到单个强制目标的二阶段声明这项窄例外，
+            // 不影响普通、幽幽子、尤魔、三阶段或目标缺失/歧义时原有的无厌恶策略。
+            if (phase2 && !phase3 && tags.Length == 1) r["allowWackyForcedFoodNegativeTag"] = true;
             r["preferHighFoodLevel"] = qualified; r["preferHighBeverageLevel"] = qualified;
             r["reason"] = tags.Length > 0 ? $"怪诞料理目标 Tag：{string.Join("、", tags)}{(qualified ? "，需要满足原订单并获得最高评价" : "")}" : qualified ? "怪诞料理需要满足原订单并获得最高评价。" : "";
         }

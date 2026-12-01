@@ -71,6 +71,13 @@ internal static class RuntimeSpecialBusinessContextService
     private static string _yuumaFoodTargetIdentity = "";
     private static string _yuyukoRetakeEvidenceSource = "";
     private static long _changeVersion;
+    // 仅缓存服务私有纯值投影；公开DTO含可变List/Dictionary，仍逐次复制，避免消费者
+    // 修改列表后污染下一次发布。缓存键除Hook水位外还绑定实际原始/有效模式及经营代次。
+    private static TargetProjectionKey? _targetProjectionKey;
+    private static SpecialBusinessTarget? _targetProjection;
+    private static SourceProjectionKey? _sourceProjectionKey;
+    private static string? _sourceProjection;
+    private static SpecialBusinessTarget? _sourceProjectionTarget;
 
     public static long ChangeVersion
     {
@@ -374,8 +381,8 @@ internal static class RuntimeSpecialBusinessContextService
         string? displayNameError = null;
         var displayName = active ? ReadChallengeDisplayName(challengeType, out displayNameError) : "";
         error = CombineErrors(error, displayNameError);
-        var target = ReadTargetForChallenge(challengeState.RawChallengeType, challengeType);
-        var source = BuildSource(challengeState, target);
+        var target = ReadTargetForChallenge(challengeState.RawChallengeType, challengeType, allowCache: error == null);
+        var source = BuildSource(challengeState, target, allowCache: error == null);
         if (active)
         {
             source += $"; DisplayNameSource={(displayName.Length > 0 ? ChallengeDisplayNameSource : "unavailable")}";
@@ -1034,6 +1041,7 @@ internal static class RuntimeSpecialBusinessContextService
     /// </summary>
     private static void RunCaptureCallback(string source, Action callback)
     {
+        using var measured = RuntimeHookPerformanceDiagnostics.Measure("hook.specialContext", RuntimeNightBusinessLifecycle.Generation);
         if (!RuntimeNightBusinessLifecycle.IsActive) return;
 
         try
@@ -2231,7 +2239,7 @@ internal static class RuntimeSpecialBusinessContextService
     }
 
     /// <summary>只有原始挑战、目标种类和当前营业代次均匹配时才投影缓存；否则返回明确空目标。</summary>
-    private static SpecialBusinessTarget ReadTargetForChallenge(string rawChallengeType, string challengeType)
+    private static SpecialBusinessTarget ReadTargetForChallenge(string rawChallengeType, string challengeType, bool allowCache = true)
     {
         var expectedKind = GetExpectedTargetKind(challengeType);
 
@@ -2241,10 +2249,13 @@ internal static class RuntimeSpecialBusinessContextService
         {
             if (!TargetContextMatchesLocked(rawChallengeType, expectedKind))
             {
+                _targetProjectionKey = null; _targetProjection = null;
                 return SpecialBusinessTarget.Empty;
             }
-
-            return new SpecialBusinessTarget(
+            var key = new TargetProjectionKey(_changeVersion, RuntimeNightBusinessLifecycle.Generation,
+                rawChallengeType, challengeType, _koishiRuleRevision);
+            if (allowCache && _targetProjectionKey == key && _targetProjection != null) return _targetProjection;
+            var projection = new SpecialBusinessTarget(
                 NormalizeFoodTargetTagsLocked(),
                 string.Equals(expectedKind, "yuuma", StringComparison.Ordinal)
                     ? _yuumaFoodTargetRevision
@@ -2273,6 +2284,8 @@ internal static class RuntimeSpecialBusinessContextService
                 _targetSpellCount,
                 _lastTargetUpdatedUtc,
                 _targetKind);
+            _targetProjectionKey = allowCache ? key : null; _targetProjection = allowCache ? projection : null;
+            return projection;
         }
     }
 
@@ -2308,15 +2321,24 @@ internal static class RuntimeSpecialBusinessContextService
             && !string.Equals(challengeType, SpecialBusinessChallengeTypes.NotChallenge, StringComparison.Ordinal);
     }
 
-    private static string BuildSource(ChallengeTypeState challengeState, SpecialBusinessTarget target)
+    private static string BuildSource(ChallengeTypeState challengeState, SpecialBusinessTarget target, bool allowCache = true)
     {
-        var source = $"ChallengeTypeAvailable={challengeState.RawChallengeTypeAvailable}; ChallengeMode={challengeState.EffectiveChallengeType}; RawChallengeMode={challengeState.RawChallengeType}; DifficultyMode={challengeState.DifficultyMode}; VariantSource={challengeState.VariantSource}; Capture={BuildCaptureStatus(target)}";
-        if (target.Source.Length > 0)
+        lock (SyncRoot)
         {
-            source += $"; TargetSource={target.Source}";
+            var key = new SourceProjectionKey(challengeState, _changeVersion, RuntimeNightBusinessLifecycle.Generation,
+                _koishiRuleRevision, _status, _lastAction, _yuyukoRetakeEvidenceSource);
+            // owner校验失败会返回Empty；即使调用边界遗漏revision提升，也不能让旧目标的
+            // 诊断文本随新目标发布。私有目标本身只读，因此同引用是低成本的第二重守卫。
+            if (allowCache && challengeState.RawChallengeTypeAvailable && _sourceProjectionKey == key
+                && ReferenceEquals(_sourceProjectionTarget, target) && _sourceProjection != null)
+                return _sourceProjection;
+            var source = $"ChallengeTypeAvailable={challengeState.RawChallengeTypeAvailable}; ChallengeMode={challengeState.EffectiveChallengeType}; RawChallengeMode={challengeState.RawChallengeType}; DifficultyMode={challengeState.DifficultyMode}; VariantSource={challengeState.VariantSource}; Capture={BuildCaptureStatus(target)}";
+            if (target.Source.Length > 0) source += $"; TargetSource={target.Source}";
+            if (allowCache && challengeState.RawChallengeTypeAvailable)
+            { _sourceProjectionKey = key; _sourceProjection = source; _sourceProjectionTarget = target; }
+            else { _sourceProjectionKey = null; _sourceProjection = null; _sourceProjectionTarget = null; }
+            return source;
         }
-
-        return source;
     }
 
     private static string BuildCaptureStatus(SpecialBusinessTarget target)
@@ -2350,6 +2372,11 @@ internal static class RuntimeSpecialBusinessContextService
         string DifficultyMode,
         string VariantSource,
         bool RawChallengeTypeAvailable);
+
+    private readonly record struct TargetProjectionKey(long Version, long Generation, string RawChallenge,
+        string EffectiveChallenge, long KoishiRevision);
+    private readonly record struct SourceProjectionKey(ChallengeTypeState Challenge, long Version, long Generation,
+        long KoishiRevision, string Status, string LastAction, string RetakeEvidence);
 
     private readonly record struct ChallengeDisplayNameResolution(
         string DisplayName,

@@ -128,8 +128,12 @@ namespace UnityEngine
             return NativeTypes.TryGetValue(pointer, out var type) ? type : null;
         }
 
+        // 仅供隔离夹具在真实 service 创建路径注入 Unity 失败；默认不影响其它几何/身份用例。
+        public static string? InstantiateFailureMessage { get; set; }
+
         public static T Instantiate<T>(T original, Transform parent) where T : Object
         {
+            if (InstantiateFailureMessage != null) throw new InvalidOperationException(InstantiateFailureMessage);
             if (original is not GameObject source)
             {
                 throw new InvalidOperationException("Only GameObject cloning is supported by this smoke.");
@@ -163,10 +167,13 @@ namespace UnityEngine
         public GameObject(string name, Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Il2CppSystem.Type> types) : this()
         {
             this.name = name;
+            CreatedWithComponents.Add(this);
             for (var index = 0; index < types.Length; index++)
                 if (types[index].Value != typeof(RectTransform)) Attach((Component)Activator.CreateInstance(types[index].Value)!);
         }
 
+        // 自建空壳先于图像克隆出现；两类原生创建分开计数，用于验证预算与失败回收。
+        public static List<GameObject> CreatedWithComponents { get; } = new();
         public static List<GameObject> Instantiated { get; } = new();
         public static List<GameObject> Destroyed { get; } = new();
 
@@ -176,6 +183,9 @@ namespace UnityEngine
         public bool activeInHierarchy => _activeSelf && (transform.parent?.gameObject.activeInHierarchy ?? true);
         public bool ReturnBaseComponentWrappers { get; set; }
         public bool ReturnBaseTypedComponentWrappers { get; set; }
+        // 分别统计同一对象的原生类型查询和枚举。测试直接度量首次绑定有无重复查找。
+        public int TypedComponentReads { get; private set; }
+        public int ComponentEnumerations { get; private set; }
 
         public void SetActive(bool value) => _activeSelf = value;
 
@@ -190,6 +200,7 @@ namespace UnityEngine
 
         public Component? GetComponent(Type type)
         {
+            TypedComponentReads++;
             var component = _components.SingleOrDefault(type.IsInstanceOfType);
             return component == null || !ReturnBaseTypedComponentWrappers
                 ? component
@@ -198,6 +209,7 @@ namespace UnityEngine
 
         public T[] GetComponents<T>() where T : Component
         {
+            ComponentEnumerations++;
             if (ReturnBaseComponentWrappers && typeof(T) == typeof(Component))
             {
                 return _components
@@ -408,7 +420,16 @@ namespace UnityEngine
 
     internal static class Time
     {
-        public static float realtimeSinceStartup { get; set; }
+        private static float _realtimeSinceStartup;
+        // 在 TickCore 的协调入口注入异常，覆盖生产 Tick 的最外层恢复/诊断分支。
+        public static string? ReadFailureMessage { get; set; }
+        public static float realtimeSinceStartup
+        {
+            get => ReadFailureMessage == null
+                ? _realtimeSinceStartup
+                : throw new InvalidOperationException(ReadFailureMessage);
+            set => _realtimeSinceStartup = value;
+        }
     }
 }
 
@@ -439,7 +460,18 @@ namespace UnityEngine.UI
         public UnityEngine.Sprite? sprite { get; set; }
         private UnityEngine.Color _color = new(1f, 1f, 1f, 1f);
         public int ColorWrites { get; private set; }
-        public UnityEngine.Color color { get => _color; set { _color = value; ColorWrites++; } }
+        // 实例级注入确保失败只作用于已创建的私有覆盖层；恢复后新节点沿用正常颜色 setter。
+        public string? ColorFailureMessage { get; set; }
+        public UnityEngine.Color color
+        {
+            get => _color;
+            set
+            {
+                if (ColorFailureMessage != null) throw new InvalidOperationException(ColorFailureMessage);
+                _color = value;
+                ColorWrites++;
+            }
+        }
         public bool maskable { get; set; } = true;
         public bool raycastTarget { get; set; } = true;
         public bool enabled { get; set; } = true;

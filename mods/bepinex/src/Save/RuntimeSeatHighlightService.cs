@@ -3,6 +3,7 @@ using BepInEx.Logging;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
+using static MystiaStewardCompanion.Save.RuntimeHighlightObjectLifetime;
 
 namespace MystiaStewardCompanion.Save;
 
@@ -300,14 +301,12 @@ internal static class RuntimeSeatHighlightService
         out string failure)
     {
         GameObject? selectionClone = null;
-        GameObject? fillObject = null;
         Texture2D? fillTexture = null;
         Sprite? fillSprite = null;
-        Material? fillMaterial = null;
         PendingVisuals.Remove(target.DeskCode, out var pending);
         var sourceVertexCount = pending?.SourceVertexCount ?? 0;
         var sourceTriangleIndexCount = pending?.SourceTriangleIndexCount ?? 0;
-        selectionClone = pending?.SelectionClone; fillObject = pending?.FillObject;
+        selectionClone = pending?.SelectionClone;
         fillSprite = pending?.Sprite; fillTexture = pending?.Texture;
         try
         {
@@ -498,12 +497,13 @@ internal static class RuntimeSeatHighlightService
             }
             bool KeepPending()
             {
-                PendingVisuals[target.DeskCode] = new PendingSeatVisual(identity, target.Claims,
-                    selectionClone, fillObject, fillSprite, fillTexture, sourceVertexCount, sourceTriangleIndexCount);
-                // 分帧持有的仅为自有节点；未完成绑定时两层根都隐藏，不能显示模板残影。
+                // 待建资源只包含本 Mod 自有、尚未显示的对象；隐藏成功后才移交所有权。
                 if (selectionClone != null) selectionClone.SetActive(false);
-                if (fillObject != null) fillObject.SetActive(false);
-                selectionClone = null; fillObject = null; fillSprite = null; fillTexture = null;
+                PendingVisuals[target.DeskCode] = new PendingSeatVisual(identity, target.Claims,
+                    selectionClone, fillSprite, fillTexture, sourceVertexCount, sourceTriangleIndexCount);
+                selectionClone = null;
+                fillSprite = null;
+                fillTexture = null;
                 return true;
             }
             if (selectionClone == null)
@@ -525,6 +525,71 @@ internal static class RuntimeSeatHighlightService
             }
 
 
+            // 选择克隆、上传白纹理、生成并核对源网格、最终材质绑定分属四次许可。
+            // 每次都先重新读取上方的桌位和身份；中间节点保持隐藏。实际绑定方法延迟到
+            // 最后一步才触发冷编译，避免与纹理/精灵工作叠在同一帧。
+            if (RuntimeVisualWorkBudget.IsFrameBudgetActive)
+            {
+                if (fillTexture == null)
+                {
+                    if (!TryCreateOwnedWhiteTexture(out fillTexture, out failure)) return false;
+                    return KeepPending();
+                }
+                if (fillSprite == null)
+                {
+                    using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.prepareSprite"))
+                        if (!TryCreateOwnedWhiteSprite(tileSprite, fillTexture, out fillSprite, out fillTexture,
+                            out sourceVertexCount, out sourceTriangleIndexCount, out failure)) return false;
+                    return KeepPending();
+                }
+            }
+            using var bindTiming = RuntimePerformanceDiagnostics.MeasureStage("ui.seat.bind");
+            return TryBindOwnedSeatFillLocked(targetSet, target, onSelectionProperty.PropertyType,
+                getSelectionRenderersDefinition, tileSprite, desiredRootPosition, ref selectionClone,
+                ref fillTexture, ref fillSprite, sourceVertexCount, sourceTriangleIndexCount, out failure);
+        }
+        catch (TargetInvocationException ex)
+        {
+            failure = ex.InnerException?.GetBaseException().Message ?? ex.GetBaseException().Message;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            failure = ex.GetBaseException().Message;
+            return false;
+        }
+        finally
+        {
+            if (selectionClone != null)
+            {
+                SafeDestroyGameObject(selectionClone);
+            }
+            if (fillSprite != null)
+            {
+                SafeDestroySprite(fillSprite);
+            }
+            if (fillTexture != null)
+            {
+                SafeDestroyTexture(fillTexture);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 在当前已复核的桌位上绑定隐藏资源并发布完整视觉。传入的精灵、纹理和克隆仅在
+    /// 最终目标锁内移交；任何提前返回由调用方回收它们，新增渲染器和材质则由本方法回收。
+    /// </summary>
+    private static bool TryBindOwnedSeatFillLocked(RuntimeUiTargetSetSnapshot targetSet,
+        RuntimeSeatHighlightClaim target, Type selectionType, MethodInfo getSelectionRenderersDefinition,
+        Sprite tileSprite, Vector3 desiredRootPosition, ref GameObject? selectionClone,
+        ref Texture2D? fillTexture, ref Sprite? fillSprite,
+        int sourceVertexCount, int sourceTriangleIndexCount, out string failure)
+    {
+        GameObject? fillObject = null;
+        Material? fillMaterial = null;
+        try
+        {
+            if (selectionClone == null) { failure = "private seat selection clone is unavailable"; return false; }
             selectionClone.name = "MystiaStewardCompanion.TargetDeskFill";
             selectionClone.SetActive(true);
             if (!selectionClone.activeInHierarchy)
@@ -533,7 +598,7 @@ internal static class RuntimeSeatHighlightService
                 return false;
             }
 
-            var clonedSelectionComponent = selectionClone.GetComponent(Il2CppType.From(onSelectionProperty.PropertyType));
+            var clonedSelectionComponent = selectionClone.GetComponent(Il2CppType.From(selectionType));
             var clonedSelection = RuntimeReflectionUtility.TryCastRuntimeObject(
                 clonedSelectionComponent,
                 UiElementClusterTypeName);
@@ -571,7 +636,7 @@ internal static class RuntimeSeatHighlightService
             outlineRenderer.enabled = false;
             regionalRenderer.enabled = false;
 
-            fillObject ??= CreateOwnedSpriteRendererGameObject(OwnedFillObjectName);
+            fillObject = CreateOwnedSpriteRendererGameObject(OwnedFillObjectName);
             if (fillObject == null || !IsLiveUnityObject(fillObject))
             {
                 failure = "failed to create the Mod-owned standard SpriteRenderer object";
@@ -648,9 +713,8 @@ internal static class RuntimeSeatHighlightService
             if (fillSprite == null)
             {
                 using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.prepareSprite"))
-                    if (!TryCreateOwnedWhiteSprite(tileSprite, out fillSprite, out fillTexture,
+                    if (!TryCreateOwnedWhiteSprite(tileSprite, fillTexture, out fillSprite, out fillTexture,
                         out sourceVertexCount, out sourceTriangleIndexCount, out failure)) return false;
-                if (RuntimeVisualWorkBudget.IsFrameBudgetActive) { failure = ""; return KeepPending(); }
             }
             if (fillSprite == null || fillTexture == null || !IsLiveUnityObject(fillSprite) || !IsLiveUnityObject(fillTexture))
             { failure = "staged owned seat resources are unavailable"; return false; }
@@ -795,38 +859,10 @@ internal static class RuntimeSeatHighlightService
                 fillBounds);
             return true;
         }
-        catch (TargetInvocationException ex)
-        {
-            failure = ex.InnerException?.GetBaseException().Message ?? ex.GetBaseException().Message;
-            return false;
-        }
-        catch (Exception ex)
-        {
-            failure = ex.GetBaseException().Message;
-            return false;
-        }
         finally
         {
-            if (fillObject != null)
-            {
-                SafeDestroyGameObject(fillObject);
-            }
-            if (selectionClone != null)
-            {
-                SafeDestroyGameObject(selectionClone);
-            }
-            if (fillSprite != null)
-            {
-                SafeDestroySprite(fillSprite);
-            }
-            if (fillMaterial != null)
-            {
-                SafeDestroyMaterial(fillMaterial);
-            }
-            if (fillTexture != null)
-            {
-                SafeDestroyTexture(fillTexture);
-            }
+            if (fillObject != null) SafeDestroyGameObject(fillObject);
+            if (fillMaterial != null) SafeDestroyMaterial(fillMaterial);
         }
     }
 
@@ -837,8 +873,74 @@ internal static class RuntimeSeatHighlightService
         return new GameObject(name, componentTypes);
     }
 
+    /// <summary>
+    /// 白纹理不依赖桌位图形；独立完成可读 RGBA32 纹理的填写及上传，下一帧复核来源后再建精灵。
+    /// 这里仅在成功时转移所有权，上传中途抛错仍销毁纹理。
+    /// </summary>
+    private static bool TryCreateOwnedWhiteTexture(out Texture2D ownedTexture, out string failure)
+    {
+        ownedTexture = null!;
+        Texture2D? candidateTexture = null;
+        try
+        {
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.textureCreate"))
+                candidateTexture = new Texture2D(
+                    OwnedFillTextureSize,
+                    OwnedFillTextureSize,
+                    TextureFormat.RGBA32,
+                    false,
+                    false);
+            if (!IsValidOwnedWhiteTexture(candidateTexture))
+            {
+                failure = "failed to create the exact Mod-owned white seat texture";
+                return false;
+            }
+            candidateTexture.name = OwnedFillTextureName;
+            // 分帧构造时尚无 SpriteRenderer 持有这张纹理；CLR 引用不阻止 Unity 资源卸载。
+            // 仅保护本服务刚创建的资产，所有成功、失败和生命周期出口仍显式 Destroy。
+            candidateTexture.hideFlags = HideFlags.HideAndDontSave;
+
+            Il2CppStructArray<Color32> whitePixels;
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.pixelFill"))
+            {
+                whitePixels = new Il2CppStructArray<Color32>(
+                    OwnedFillTextureSize * OwnedFillTextureSize);
+                var opaqueWhite = new Color32(byte.MaxValue, byte.MaxValue, byte.MaxValue, byte.MaxValue);
+                for (var index = 0; index < whitePixels.Length; index += 1)
+                {
+                    whitePixels[index] = opaqueWhite;
+                }
+            }
+            using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.textureUpload"))
+            {
+                candidateTexture.SetPixels32(whitePixels);
+                candidateTexture.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+            }
+            if (!IsValidOwnedWhiteTexture(candidateTexture))
+            {
+                failure = "Mod-owned white seat texture changed identity or format after upload";
+                return false;
+            }
+
+            ownedTexture = candidateTexture;
+            candidateTexture = null;
+            failure = "";
+            return true;
+        }
+        finally
+        {
+            if (candidateTexture != null) SafeDestroyTexture(candidateTexture);
+        }
+    }
+
+    private static bool IsValidOwnedWhiteTexture(Texture2D texture) =>
+        texture != null && texture.GetType().FullName == "UnityEngine.Texture2D" && IsLiveUnityObject(texture)
+        && texture.width == OwnedFillTextureSize && texture.height == OwnedFillTextureSize
+        && texture.format == TextureFormat.RGBA32 && texture.mipmapCount == 1 && texture.isReadable;
+
     private static bool TryCreateOwnedWhiteSprite(
         Sprite sourceSprite,
+        Texture2D? preparedTexture,
         out Sprite ownedSprite,
         out Texture2D ownedTexture,
         out int sourceVertexCount,
@@ -852,7 +954,7 @@ internal static class RuntimeSeatHighlightService
         ownedTexture = null!;
         sourceVertexCount = 0;
         sourceTriangleIndexCount = 0;
-        Texture2D? candidateTexture = null;
+        Texture2D? candidateTexture = preparedTexture;
         Sprite? candidateSprite = null;
         try
         {
@@ -944,54 +1046,13 @@ internal static class RuntimeSeatHighlightService
                     Math.Clamp(mappedY, 0f, whiteHeight));
             }
 
-            using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.textureCreate"))
-                candidateTexture = new Texture2D(
-                    OwnedFillTextureSize,
-                    OwnedFillTextureSize,
-                    TextureFormat.RGBA32,
-                    false,
-                    false);
-            if (candidateTexture == null
-                || candidateTexture.GetType().FullName != "UnityEngine.Texture2D"
-                || !IsLiveUnityObject(candidateTexture)
-                || candidateTexture.width != OwnedFillTextureSize
-                || candidateTexture.height != OwnedFillTextureSize
-                || candidateTexture.format != TextureFormat.RGBA32
-                || candidateTexture.mipmapCount != 1
-                || !candidateTexture.isReadable)
+            if (candidateTexture == null)
             {
-                failure = "failed to create the exact Mod-owned white seat texture";
-                return false;
+                if (!TryCreateOwnedWhiteTexture(out candidateTexture, out failure)) return false;
             }
-            candidateTexture.name = OwnedFillTextureName;
-            // 分帧构造时尚无 SpriteRenderer 持有这张纹理；CLR 引用不阻止 Unity 资源卸载。
-            // 仅保护本服务刚创建的资产，所有成功、失败和生命周期出口仍显式 Destroy。
-            candidateTexture.hideFlags = HideFlags.HideAndDontSave;
-
-            Il2CppStructArray<Color32> whitePixels;
-            using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.pixelFill"))
+            else if (!IsValidOwnedWhiteTexture(candidateTexture))
             {
-                whitePixels = new Il2CppStructArray<Color32>(
-                    OwnedFillTextureSize * OwnedFillTextureSize);
-                var opaqueWhite = new Color32(byte.MaxValue, byte.MaxValue, byte.MaxValue, byte.MaxValue);
-                for (var index = 0; index < whitePixels.Length; index += 1)
-                {
-                    whitePixels[index] = opaqueWhite;
-                }
-            }
-            using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.textureUpload"))
-            {
-                candidateTexture.SetPixels32(whitePixels);
-                candidateTexture.Apply(updateMipmaps: false, makeNoLongerReadable: false);
-            }
-            if (!IsLiveUnityObject(candidateTexture)
-                || candidateTexture.width != OwnedFillTextureSize
-                || candidateTexture.height != OwnedFillTextureSize
-                || candidateTexture.format != TextureFormat.RGBA32
-                || candidateTexture.mipmapCount != 1
-                || !candidateTexture.isReadable)
-            {
-                failure = "Mod-owned white seat texture changed identity or format after upload";
+                failure = "staged Mod-owned white seat texture is unavailable or changed format";
                 return false;
             }
 
@@ -1732,35 +1793,6 @@ internal static class RuntimeSeatHighlightService
         return matches.Length == 1 ? matches[0] : null;
     }
 
-    private static bool IsLiveUnityObject(object target)
-    {
-        try
-        {
-            if (!typeof(UnityEngine.Object).IsInstanceOfType(target)
-                || !RuntimeReflectionUtility.TryReadNativeObjectPointer(target, out _))
-            {
-                return false;
-            }
-
-            var cachedPointerProperty = typeof(UnityEngine.Object).GetProperty(
-                "m_CachedPtr",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
-            if (cachedPointerProperty?.PropertyType != typeof(IntPtr)
-                || cachedPointerProperty.GetMethod?.IsStatic != false
-                || cachedPointerProperty.GetIndexParameters().Length != 0)
-            {
-                return false;
-            }
-
-            return cachedPointerProperty.GetValue(target) is IntPtr cachedPointer
-                && cachedPointer != IntPtr.Zero;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private static bool TryReadSameNativeObject(object left, object right, out bool same)
     {
         same = false;
@@ -1914,7 +1946,7 @@ internal static class RuntimeSeatHighlightService
         // 也不能随活动字典 Clear 丢弃所有权；下一主线程 Tick 或生命周期清理统一释放。
         foreach (var pending in PendingVisuals.Values)
         {
-            PendingRelease.Add(new OwnedSeatResources(pending.SelectionClone, pending.FillObject,
+            PendingRelease.Add(new OwnedSeatResources(pending.SelectionClone, null,
                 pending.Sprite, pending.Texture, null));
         }
         PendingVisuals.Clear();
@@ -2017,7 +2049,6 @@ internal static class RuntimeSeatHighlightService
     private static void DestroyPendingVisual(PendingSeatVisual pending)
     {
         if (pending.SelectionClone != null) SafeDestroyGameObject(pending.SelectionClone);
-        if (pending.FillObject != null) SafeDestroyGameObject(pending.FillObject);
         if (pending.Sprite != null) SafeDestroySprite(pending.Sprite);
         if (pending.Texture != null) SafeDestroyTexture(pending.Texture);
     }
@@ -2025,7 +2056,7 @@ internal static class RuntimeSeatHighlightService
     private readonly record struct SeatSourceIdentity(long Session, nint Tile, int TileInstance,
         nint Sprite, int SpriteInstance, nint Template, int TemplateInstance);
     private sealed record PendingSeatVisual(SeatSourceIdentity Identity, RuntimeUiTargetKinds Claims,
-        GameObject? SelectionClone, GameObject? FillObject, Sprite? Sprite, Texture2D? Texture, int SourceVertexCount, int SourceTriangleIndexCount);
+        GameObject? SelectionClone, Sprite? Sprite, Texture2D? Texture, int SourceVertexCount, int SourceTriangleIndexCount);
     private sealed record OwnedSeatResources(GameObject? SelectionClone, GameObject? FillObject,
         Sprite? Sprite, Texture2D? Texture, Material? Material);
 

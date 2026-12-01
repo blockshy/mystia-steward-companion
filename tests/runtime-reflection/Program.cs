@@ -19,6 +19,7 @@ try
     AssertDaySceneReadinessState();
     AssertNativePointerIdentity();
     InvocationMetadataCacheChecks.Run();
+    AssertColdGetterLookups();
     CookingMetadataCacheChecks.Run();
 
     AssertEqual<Type?>(null, RuntimeReflectionUtility.FindType(typeName), "Unknown type unexpectedly resolved.");
@@ -215,6 +216,17 @@ static CookerTypeReadResult ReadCookerTypesWithProbe(CookerTypeSequenceProbe pro
         observedEmpty,
         status,
         probe.DisposeCalls);
+}
+
+/// <summary>普客动态状态的无参兼容读取必须保留继承和重载语义，也不能把缺失名称当作通配符。</summary>
+static void AssertColdGetterLookups()
+{
+    var actor = new DerivedGetterProbe();
+    AssertEqual<object?>("current", RuntimeReflectionUtility.InvokeMethod(actor, "ReadFund"), "无参 getter 选错重载。");
+    AssertEqual<object?>("parent", RuntimeReflectionUtility.InvokeMethod(actor, "ReadBase"), "没有读取继承的 getter。");
+    AssertEqual<object?>("argument", RuntimeReflectionUtility.InvokeMethod(actor, "ReadFund", 4), "带参重载与无参缓存混淆。");
+    AssertEqual<object?>(null, RuntimeReflectionUtility.InvokeMethod(actor, "Read*"), "名称末尾的星号不能匹配其他成员。");
+    AssertEqual<object?>("current", RuntimeReflectionUtility.GetMemberValue(actor, "ReadFund"), "读值入口与调用入口未复用相同的无参方法。");
 }
 
 // 反射检查锁定依赖的真实集合签名，不实例化原生集合或执行游戏代码。
@@ -1054,6 +1066,17 @@ internal enum TestCookerType
     Empty = 0,
     Boil = 1,
     Steam = 4,
+}
+
+internal class ParentGetterProbe
+{
+    public string ReadBase() => "parent";
+}
+
+internal sealed class DerivedGetterProbe : ParentGetterProbe
+{
+    public string ReadFund() => "current";
+    public string ReadFund(int amount) => "argument";
 }
 
 internal sealed class CookerTypeSequenceProbe

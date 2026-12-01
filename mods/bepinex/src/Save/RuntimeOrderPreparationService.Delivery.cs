@@ -426,30 +426,21 @@ internal static partial class RuntimeOrderPreparationService
     {
         invocationAttempted = false;
         diagnostic = "";
-        var methods = target.GetType()
-            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .Where(candidate =>
-            {
-                if (!string.Equals(candidate.Name, methodName, StringComparison.Ordinal)) return false;
-                var parameters = candidate.GetParameters();
-                if (parameters.Length != 1) return false;
-                return value == null
-                    ? !parameters[0].ParameterType.IsValueType
-                    : parameters[0].ParameterType.IsInstanceOfType(value);
-            })
-            .ToArray();
-        if (methods.Length != 1)
+        // 只共享当前 CLR 类型的同名声明。清理空中状态传 null，与提交实际酒水的适用重载
+        // 可能不同；每次均按当前值验证唯一性，再标记尝试写入，避免重试有副作用的 setter。
+        var method = RuntimeInvocationMetadataCache.FindDeliverySetter(target.GetType(), methodName, value, out var matches);
+        if (method == null)
         {
-            diagnostic = methods.Length == 0
+            diagnostic = matches == 0
                 ? $"未找到精确 {methodName}(Sellable) setter"
-                : $"发现 {methods.Length} 个 {methodName}(Sellable) setter，无法确定唯一入口";
+                : $"发现 {matches} 个 {methodName}(Sellable) setter，无法确定唯一入口";
             return false;
         }
 
         invocationAttempted = true;
         try
         {
-            methods[0].Invoke(target, new[] { value });
+            method.Invoke(target, new[] { value });
             return true;
         }
         catch (Exception ex)

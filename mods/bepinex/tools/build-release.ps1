@@ -86,7 +86,23 @@ try {
     # 三种语言读取同一个临时目录，验证真实二进制校验器的一致性；不会执行任何夹具载荷。
     Invoke-Checked 'node' @('tests/csharp-business-package/package-manifest-audit.mjs', '--rust', (Join-Path $cargoRoot 'release/mystia-steward-companion-updater.exe'), '--dotnet', 'tests/csharp-business-package/bin/Release/net6.0/CSharpBusinessPackageSmoke.dll')
     Invoke-Checked 'dotnet' @('build', 'mods/bepinex/MystiaStewardCompanion.BepInEx.csproj', '-c', $Configuration, "-p:ReferenceDir=$ReferenceDir", '-p:NuGetAudit=false')
-    if (-not $SkipPackage) { & (Join-Path $PSScriptRoot 'package-release.ps1') -Configuration $Configuration -WorkerDirectory $workerOutput }
+    # 只有正式Windows发布链将Mod本体离线编译为ReadyToRun。普通dotnet build仍输出原IL，
+    # 三个共享业务库仍以原IL分别进入Mod和Worker，不能因预编译改变协议握手或推荐实现。
+    $modInput = Join-Path $repository "mods/bepinex/bin/$Configuration"
+    $readyToRunOutput = Join-Path $modInput 'ready-to-run'
+    & (Join-Path $PSScriptRoot 'compile-mod-ready-to-run.ps1') -InputDirectory $modInput `
+        -OutputDirectory $readyToRunOutput -ReferenceDir $ReferenceDir | Out-Null
+    # 对本次真实IL/R2R构造独占副本，确认语义门禁能拒绝IL、元数据及头部损坏。
+    # 测试只解析字节，不加载目标；证据保存在被忽略的temp内，不覆盖正式构建输入。
+    $readyToRunTestOutput = Join-Path $repository ('temp/ready-to-run-audit-' + [Guid]::NewGuid().ToString('N'))
+    Invoke-Checked 'dotnet' @('build', 'tests/ready-to-run-audit/ReadyToRunAuditSmoke.csproj', '-c', 'Release', '-p:NuGetAudit=false')
+    Invoke-Checked 'dotnet' @('tests/ready-to-run-audit/bin/Release/net6.0/ReadyToRunAuditSmoke.dll',
+        (Join-Path $modInput 'MystiaStewardCompanion.BepInEx.dll'),
+        (Join-Path $readyToRunOutput 'MystiaStewardCompanion.BepInEx.dll'), $readyToRunTestOutput)
+    if (-not $SkipPackage) {
+        & (Join-Path $PSScriptRoot 'package-release.ps1') -Configuration $Configuration -WorkerDirectory $workerOutput `
+            -ReadyToRunDirectory $readyToRunOutput -ReferenceDir $ReferenceDir
+    }
     if ($BuildAndroidApk) {
         # 签名材料仅由调用方或 CI 提供。签名指纹/ABI/applicationId/版本逐项验证后才进入 dist。
         $previousSdk = $env:MYSTIA_FLUTTER_SDK_ROOT

@@ -31,6 +31,7 @@ internal static partial class GameFocusOverlayContractTests
 
             Scenario("版本2设置仓库", () => Check(GameFocusOverlayStoreContractTests.Run() == 0, "设置仓库回归失败。"));
             Scenario("主方案文本与占位", VerifyPlanText);
+            Scenario("首笔普客与混合现场的同一张卡片", VerifyFirstNormalCard);
             Scenario("身份、代次、场景及目录隔离", VerifyIdentityAndContext);
             Scenario("需求指纹和非业务采样字段", VerifyDemandFingerprint);
             Scenario("重复身份与部分采集", VerifyIncompleteAndDuplicates);
@@ -62,6 +63,50 @@ internal static partial class GameFocusOverlayContractTests
             _scenarios++;
             try { action(); Console.WriteLine("PASS: " + name); }
             catch (Exception ex) { failures.Add(name + " — " + ex); }
+        }
+    }
+
+    /// <summary>
+    /// 同一笔普客订单分别经过单行入口、混合订单排序入口。按完整只读展示模型比较，
+    /// 同时覆盖计划尚未到达、已匹配、失效、客人头像以及用户关闭稀客显示的情况。
+    /// </summary>
+    private static void VerifyFirstNormalCard()
+    {
+        var mixed = Fixture();
+        var single = Mutate(mixed, root => root["nightBusiness"]!["orders"]!.AsArray().Clear());
+        // 调度器先看完整现场中的候选数，再由原有投影核实身份；过滤掉或读取失败的订单应即时撤回。
+        var onlyRare = new GameFocusOverlayContent { ShowNormal = false };
+        Check(GameFocusOverlayProjection.HasCandidateRows(single, new()) && !GameFocusOverlayProjection.HasCandidateRows(single, onlyRare)
+            && GameFocusOverlayProjection.HasCandidateRows(mixed, onlyRare), "首卡调度与现场类型过滤不一致。");
+        Check(!GameFocusOverlayProjection.HasCandidateRows(Mutate(single, root => root["normalBusiness"]!["ordersReadComplete"] = false), new())
+            && !GameFocusOverlayProjection.HasCandidateRows(Mutate(single, root => root["normalBusiness"]!["error"] = "读取失败"), new()),
+            "不完整或失败订单错误地触发首卡创建。");
+        var plans = Capture(mixed, Results(mixed));
+        foreach (var candidate in new[] { GameFocusOverlayPlans.Empty, plans, plans with { Generation = 999 } })
+        {
+            var reference = Compose(mixed, candidate).Rows.First();
+            var one = Compose(single, candidate).Rows.Single();
+            var filtered = Compose(mixed, candidate, new() { Enabled = true, Content = new() { ShowRare = false } }).Rows.Single();
+            var expected = JsonSerializer.Serialize(reference, JsonOptions);
+            Check(expected == JsonSerializer.Serialize(one, JsonOptions) && expected == JsonSerializer.Serialize(filtered, JsonOptions),
+                "只剩首笔普客时，专注卡片的内容、状态或身份发生变化。");
+        }
+        var invalid = Mutate(single, root => root["normalBusiness"]!["orders"]![0]!["orderKey"] = "");
+        Check(Compose(invalid, plans) is { Visible: true, Rows.Count: 0 }, "无效单笔身份复用了已消失的卡片。");
+        // 小批栈标记与大批散列表的交界上各放入三个相同身份，三行都必须撤下；
+        // 即使它们位于不同的列表位置，其他订单仍按首次观察时间显示。
+        foreach (var count in new[] { 8, 9 })
+        {
+            var batch = Mutate(single, root =>
+            {
+                var orders = root["normalBusiness"]!["orders"]!.AsArray();
+                for (var index = 1; index <= count - 3; index++)
+                    orders.Add(JsonSerializer.SerializeToNode(Normal($"N-test{index}", index + 1, index, index + 1), JsonOptions));
+                orders.Insert(2, Clone(orders[0]));
+                orders.Add(Clone(orders[0]));
+            });
+            Equal(Traces(Compose(batch, plans)), Enumerable.Range(1, count - 3).Select(i => $"N-test{i}"),
+                "有重复身份的现场集合丢失或保留了错误的卡片。");
         }
     }
 

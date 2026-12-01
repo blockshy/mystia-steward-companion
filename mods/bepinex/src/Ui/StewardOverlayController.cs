@@ -243,6 +243,8 @@ internal sealed partial class StewardOverlayController
         _config = config;
         _log = log;
         _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+        RuntimeInventoryChangeObserver.Attach(log);
+        RuntimeInventoryChangeObserver.ResetForSession(RuntimeNightBusinessLifecycle.Generation);
         RuntimeNightBusinessAutomationGate.Initialize(_mainThreadId, log);
         RuntimeNightBusinessAutomationGate.Refresh();
         _activeSceneName = GetActiveSceneName();
@@ -293,14 +295,25 @@ internal sealed partial class StewardOverlayController
             _performanceDiagnosticsEnabled = enabled;
             // Update 是拥有窗口的 Unity 主线程入口；仅在开关转换时创建一次方法委托。
             // 静态转发按线程和本实例归属隔离，不把后台耗时混进主线程帧关联。
-            if (enabled) RuntimePerformanceDiagnostics.BindStageRecorder(this, RecordServiceDiagnosticStage);
-            else RuntimePerformanceDiagnostics.ClearStageRecorder(this);
+            if (enabled)
+            {
+                RuntimePerformanceDiagnostics.BindStageRecorder(this, RecordServiceDiagnosticStage, RecordServiceJitStage);
+                RuntimeHookPerformanceDiagnostics.Bind(this, static () => Time.frameCount);
+                InitializeFirstOrderDiagnostics();
+            }
+            else
+            {
+                RuntimePerformanceDiagnostics.ClearStageRecorder(this);
+                RuntimeHookPerformanceDiagnostics.Clear(this);
+                _firstOrderFrames = null;
+            }
             _performanceDiagnostics.Reset(Time.realtimeSinceStartup);
             _updateGapSampler.Reset();
             _frameStallDiagnostics.Reset();
             _gcPauseDiagnostics.Reset();
             _snapshotDiagnosticGate.Reset();
         }
+        using var hookFrameWork = RuntimeHookPerformanceDiagnostics.EnterModFrameWork();
         var started = BeginDiagnosticStage();
         var allocatedAtStart = _performanceDiagnosticsEnabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
         if (_performanceDiagnosticsEnabled)
@@ -311,9 +324,15 @@ internal sealed partial class StewardOverlayController
             var gc0 = GC.CollectionCount(0); var gc1 = GC.CollectionCount(1); var gc2 = GC.CollectionCount(2);
             // 计数变化才读取最近已完成GC；该collection暂停不等于当前帧暂停，也非管家独占。
             var gcPause = _gcPauseDiagnostics.Observe(gc0, gc1, gc2);
-            _frameStallDiagnostics.BeginFrame(started, Stopwatch.Frequency, _activeSceneName,
-                RuntimeNightBusinessLifecycle.Snapshot.Generation, _runtimeLoaded && Time.timeScale > 0f,
+            var lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
+            _frameStallDiagnostics.BeginFrame(started.Timestamp, Stopwatch.Frequency, _activeSceneName,
+                lifecycle.Generation, _runtimeLoaded && Time.timeScale > 0f,
                 gc0, gc1, gc2, gcPause, _gcPauseDiagnostics.Capability);
+            RuntimeHookPerformanceDiagnostics.BeginInterval(this, lifecycle.Generation,
+                lifecycle.IsActive ? _frameStallDiagnostics.CurrentFrameSequence : 0);
+            _firstOrderFrames?.Begin(_frameStallDiagnostics.CurrentFrameSequence, started.Timestamp, Stopwatch.Frequency,
+                lifecycle.Generation, lifecycle.IsActive && _frameStallDiagnostics.CurrentFrameSequence > 0, EnqueueFirstOrderFrames);
+            BindFirstOrderScopes();
             // BeginFrame后才登记，GC探测成本属于当前Update，不能错误归入刚结束的上一帧。
             EndDiagnosticStage("diagnostics.gcInfo", gcInfoStarted);
         }
@@ -325,12 +344,13 @@ internal sealed partial class StewardOverlayController
             var focusStarted = BeginDiagnosticStage();
             try { UpdateGameFocusOverlay(); }
             finally { EndDiagnosticStage("ui.focusOverlay", focusStarted); }
+            TickManagedCodePreparation();
         }
         finally
         {
             EndDiagnosticStage("main.update", started);
             if (_performanceDiagnosticsEnabled
-                && _updateGapSampler.Observe(started, Stopwatch.Frequency, _activeSceneName,
+                && _updateGapSampler.Observe(started.Timestamp, Stopwatch.Frequency, _activeSceneName,
                     RuntimeNightBusinessLifecycle.Snapshot.Generation,
                     _runtimeLoaded && Time.timeScale > 0f, out var gapMs))
             {
@@ -344,9 +364,13 @@ internal sealed partial class StewardOverlayController
                 // 保留原 main.update 核心阶段便于与历史窗口比较；逐帧关联另记录包含
                 // 诊断格式化及后台队列提交的完整入口，避免诊断本身的成本落在计时之外。
                 if (_performanceDiagnosticsEnabled)
+                {
+                    var elapsed = started.ElapsedMilliseconds;
+                    var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedAtStart;
                     _frameStallDiagnostics.RecordUpdate(
-                        (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency,
-                        GC.GetAllocatedBytesForCurrentThread() - allocatedAtStart);
+                        elapsed, allocated);
+                    EndFirstOrderFramePart(RuntimeFirstOrderFrameTrace.Stage.Update, started, elapsed, allocated);
+                }
             }
         }
     }
@@ -383,6 +407,7 @@ internal sealed partial class StewardOverlayController
         // 已提交动作的事实刷新优先于下一条命令；独立于普通 AutoRefresh 开关。
         // 若读取失败仍保留门禁，已提交料理任务继续走原 ProcessAutomationCookingJobs。
         ProcessCommittedActionRefresh();
+        ProcessRuntimeFactEvents();
         phaseStarted = BeginDiagnosticStage();
         ProcessPendingInventoryEdits();
         ProcessPendingInventoryBulkEdits();
@@ -414,7 +439,7 @@ internal sealed partial class StewardOverlayController
         if (_committedRefreshAttemptFrame != _runtimeUpdateSequence)
         {
             RefreshBusinessContext(false);
-            RefreshRuntimeState(false);
+            if (_runtimeFactRefreshFrame != _runtimeUpdateSequence) RefreshRuntimeState(false);
         }
         FlushPendingLocalApiSnapshot();
     }
@@ -554,16 +579,18 @@ internal sealed partial class StewardOverlayController
         if (specialVersion != _lastSpecialOrderChangeVersion)
         {
             _lastSpecialOrderChangeVersion = specialVersion;
+            if (!_specialOrderRefreshPending)
+                _nextSpecialOrderRefreshAt = Time.realtimeSinceStartup + SpecialOrderRefreshDebounceSeconds;
             _specialOrderRefreshPending = true;
-            _nextSpecialOrderRefreshAt = Time.realtimeSinceStartup + SpecialOrderRefreshDebounceSeconds;
         }
 
         var normalVersion = NormalOrderRuntimeCapture.ChangeVersion;
         if (normalVersion != _lastNormalOrderChangeVersion)
         {
             _lastNormalOrderChangeVersion = normalVersion;
+            if (!_normalOrderRefreshPending)
+                _nextNormalOrderCaptureRefreshAt = Time.realtimeSinceStartup + SpecialOrderRefreshDebounceSeconds;
             _normalOrderRefreshPending = true;
-            _nextNormalOrderCaptureRefreshAt = Time.realtimeSinceStartup + SpecialOrderRefreshDebounceSeconds;
         }
 
         var specialBusinessVersion = RuntimeSpecialBusinessContextService.ChangeVersion;
@@ -578,7 +605,7 @@ internal sealed partial class StewardOverlayController
         {
             _specialOrderRefreshPending = false;
             using (RuntimePerformanceDiagnostics.MeasureStage("capture.changed.rare"))
-                RefreshBusinessContext(false, force: true);
+                RefreshBusinessContext(false, force: true, reconcileFacts: false);
             return;
         }
 
@@ -586,7 +613,7 @@ internal sealed partial class StewardOverlayController
         {
             _normalOrderRefreshPending = false;
             using (RuntimePerformanceDiagnostics.MeasureStage("capture.changed.normal"))
-                RefreshNormalBusinessContext(force: true);
+                RefreshNormalBusinessContext(force: true, reconcileFacts: false);
             MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.NormalBusiness, "normal order capture changed");
         }
     }
@@ -605,6 +632,7 @@ internal sealed partial class StewardOverlayController
         if (string.Equals(sceneName, _activeSceneName, StringComparison.Ordinal)) return;
 
         _activeSceneName = sceneName;
+        ResetEventFactCaches();
         CancelPendingMainThreadCommands(
             _pendingAvailableMissionReads,
             _availableMissionReadLock,
@@ -753,6 +781,8 @@ internal sealed partial class StewardOverlayController
     public void LateUpdate()
     {
         if (_disposed || ShouldGateNightBusinessRuntime()) return;
+        using var hookFrameWork = RuntimeHookPerformanceDiagnostics.EnterModFrameWork();
+        BindFirstOrderScopes();
         var totalStarted = BeginDiagnosticStage();
         var allocatedAtStart = _performanceDiagnosticsEnabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
         try { LateUpdateCore(); }
@@ -760,9 +790,13 @@ internal sealed partial class StewardOverlayController
         {
             EndDiagnosticStage("main.lateUpdate", totalStarted);
             if (_performanceDiagnosticsEnabled)
+            {
+                var elapsed = totalStarted.ElapsedMilliseconds;
+                var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedAtStart;
                 _frameStallDiagnostics.RecordLateUpdate(
-                    (Stopwatch.GetTimestamp() - totalStarted) * 1000d / Stopwatch.Frequency,
-                    GC.GetAllocatedBytesForCurrentThread() - allocatedAtStart);
+                    elapsed, allocated);
+                EndFirstOrderFramePart(RuntimeFirstOrderFrameTrace.Stage.LateUpdate, totalStarted, elapsed, allocated);
+            }
         }
     }
 
@@ -798,8 +832,14 @@ internal sealed partial class StewardOverlayController
 
         _disposed = true;
         RuntimeVisualWorkBudget.Reset();
+        _managedCodePreparation?.Dispose();
+        _firstOrderFrames?.Finish(EnqueueFirstOrderFrames);
+        _firstOrderFrames = null;
+        _managedCodePreparation = null;
         DisposeGameFocusOverlay();
         RuntimePerformanceDiagnostics.ClearStageRecorder(this);
+        FlushHookPerformanceWindow();
+        RuntimeHookPerformanceDiagnostics.Clear(this);
         _gameMediaService?.Dispose();
         CompanionProcessLauncher.TryNotifyExit(_log);
         var disposedException = new ObjectDisposedException(nameof(StewardOverlayController));
@@ -936,11 +976,13 @@ internal sealed partial class StewardOverlayController
     /// 返回值只证明本次实际读取成功，不能由仍保留的 _state/_runtimeLoaded 推断。
     /// 失败时旧数据仍可展示，但 InventoryReadReady 必须撤销；提交后事实门禁不会据此恢复。
     /// </summary>
-    private bool TryRefreshRuntimeState(bool manual)
+    private bool TryRefreshRuntimeState(bool manual, bool reconcileInventory = true, bool changedFactsOnly = false)
     {
         _lastRuntimeReadUtc = DateTime.MinValue;
         if (_repository == null || _config == null) return false;
         if (ShouldGateNightBusinessRuntime()) return false;
+        EnsureEventFactGeneration(RuntimeNightBusinessLifecycle.Generation);
+        _runtimeFactRefreshFrame = _runtimeUpdateSequence;
 
         var stopwatch = Stopwatch.StartNew();
         try
@@ -966,14 +1008,19 @@ internal sealed partial class StewardOverlayController
 
             if (RuntimeReflectionRecommendationStateProvider.CanReadRuntimeState(out var runtimeReason))
             {
-                var catalogRefresh = TryRefreshRuntimeDataCatalog();
-                if (!catalogRefresh.IsReady)
+                var changedOnly = changedFactsOnly && !manual && CanReadChangedRuntimeFacts();
+                if (!changedOnly)
                 {
-                    SetRuntimeCatalogWaitingState(catalogRefresh);
-                    return false;
+                    // 完整读取一旦失败，不能在后续窄事件中把旧规则恢复为新鲜完整事实。
+                    InvalidateRuntimeFactBaseline();
+                    var catalogRefresh = TryRefreshRuntimeDataCatalog();
+                    if (!catalogRefresh.IsReady)
+                    {
+                        SetRuntimeCatalogWaitingState(catalogRefresh);
+                        return false;
+                    }
+                    RefreshMissionPresentations();
                 }
-
-                RefreshMissionPresentations();
                 var includePlacedCookers = !IsIzakayaPrepActive(_activeSceneName) && IsNightBusinessScene(_activeSceneName);
                 var includeDaySceneState = ShouldReadDaySceneRuntimeState();
                 var runtimeProvider = new RuntimeReflectionRecommendationStateProvider(
@@ -981,7 +1028,31 @@ internal sealed partial class StewardOverlayController
                     includePlacedCookers,
                     includeDaySceneState);
                 var previousSource = _runtimeSource;
-                var nextRuntimeState = Measure("runtime.loadState", runtimeProvider.LoadState);
+                var inventoryTicket = RuntimeInventoryChangeObserver.Capture(RuntimeNightBusinessLifecycle.Generation);
+                var inventoryPlan = new RuntimeInventoryReadPlan(inventoryTicket.SessionGeneration, inventoryTicket.Revision,
+                    inventoryTicket.HooksReady, inventoryTicket.InFlight, inventoryTicket.FullRefreshRequired,
+                    inventoryTicket.IngredientIds, inventoryTicket.BeverageIds);
+                // 独立校准截止时间不会被连续事件推迟：即使每次普通周期恰好与事件读取同帧，
+                // 事件入口仍必须在到期时执行全量核对，防止漏通知的数量永久留在镜像中。
+                var fullInventory = IsInventoryReconciliationDue(manual, reconcileInventory);
+                var cookerVersionBefore = RuntimeCookingGenerationTracker.ChangeVersion;
+                var readCookers = includePlacedCookers && (!changedOnly || _cookerFactsPending
+                    || cookerVersionBefore != _lastCookerFactVersion);
+                var nextRuntimeState = changedOnly
+                    ? Measure("runtime.loadChangedState", () => runtimeProvider.LoadChangedState(_runtimeFactBaseline!,
+                        _inventoryFacts, inventoryPlan, () => IsInventoryTicketCurrent(inventoryTicket), fullInventory, readCookers))
+                    : Measure("runtime.loadState", () => runtimeProvider.LoadState(_inventoryFacts,
+                        inventoryPlan, () => IsInventoryTicketCurrent(inventoryTicket), fullInventory));
+                if (runtimeProvider.LastInventoryFacts == null
+                    || !IsInventoryTicketCurrent(inventoryTicket)
+                    || !RuntimeInventoryChangeObserver.TryAcknowledge(inventoryTicket, runtimeProvider.LastInventoryFacts.FullRead))
+                {
+                    _inventoryFacts.Invalidate();
+                    throw new InvalidOperationException("库存事实在读取期间改变，等待重新同步。");
+                }
+                CompleteInventoryReconciliation(runtimeProvider.LastInventoryFacts.FullRead);
+                RememberRuntimeFacts(nextRuntimeState, completeRuntimeRead: !changedOnly);
+                CompleteCookerFactRead(cookerVersionBefore, readCookers, nextRuntimeState.PlacedCookerSnapshotComplete);
                 RecordPerformanceEntries("runtime.", runtimeProvider.PerformanceMs);
                 ApplyConfigOverrides(nextRuntimeState);
                 var nextRuntimeSignature = BuildRecommendationStateSignature(nextRuntimeState);
@@ -1051,11 +1122,12 @@ internal sealed partial class StewardOverlayController
     /// </summary>
     /// <param name="manual">是否由用户手动触发。</param>
     /// <param name="force">是否跳过缓存时间立即读取。</param>
-    private void RefreshBusinessContext(bool manual, bool force = false)
+    private void RefreshBusinessContext(bool manual, bool force = false, bool reconcileFacts = true)
     {
         if (_repository == null || _config == null) return;
         if (ShouldGateNightBusinessRuntime()) return;
-        if (!manual && !force && _businessContext != null && Time.realtimeSinceStartup < _nextBusinessRefreshAt) return;
+        if (!manual && !force && _businessContext != null && Time.realtimeSinceStartup < _nextBusinessRefreshAt
+            && (!_businessContext.OrdersReadComplete || !IsOrderFactReconciliationDue(normal: false))) return;
 
         _nextBusinessRefreshAt = Time.realtimeSinceStartup + Math.Max(1f, _config.AutoRefreshSeconds.Value);
 
@@ -1102,7 +1174,9 @@ internal sealed partial class StewardOverlayController
                 _activeSceneName,
                 _runtimeMappedGuestSnapshot,
                 _runtimeStaticDataSnapshot);
-            _businessContext = Measure("business.rare.total", provider.LoadContext);
+            var fullOrderFacts = reconcileFacts || manual || IsOrderFactReconciliationDue(normal: false);
+            _businessContext = Measure("business.rare.total", () => provider.LoadContext(fullOrderFacts));
+            CompleteOrderFactReconciliation(normal: false, fullOrderFacts, _businessContext.OrdersReadComplete);
             _rareContextReadRevision++;
             RecordOrderArrivals(_businessContext);
             // 完成上一单会立即刷新此集合，而HTTP快照有独立发布节流。调度身份必须在
@@ -1113,7 +1187,7 @@ internal sealed partial class StewardOverlayController
             _businessContextSceneName = _activeSceneName;
             _nextStableBusinessContextRescanAt = Time.realtimeSinceStartup + StableBusinessContextRescanSeconds;
             RecordPerformanceEntries("business.rare.", provider.PerformanceMs);
-            RefreshNormalBusinessContext(force: manual);
+            RefreshNormalBusinessContext(force: manual, reconcileFacts: reconcileFacts || manual);
             if (manual)
             {
                 _status = _businessContext.Orders.Count > 0
@@ -1146,6 +1220,7 @@ internal sealed partial class StewardOverlayController
         long specialOrderVersion)
     {
         if (manual || force || diagnosticsEnabled) return false;
+        if (IsOrderFactReconciliationDue(normal: false)) return false;
         if (_businessContext == null || !HasActiveNightBusinessContext(_businessContext)) return false;
         if (!string.Equals(_businessContextSceneName, _activeSceneName, StringComparison.Ordinal)) return false;
         if (_businessContextSpecialOrderVersion != specialOrderVersion) return false;
@@ -1301,7 +1376,7 @@ internal sealed partial class StewardOverlayController
                 NightBusinessLifecyclePhase = lifecycle.Phase.ToString(),
                 RuntimeNightBusinessLifecycleStatus = RuntimeNightBusinessLifecycle.Status,
                 NightBusinessAutomationAllowed = automationGate.Allowed,
-                OrderActionFactsReady = !_committedActionRefresh.IsPending,
+                OrderActionFactsReady = !_committedActionRefresh.IsPending && !AreInventoryFactsPending(),
                 NightBusinessAutomationBlockReason = automationGate.BlockReason,
                 RuntimeNightBusinessAutomationStatus = automationGate.Status,
                 CapturedAtUtc = DateTime.UtcNow,
@@ -1318,15 +1393,16 @@ internal sealed partial class StewardOverlayController
                 RuntimeUiPinningStatus = RuntimeUiPinningService.Status,
                 RecommendationState = Measure(
                     "snapshot.recommendationState",
-                    () => publishedState == null ? null : RecommendationStateSnapshot.From(
+                    () => ProjectRecommendationState(
                         publishedState,
                         // 目录/场景就绪并不证明库存读取成功。只有当前发布的正是实际
                         // 读取状态，且最近读取没有失败，才允许库存页使用其中的数量。
                         // AllAvailable 仅保留目录展示事实，不能使合成99成为可写库存或完整评分规则。
-                        inventoryReadReady: ReferenceEquals(publishedState, _state)
+                        inventoryReady: ReferenceEquals(publishedState, _state)
                             && _runtimeLoaded
                             && _lastRuntimeReadUtc != DateTime.MinValue
-                            && string.IsNullOrEmpty(_lastRuntimeErrorMessage))),
+                            && string.IsNullOrEmpty(_lastRuntimeErrorMessage)
+                            && !AreInventoryFactsPending())),
                 NightBusiness = publishedNightBusiness,
                 RareGuestParticipation = LocalApiRareGuestParticipationSnapshot.From(participation,
                     IsParticipationProjectionComplete(lifecycle, publishedNightBusiness, participation)),
@@ -1341,7 +1417,10 @@ internal sealed partial class StewardOverlayController
                 PerformanceMs = BuildPerformanceSnapshot(),
             };
 
-            var contentSignature = BuildLocalApiSnapshotContentSignature(snapshot);
+            var signatureStarted = BeginFirstOrderStage();
+            string contentSignature;
+            try { contentSignature = BuildLocalApiSnapshotContentSignature(snapshot); }
+            finally { EndFirstOrderStage(RuntimeFirstOrderFrameTrace.Stage.SnapshotSignature, signatureStarted); }
             if (!force && string.Equals(contentSignature, _lastLocalApiSnapshotContentSignature, StringComparison.Ordinal))
             {
                 AppendLocalApiSnapshotDiagnostic("skip-unchanged", dirtyDomains, dirtyReason, contentSignature, snapshot);
@@ -1355,7 +1434,10 @@ internal sealed partial class StewardOverlayController
             _localApiServer.SetSnapshotJson(
                 Measure("snapshot.serialize", () => JsonSerializer.Serialize(snapshot, LocalApiJsonOptions)),
                 contentSignature);
+            // 仅在后台可取得新快照后标记本帧；专注面板的只读呈现调度不能延后业务输入。
+            _gameFocusPublishedUpdate = _runtimeUpdateSequence;
             _lastLocalApiSnapshotContentSignature = contentSignature;
+            _firstOrderFrames?.Published(snapshot.CapturedAtUtc.Ticks, contentSignature);
             AppendLocalApiSnapshotDiagnostic(force ? "publish-forced" : "publish", dirtyDomains, dirtyReason, contentSignature, snapshot);
             ClearLocalApiSnapshotDirtyState();
             _localApiSnapshotErrorLogged = false;
@@ -1483,7 +1565,10 @@ internal sealed partial class StewardOverlayController
         if (!_localApiSnapshotPublishPending) return;
         if (!_localApiSnapshotForcePending && Time.realtimeSinceStartup < _nextLocalApiSnapshotPublishAt) return;
 
-        PublishLocalApiSnapshot(_localApiSnapshotForcePending);
+        // 此入口只由 UpdateCore 直接调用，与该帧采集、处理订单命令、专注显示四段互斥。
+        var started = BeginFirstOrderStage();
+        try { PublishLocalApiSnapshot(_localApiSnapshotForcePending); }
+        finally { EndFirstOrderStage(RuntimeFirstOrderFrameTrace.Stage.PublishFromUpdate, started); }
     }
 
     private void MarkActiveBusinessSnapshotDirtyIfDue()
@@ -2005,6 +2090,15 @@ internal sealed partial class StewardOverlayController
 
     private T Measure<T>(string key, Func<T> action)
     {
+        var detailStage = key switch {
+            // 从事件刷新和快照发布进入的普客采集共用同一入口，计时从调用 Load 之前开始。
+            "business.normal.total" => RuntimeFirstOrderFrameTrace.Stage.NormalLoad,
+            "snapshot.normalPatience" => RuntimeFirstOrderFrameTrace.Stage.NormalPatience,
+            "snapshot.rarePatience" => RuntimeFirstOrderFrameTrace.Stage.RarePatience,
+            "snapshot.serialize" => RuntimeFirstOrderFrameTrace.Stage.Serialize,
+            _ => RuntimeFirstOrderFrameTrace.Stage.Count
+        };
+        var detailStarted = detailStage == RuntimeFirstOrderFrameTrace.Stage.Count ? default : BeginFirstOrderStage();
         var stopwatch = Stopwatch.StartNew();
         try
         {
@@ -2012,7 +2106,9 @@ internal sealed partial class StewardOverlayController
         }
         finally
         {
-            RecordPerformance(key, stopwatch.Elapsed);
+            var elapsed = stopwatch.Elapsed;
+            EndFirstOrderStage(detailStage, detailStarted);
+            RecordPerformance(key, elapsed);
         }
     }
 
@@ -2053,19 +2149,32 @@ internal sealed partial class StewardOverlayController
     }
 
     /// <summary>
-    /// 高频入口仅取高精度时钟，不创建 Stopwatch/闭包。测量值只进有界托管窗口，
-    /// 不修改发布脏标记，不让逐帧计时本身制造新的快照发布。
+    /// 高频入口只读取高精度时钟和当前线程CLR编译计数，不创建Stopwatch/闭包。
+    /// 在目标方法调用前采样，首调用JIT不会落在其内部scope外而无法区分；禁用时不读计数。
+    /// 测量值只进有界窗口，不修改发布脏标记，不让诊断自身制造新的快照发布。
     /// </summary>
-    private long BeginDiagnosticStage() => _performanceDiagnosticsEnabled ? Stopwatch.GetTimestamp() : 0;
+    private RuntimePerformanceDiagnostics.StageStamp BeginDiagnosticStage() => _performanceDiagnosticsEnabled
+        ? RuntimePerformanceDiagnostics.StageStamp.Start(collectAllocations: _firstOrderFrames?.Collecting == true) : default;
 
-    private void EndDiagnosticStage(string key, long started)
+    private void EndDiagnosticStage(string key, RuntimePerformanceDiagnostics.StageStamp started)
     {
-        if (!_performanceDiagnosticsEnabled || started == 0) return;
-        var milliseconds = (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency;
+        if (!_performanceDiagnosticsEnabled || started.Timestamp == 0) return;
+        var jit = started.ReadJitDelta();
+        var milliseconds = started.ElapsedMilliseconds;
+        if (_firstOrderFrames?.Collecting == true)
+            RecordFirstOrderStage(key, milliseconds, jit, started.AllocatedBytes);
         _performanceDiagnostics.Record(key, milliseconds);
+        _performanceDiagnostics.RecordJit(key, jit);
         // 总量由专用字段保存；这里只保留当前帧最大的业务子阶段，不相加嵌套耗时。
         if (key != "main.update" && key != "main.lateUpdate")
             _frameStallDiagnostics.RecordStage(key, milliseconds);
+    }
+
+    /// <summary>服务scope与控制器入口沿用相同的当前线程口径；关闭后丢弃旧记录。</summary>
+    private void RecordServiceJitStage(string key, RuntimePerformanceDiagnostics.JitMeasurement measurement)
+    {
+        if (_disposed || !_performanceDiagnosticsEnabled) return;
+        _performanceDiagnostics.RecordJit(key, measurement);
     }
 
     /// <summary>服务内部同步子阶段沿用同一有界窗口，保留嵌套耗时不相加的帧关联规则。</summary>
@@ -2086,6 +2195,7 @@ internal sealed partial class StewardOverlayController
                 // 只读取已有托管快照补上下文，禁止为性能日志再遍历 IL2CPP 订单或查找场景对象。
                 // 阶段存在嵌套（例如 snapshot.publish 包含 serialize），不可相加当作帧总耗时。
                 var gate = RuntimeNightBusinessAutomationGate.Snapshot;
+                FlushHookPerformanceWindow();
                 AggregateModLogService.AppendDeferredSection("performance", "Main-thread performance window",
                     string.Join(Environment.NewLine, report,
                         $"scene: {_activeSceneName}",
@@ -2095,6 +2205,10 @@ internal sealed partial class StewardOverlayController
                         $"uiTargets: {RuntimeUiPinningService.Status}",
                         // 这是本面板实例累计的呈现等待帧数；只在窗口落盘时格式化，不冒充CPU耗时或窗口增量。
                         $"focusPresentation: {GetGameFocusPresentationDiagnostics()}",
+                        $"managedPreparation: {GetManagedPreparationDiagnostics()}",
+                        $"inventoryFacts: {GetInventoryFactDiagnostics()}",
+                        $"normalOrderFacts: {(_repository == null ? "unavailable" : RuntimeNormalOrderSnapshotService.GetFactDiagnostics(_repository).ToString())}",
+                        $"rareOrderFacts: {(_repository == null ? "unavailable" : NightBusinessReflectionProvider.GetFactDiagnostics(_repository).ToString())}",
                         "scope: Mod main-thread stages only; nested stages must not be summed; not game FPS"));
             }
             // 与阶段窗口独立使用 Stopwatch 时基；保留八条最慢入口间隔及前一帧数据，
@@ -2329,7 +2443,7 @@ internal sealed partial class StewardOverlayController
     /// 普客 HUD 订单可能早于稀客经营上下文稳定出现，因此这里只以夜间经营场景为读取门禁。
     /// 订单是否可执行仍由 <see cref="RuntimeNormalOrderSnapshotService"/> 合并 live 订单和捕获控制器后判断。
     /// </remarks>
-    private NormalBusinessContext? RefreshNormalBusinessContext(bool force)
+    private NormalBusinessContext? RefreshNormalBusinessContext(bool force, bool reconcileFacts = true)
     {
         if (!CanReadNormalBusinessSnapshot())
         {
@@ -2343,7 +2457,8 @@ internal sealed partial class StewardOverlayController
 
         if (!force
             && _normalBusinessContext != null
-            && Time.realtimeSinceStartup < _nextNormalBusinessRefreshAt)
+            && Time.realtimeSinceStartup < _nextNormalBusinessRefreshAt
+            && (!_normalBusinessContext.OrdersReadComplete || !IsOrderFactReconciliationDue(normal: true)))
         {
             return _normalBusinessContext;
         }
@@ -2353,7 +2468,9 @@ internal sealed partial class StewardOverlayController
         try
         {
             var service = new RuntimeNormalOrderSnapshotService(repository);
-            _normalBusinessContext = Measure("business.normal.total", service.Load);
+            var fullOrderFacts = reconcileFacts || IsOrderFactReconciliationDue(normal: true);
+            _normalBusinessContext = Measure("business.normal.total", () => service.Load(fullOrderFacts));
+            CompleteOrderFactReconciliation(normal: true, fullOrderFacts, _normalBusinessContext.OrdersReadComplete);
             _normalContextReadRevision++;
             RecordOrderArrivals(_normalBusinessContext);
             RecordPerformanceEntries("business.normal.", service.PerformanceMs);
@@ -3263,6 +3380,13 @@ internal sealed partial class StewardOverlayController
             return false;
         }
 
+        if (AreInventoryFactsPending())
+        {
+            reasonCode = InventoryFactsPendingReason;
+            reason = "库存发生变化，等待当前代次的真实数量核对；尚未执行游戏操作。";
+            return false;
+        }
+
         return true;
     }
 
@@ -3305,7 +3429,7 @@ internal sealed partial class StewardOverlayController
         result.Automation.Stage = "runtime";
         result.Automation.ReasonCode = string.IsNullOrWhiteSpace(reasonCode) ? "runtime-unavailable" : reasonCode;
         result.Automation.RetryAfterMs = automationGateInterrupted || lifecycleUnavailable ? 0 : 1000;
-        if (reasonCode == RuntimeCommittedActionRefresh.PendingReason)
+        if (reasonCode is RuntimeCommittedActionRefresh.PendingReason or InventoryFactsPendingReason)
         {
             // 专用事实等待不算动作失败或开锅成功，不清除已送酒状态，也不重放旧命令。
             result.Automation.Outcome = "waiting";
@@ -3414,7 +3538,7 @@ internal sealed partial class StewardOverlayController
         try
         {
             using (RuntimePerformanceDiagnostics.MeasureStage("action.refresh.inventory"))
-                inventoryRead = TryRefreshRuntimeState(manual: false);
+                inventoryRead = TryRefreshRuntimeState(manual: false, reconcileInventory: false);
             if (!inventoryRead || !IsNightBusinessSessionCurrent(batch.Generation)) return;
             if (batch.Normal)
             {
@@ -3450,8 +3574,11 @@ internal sealed partial class StewardOverlayController
         var timestamp = Stopwatch.GetTimestamp();
         var generation = RuntimeNightBusinessLifecycle.Generation;
         foreach (var order in context.Orders)
+        {
             _frameStallDiagnostics.ObserveOrder(timestamp, generation, normal: false,
                 order.OrderLifecycleSequence, order.TraceId);
+            _firstOrderFrames?.Observe(generation, order.OrderLifecycleSequence, false, order.TraceId);
+        }
     }
 
     private void RecordOrderArrivals(NormalBusinessContext context)
@@ -3460,8 +3587,11 @@ internal sealed partial class StewardOverlayController
         var timestamp = Stopwatch.GetTimestamp();
         var generation = RuntimeNightBusinessLifecycle.Generation;
         foreach (var order in context.Orders)
+        {
             _frameStallDiagnostics.ObserveOrder(timestamp, generation, normal: true,
                 order.OrderLifecycleSequence, order.TraceId);
+            _firstOrderFrames?.Observe(generation, order.OrderLifecycleSequence, true, order.TraceId);
+        }
     }
 
     /// <summary>
@@ -3871,6 +4001,7 @@ internal sealed partial class StewardOverlayController
 
     private void ResetNightBusinessRefreshCache()
     {
+        _nextRareFactsReconcileAt = 0f;
         _businessContextSpecialOrderVersion = long.MinValue;
         _businessContextSceneName = "";
         _nextStableBusinessContextRescanAt = 0f;
@@ -3878,6 +4009,7 @@ internal sealed partial class StewardOverlayController
 
     private void ResetNormalBusinessRefreshCache()
     {
+        _nextNormalFactsReconcileAt = 0f;
         _normalBusinessContextCaptureVersion = long.MinValue;
     }
 

@@ -11,7 +11,9 @@ param(
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Configuration = 'Release',
     [string]$CompanionDirectory,
     [string]$WorkerDirectory,
-    [string]$UpdaterPath
+    [string]$UpdaterPath,
+    [string]$ReadyToRunDirectory,
+    [string]$ReferenceDir = $env:MYSTIA_REFERENCE_DIR
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -25,6 +27,8 @@ $package = Join-Path $stage $packageName
 $manifestTool = Join-Path $repository 'scripts/package-manifest.mjs'
 $portableTool = Join-Path $repository 'scripts/portable-client-package.mjs'
 . (Join-Path $PSScriptRoot 'windows-package-pair.ps1')
+if (-not $ReferenceDir) { $ReferenceDir = Join-Path $modRoot 'References' }
+if (-not $ReadyToRunDirectory) { $ReadyToRunDirectory = Join-Path $modRoot "bin/$Configuration/ready-to-run" }
 if (-not $CompanionDirectory) { $CompanionDirectory = Join-Path $repository 'apps/companion-flutter/build/windows/x64/runner/Release' }
 if (-not $WorkerDirectory) { $WorkerDirectory = Join-Path $repository "apps/companion-worker/bin/$Configuration/publish/win-x64" }
 if (-not $UpdaterPath) {
@@ -75,6 +79,12 @@ $pending = @(Get-ChildItem -LiteralPath $modRoot -Force | Where-Object Name -Mat
 if ($pending.Count) { throw "存在未收尾打包事务，需先审查：$($pending.FullName -join '；')" }
 Assert-RealTree $CompanionDirectory
 Assert-RealTree $WorkerDirectory
+# 独立重打包同样必须重新验证输入IL、锁定引用、编译工具、源码身份和R2R输出；
+# 缺少证明或输出过期时直接失败，不静默降级为原IL，也不将证明/参考DLL混入交付包。
+Assert-RealTree $ReadyToRunDirectory
+$readyToRunVerification = & (Join-Path $PSScriptRoot 'compile-mod-ready-to-run.ps1') `
+    -InputDirectory (Join-Path $modRoot "bin/$Configuration") -OutputDirectory $ReadyToRunDirectory `
+    -ReferenceDir $ReferenceDir -VerifyOnly
 # 在创建事务前验证整个计算进程运行闭包，拒绝依赖开发机dotnet的产物。
 # 共享库的最终字节以Mod构建为准，在本次staging内统一后再做严格同版检查，不改原publish输入。
 & node (Join-Path $repository 'scripts/worker-runtime.mjs') verify $WorkerDirectory | Out-Null
@@ -96,10 +106,25 @@ try {
     [void][IO.Directory]::CreateDirectory($package)
     foreach ($name in @('MystiaStewardCompanion.BepInEx.dll','MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) {
         # 只交付明确的四个业务组件，禁止误打包 BepInEx/Unity 编译参考 DLL。
-        $source = Join-Path $modRoot "bin/$Configuration/$name"
+        $source = if ($name -eq 'MystiaStewardCompanion.BepInEx.dll') {
+            Join-Path $ReadyToRunDirectory $name
+        } else { Join-Path $modRoot "bin/$Configuration/$name" }
         $item = Get-Item -LiteralPath $source -Force
         if ($item.Length -le 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "业务 DLL 无效：$source" }
         Copy-Item -LiteralPath $source -Destination (Join-Path $package $name)
+        if ($name -eq 'MystiaStewardCompanion.BepInEx.dll' -and
+            (Get-FileHash -LiteralPath (Join-Path $package $name)).Hash -ine $readyToRunVerification.CandidateSha256) {
+            throw '复制后的Mod与刚完成语义/身份校验的ReadyToRun产物不一致。'
+        }
+        if ($name -ne 'MystiaStewardCompanion.BepInEx.dll') {
+            # 三个共享IL也必须绑定刚验证过的输入摘要；即使并行构建恰在复制前改写bin，
+            # 也不能把新共享库配旧R2R后仅凭两侧互相相等便放行。
+            $inputProof = @($readyToRunVerification.InputFiles | Where-Object { $_.name -ceq $name })
+            if ($inputProof.Count -ne 1 -or
+                (Get-FileHash -LiteralPath (Join-Path $package $name)).Hash -ine $inputProof[0].sha256) {
+                throw "复制后的共享IL与ReadyToRun输入证明不一致：$name"
+            }
+        }
     }
     Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $package 'mystia-steward-companion-updater.exe')
     Copy-Item -LiteralPath $CompanionDirectory -Destination (Join-Path $package 'companion') -Recurse

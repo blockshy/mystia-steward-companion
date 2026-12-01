@@ -36,6 +36,9 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private readonly Action<string>? _failure;
     private readonly RuntimeGameFocusImageCache _images;
     private readonly List<CardVisual> _cards = new();
+    // _cards 仅拥有至多64张自有卡片；顺序映射单独保存，避免插入/删除订单时把后续
+    // 相同身份的卡片误当成新订单重做文本测量与标签布局。空槽尚未获预算，绝不提前建Unity节点。
+    private readonly List<CardVisual?> _orderedCards = new();
     private readonly List<ImageVisual> _borders = new();
     // 仅缓存本渲染器独占组件最后成功写入的纯值。采用CLR引用相等，避免Unity重载相等运算
     // 解引用原生对象；随整棵自有视图销毁清空，不把旧场景对象或失败写入当作有效状态。
@@ -48,6 +51,32 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     internal string PresentationDiagnostics => $"scope=overlay-lifetime; completed={_completedContent}; totalFrames={_readyTotalFrames}; maxFrames={_readyMaximumFrames}; cancelled={_cancelledContent}; unit=Update-ticks; ready=visible-content-with-image-placeholders";
     private GameFocusOverlaySettings _settings = new();
     private GameFocusOverlayFrame _frame = GameFocusOverlayFrame.Hidden;
+    private long _firstRowsGeneration;
+    private long _deferredRowsGeneration;
+
+    /// <summary>
+    /// 同一营业代次仅在首次从空面板添加订单时，让出刚发布快照的这一帧。只保存代次，
+    /// 下次 Update 重新取得现场快照、方案和权限；换单、清空及已有卡片的撤销仍即时执行。
+    /// </summary>
+    internal bool DeferFirstRows(long generation, bool publishedThisUpdate, bool hasIncomingRows)
+    {
+        if (!hasIncomingRows || generation <= 0 || generation == _firstRowsGeneration) return false;
+        _firstRowsGeneration = generation;
+        if (!publishedThisUpdate || _frame.Rows.Count != 0 || _frame.Visible && _frame.Generation != generation) return false;
+        _deferredRowsGeneration = generation;
+        return true;
+    }
+
+    /// <summary>只为刚让帧的首次投影检查一次视觉软预算，持续来单不能反复推迟布局。</summary>
+    internal bool TakeDeferredProjection(long generation)
+    {
+        var matches = generation > 0 && generation == _deferredRowsGeneration;
+        _deferredRowsGeneration = 0;
+        return matches;
+    }
+
+    /// <summary>仅对实际待创建、布局、样式工作细分 Tick 开销；稳定显示不增加逐帧子计时。</summary>
+    internal bool HasPendingPresentation => ShouldShow && (_layoutDirty || _styleDirty || _root is null);
     private GameFocusOverlayRect _rect;
     private GameObject? _root;
     private ImageVisual? _panel;
@@ -80,24 +109,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         var contentChanged = !SameFrame(_frame, frame);
         if (contentChanged)
         {
-            var identities = new HashSet<string>(StringComparer.Ordinal);
-            for (var index = 0; index < Math.Min(64, frame.Rows.Count); index++)
-            {
-                var row = frame.Rows[index]; identities.Add(row.Identity);
-                if (_frame.Generation != frame.Generation || index >= _frame.Rows.Count
-                    || !SameRow(_frame.Rows[index], row)) _rowObservedTicks[row.Identity] = _renderTicks + 1;
-            }
-            foreach (var key in _rowObservedTicks.Keys.Where(key => !identities.Contains(key)).ToArray()) _rowObservedTicks.Remove(key);
-            // 分帧只允许延后新内容的创建，不能继续显示上一身份/上一方案。失效卡片在发布
-            // 当帧立即隐藏；没有变化的卡片继续显示并复用布局，避免整块面板闪烁。
-            for (var index = 0; index < _cards.Count; index++)
-                if (_frame.Generation != frame.Generation || index >= frame.Rows.Count
-                    || !SameRow(_cards[index].Row, frame.Rows[index]))
-                {
-                    var card = _cards[index]; SetVisible(card.Background.Root, false);
-                    if (card.Steps != null || card.ReadyToCount) _cancelledContent++;
-                    card.Steps?.Dispose(); card.Steps = null; card.ReadyToCount = false;
-                }
+            ReconcileCardIdentities(frame);
         }
         _layoutDirty |= next != _settings || contentChanged;
         _styleDirty |= next != _settings || contentChanged;
@@ -119,6 +131,53 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
     private bool ShouldShow => _settings.Enabled && _frame.Visible && _frame.Generation > 0;
     private float Scale => _settings.FontSize / 16f;
     private bool Dark => _settings.Theme == "dark";
+
+    /// <summary>
+    /// 先保留全部唯一、同代的精确身份，再把未占用的自有卡片分给新行；不能先从池中
+    /// 随便取一张而抢走稍后才出现的旧身份。歧义身份不享受快捷复用，仍按普通重绑路径处理。
+    /// 这里仅移动托管引用和撤回旧显示，真正创建节点仍服从LayoutVisuals的公平预算。
+    /// </summary>
+    private void ReconcileCardIdentities(GameFocusOverlayFrame frame)
+    {
+        var count = Math.Min(64, frame.Rows.Count);
+        var rows = frame.Rows.Take(count).ToArray();
+        var uniqueRows = rows.GroupBy(row => row.Identity, StringComparer.Ordinal)
+            .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal);
+        var existing = _cards.Where(card => card.Row != null)
+            .GroupBy(card => card.Row!.Identity, StringComparer.Ordinal).Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal);
+        var assigned = new HashSet<CardVisual>();
+        _orderedCards.Clear();
+        for (var index = 0; index < count; index++)
+        {
+            var row = rows[index];
+            CardVisual? card = null;
+            if (_frame.Generation == frame.Generation && uniqueRows.ContainsKey(row.Identity)
+                && existing.TryGetValue(row.Identity, out var matched))
+            { card = matched; assigned.Add(card); }
+            _orderedCards.Add(card);
+            if (card == null || !SameRow(card.Row, row)) _rowObservedTicks[row.Identity] = _renderTicks + 1;
+        }
+        for (var index = 0; index < count; index++)
+        {
+            if (_orderedCards[index] != null) continue;
+            var spare = _cards.FirstOrDefault(card => !assigned.Contains(card));
+            if (spare != null) { assigned.Add(spare); _orderedCards[index] = spare; }
+        }
+        var currentRows = new Dictionary<CardVisual, GameFocusOverlayRow>();
+        for (var index = 0; index < count; index++)
+            if (_orderedCards[index] is { } card) currentRows.Add(card, rows[index]);
+        foreach (var card in _cards)
+        {
+            if (_frame.Generation == frame.Generation && currentRows.TryGetValue(card, out var row)
+                && SameRow(card.Row, row)) continue;
+            SetVisible(card.Background.Root, false);
+            if (card.Steps != null || card.ReadyToCount) _cancelledContent++;
+            card.Steps?.Dispose(); card.Steps = null; card.ReadyToCount = false;
+        }
+        var identities = rows.Select(row => row.Identity).ToHashSet(StringComparer.Ordinal);
+        foreach (var key in _rowObservedTicks.Keys.Where(key => !identities.Contains(key)).ToArray()) _rowObservedTicks.Remove(key);
+    }
 
     /// <summary>
     /// 仅由真实准备场景就绪后的Unity Update调用。不开面板、不读订单；禁用时不准备资源。
@@ -302,6 +361,9 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         SetRect(_panel.Rect, (float)_rect.X, (float)_rect.Y, (float)_rect.Width, (float)_rect.Height);
         SetRect(_viewport, inset, inset, width, height);
         var count = Math.Min(64, _frame.Rows.Count);
+        // 资源失败后的重建可能没有新的Apply；映射与自有节点一起被清空，恢复时以当前
+        // 不可变帧重新建立空槽，不能要求上游伪造一次内容变化才能恢复显示。
+        if (_orderedCards.Count != count) ReconcileCardIdentities(_frame);
         if (_emptyState != null)
         {
             // 空态与卡片共用固定正文视口，订单进出不改变外壳、边框、透明度或图标缓存代次。
@@ -314,19 +376,22 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         for (var index = 0; index < count; index++)
         {
             var row = _frame.Rows[index];
-            var needsLayout = index >= _cards.Count || _cards[index].Steps != null || _cards[index].LayoutWidth != width
-                || _cards[index].LayoutFontSize != _settings.FontSize || !SameRow(_cards[index].Row, row);
+            var existing = _orderedCards[index];
+            var needsLayout = existing == null || existing.Steps != null || existing.LayoutWidth != width
+                || existing.LayoutFontSize != _settings.FontSize || !SameRow(existing.Row, row);
             if (needsLayout)
             {
                 // 每个步骤只创建/测量一个自有组件组；未完成的整张卡片始终隐藏。
                 // 迭代器只持有不可变展示数据和Mod自有节点，不持有原生订单/场景wrapper。
-                if (index >= _cards.Count)
+                if (existing == null)
                 {
                     if (!RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus)) break;
                     using (RuntimePerformanceDiagnostics.MeasureStage("ui.focus.cardCreate"))
-                        _cards.Add(CreateCard());
+                    {
+                        existing = CreateCard(); _cards.Add(existing); _orderedCards[index] = existing;
+                    }
                 }
-                var pending = _cards[index];
+                var pending = existing;
                 SetVisible(pending.Background.Root, false);
                 if (pending.Steps == null || !SameRow(pending.Row, row)
                     || pending.PendingWidth != width || pending.PendingFontSize != _settings.FontSize)
@@ -357,7 +422,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
                 }
                 if (pending.Steps != null) break;
             }
-            var card = _cards[index];
+            var card = _orderedCards[index]!;
             SetVisible(card.Background.Root, true);
             card.Y = y;
             y += card.Height + 8 * Scale;
@@ -365,10 +430,16 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         }
         // 尚未构建的后续行没有可靠高度，暂不显示，避免借用旧行布局造成内容重叠。
         // 下一帧重新检查最新frame；被移除的身份不会从旧待办中重新出现。
-        for (var index = completed; index < _cards.Count; index++) SetVisible(_cards[index].Background.Root, false);
+        var visibleCards = new HashSet<CardVisual>();
+        for (var index = 0; index < completed; index++) visibleCards.Add(_orderedCards[index]!);
+        foreach (var card in _cards)
+            if (!visibleCards.Contains(card)) SetVisible(card.Background.Root, false);
         var offset = Math.Max(0, y - 8 * Scale - height) * _settings.ScrollPercent / 100f;
         for (var index = 0; index < completed; index++)
-            SetRect(_cards[index].Background.Rect, 0, _cards[index].Y - offset, width, _cards[index].Height);
+        {
+            var card = _orderedCards[index]!;
+            SetRect(card.Background.Rect, 0, card.Y - offset, width, card.Height);
+        }
         var border = _settings.BorderWidth;
         SetRect(_borders[0].Rect, 0, 0, (float)_rect.Width, border);
         SetRect(_borders[1].Rect, 0, (float)_rect.Height - border, (float)_rect.Width, border);
@@ -746,7 +817,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         _writtenRects.Clear(); _writtenColors.Clear();
         foreach (var key in _rowObservedTicks.Keys.ToArray()) _rowObservedTicks[key] = _renderTicks;
         _root = null; _panel = null; _viewport = null; _emptyState = null;
-        _cards.Clear(); _borders.Clear();
+        _cards.Clear(); _orderedCards.Clear(); _borders.Clear();
         if (!releaseResources) return;
         if (_font is UnityEngine.Object font && font != null) UnityEngine.Object.Destroy(font);
         if (_shape != null) UnityEngine.Object.Destroy(_shape);
@@ -754,7 +825,7 @@ internal sealed class RuntimeGameFocusOverlay : IDisposable
         if (_outline != null) UnityEngine.Object.Destroy(_outline);
         if (_outlineTexture != null) UnityEngine.Object.Destroy(_outlineTexture);
         _root = null; _panel = null; _viewport = null; _emptyState = null; _font = null; _shape = null; _shapeTexture = null; _outline = null; _outlineTexture = null;
-        _cards.Clear(); _borders.Clear();
+        _cards.Clear(); _orderedCards.Clear(); _borders.Clear();
         _initializationStep = 0;
     }
     public void Dispose() { if (_disposed) return; _disposed = true; DestroyVisuals(); _images.Dispose(); }

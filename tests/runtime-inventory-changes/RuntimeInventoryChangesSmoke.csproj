@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <!-- 正式观察器与纯值日志本身参与测试；替身仅限Harmony、IL2CPP类型及生命周期边界。 -->
+  <ItemGroup>
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeInventoryChangeJournal.cs" Link="RuntimeInventoryChangeJournal.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeInventoryChangeObserver.cs" Link="RuntimeInventoryChangeObserver.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeInventoryFactMirror.cs" Link="RuntimeInventoryFactMirror.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/IFrozenPerformanceReport.cs" Link="IFrozenPerformanceReport.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeHookPerformanceDiagnostics.cs" Link="RuntimeHookPerformanceDiagnostics.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimePerformanceDiagnostics.cs" Link="RuntimePerformanceDiagnostics.cs" />
+  </ItemGroup>
+</Project>

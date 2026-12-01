@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><CheckEolTargetFramework>false</CheckEolTargetFramework></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../mods/bepinex/src/Save/RuntimeManagedCodePreparation.cs" Link="RuntimeManagedCodePreparation.cs" />
+    <Compile Include="../../../mods/bepinex/src/Save/RuntimeManagedCodePreparation.PureDomain.cs" Link="RuntimeManagedCodePreparation.PureDomain.cs" />
+    <ProjectReference Include="../fixture/InitializerFixture.csproj" />
+  </ItemGroup>
+</Project>

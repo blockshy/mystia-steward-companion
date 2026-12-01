@@ -98,13 +98,62 @@ var nativePixelWrites = originalTexture.PixelWrites; var nativeUploads = origina
 var firstReadback = Texture2D.ReadPixelsCalls;
 RuntimeCookerHighlightService.Resume("test");
 
+// 一次完整表面读取同时提供同栈纯身份，不再立即重复原生图块/矩阵调用；独立轻检仍读当前事实。
+var mapBeforeSurface = tiles.interactable.TransformReads;
+var tileBeforeSurface = tiles.SurfaceReads;
+var diagnosticBeforeSurface = tiles.interactable.gameObject.SortingDiagnosticReads + layout.SortingDiagnosticReads;
+var metadataSurface = RuntimeCookerBackgroundSurface.Read(entry.GridPosition, source);
+Check(tiles.SurfaceReads == tileBeforeSurface + 1 && tiles.interactable.TransformReads == mapBeforeSurface + 1,
+    "完整surface重复读取图块或矩阵");
+Check(tiles.interactable.gameObject.SortingDiagnosticReads + layout.SortingDiagnosticReads == diagnosticBeforeSurface,
+    "未完成的surface读取夹带排序诊断组件查询");
+Check(metadataSurface.Identity == RuntimeCookerBackgroundSurface.ReadIdentity(entry.GridPosition),
+    "完整surface给出的纯身份与独立轻检不一致");
+var identityBeforeMatrixChange = metadataSurface.Identity;
+tiles.interactable.CellTransform = Matrix4x4.Translate(new Vector3(.03f, 0, 0));
+Check(RuntimeCookerBackgroundSurface.ReadIdentity(entry.GridPosition) != identityBeforeMatrixChange,
+    "身份轻检错误复用上次完整读取的跨帧矩阵");
+tiles.interactable.CellTransform = Matrix4x4.identity;
+var resolvedAfterColdSurface = RuntimeCookerBackgroundSurface.MetadataResolutionCount;
+RuntimeCookerBackgroundSurface.Read(entry.GridPosition, source);
+Check(RuntimeCookerBackgroundSurface.MetadataResolutionCount == resolvedAfterColdSurface,
+    "同Type/精确签名的热读取仍重复解析MethodInfo或封闭泛型");
+var firstSurfaceCalls = cluster.SurfaceReads;
+var firstTileCalls = tiles.SurfaceReads;
+var firstMatrixCalls = tiles.interactable.TransformReads;
+var firstDiagnosticCalls = tiles.interactable.gameObject.SortingDiagnosticReads + layout.SortingDiagnosticReads;
+var stageOwner = new object();
+var firstStageCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+RuntimePerformanceDiagnostics.BindStageRecorder(stageOwner, (key, elapsed) =>
+    firstStageCounts[key] = firstStageCounts.TryGetValue(key, out var count) ? count + 1 : 1);
+
 // 原图为切角轮廓，测试完整三角形面积/UV插值，而不是拿矩形bounds冒充原背景轮廓。
 // 左右每一色都应延伸到最下桌沿，避免顶部横条被锅体挡住后消失。
 for (var count = 1; count <= 8; count++)
 {
     Refresh(count, count);
+    if (count == 1)
+    {
+        RuntimePerformanceDiagnostics.ClearStageRecorder(stageOwner);
+        Check(cluster.SurfaceReads - firstSurfaceCalls == 3 && tiles.SurfaceReads - firstTileCalls == 6
+            && tiles.interactable.TransformReads - firstMatrixCalls == 6,
+            "冷构造应保留初始/形状准备/提交三次完整表面，以及三个轻检；不能每个隐藏步骤重复遍历模板");
+        Check(tiles.interactable.gameObject.SortingDiagnosticReads + layout.SortingDiagnosticReads - firstDiagnosticCalls == 2,
+            "冷构造中间步骤重复读取排序诊断，或完成时遗漏map/group诊断");
+        Check(firstStageCounts["ui.cooker.scan"] == 1 && firstStageCounts["ui.cooker.directory"] == 1
+            && firstStageCounts["ui.cooker.prepareGrid"] == 1 && firstStageCounts["ui.cooker.prepareIdentity"] == 1
+            && firstStageCounts["ui.cooker.surface"] == 3 && firstStageCounts["ui.cooker.geometryRead"] == 2
+            && firstStageCounts["ui.cooker.preparedSource"] == 2
+            && firstStageCounts["ui.cooker.geometryMask"] == 1 && firstStageCounts["ui.cooker.geometryBuild"] == 1
+            && firstStageCounts["ui.cooker.geometryUpload"] == 1 && firstStageCounts["ui.cooker.sortingDiagnostics"] == 1,
+            "helper拆分重复/遗漏固定scope，或混合了原子步骤");
+        foreach (var child in new[] { "anchor", "source", "placement", "template", "compose" })
+            Check(firstStageCounts["ui.cooker.surface." + child] == 3, "完整表面子scope遗漏或计数错误：" + child);
+        Console.WriteLine("COOKER-SOURCE-COUNTS coldSteps=8; fullSurfaceReads=3; shapeReads=2; tileReads=6; matrixReads=6; diagnosticComponents=2; finalFullValidation=true");
+    }
     Check(Roots().Length == 1, "未创建精确背景：" + RuntimeCookerHighlightService.Status);
     Check(Colors() == count, "多目标背景没有同时包含全部颜色");
+    GeometryCapture.Add("colors-" + count, Roots());
     var mesh = Mesh();
     Check(Enumerable.Range(0, mesh.colors32.Length).Select(index => mesh.colors32[index]).Distinct().Count() == count + 1,
         "原背景未包含唯一的两侧分隔色，或添加了额外颜色");
@@ -239,9 +288,15 @@ PublishChronology(100, firstOrders);
 AssertDisplayOrder(chronologicalColors, "初始四色未按订单先后显示");
 var chronologyRoot = Roots().Single(); var chronologyCreated = UObject.Created; var chronologyReads = Texture2D.ReadPixelsCalls;
 var beforeChronologyUploads = Mesh().Uploads;
+var beforeChronologyColors = Mesh().ColorUploads;
+var beforeChronologyVertices = Mesh().vertices;
+var beforeChronologyUv = Mesh().uv;
+var beforeChronologyIndices = Mesh().triangles;
 var reusedOrders = new[] { firstOrders[3], ChronologicalTarget(0, 5, chronologicalColors[0]), firstOrders[1], firstOrders[2] };
 PublishChronology(101, reusedOrders);
-Check(Mesh().Uploads == beforeChronologyUploads + 1, "订单先后变化但槽位颜色不变时未重新上传厨具网格");
+Check(Mesh().Uploads == beforeChronologyUploads && Mesh().ColorUploads == beforeChronologyColors + 1
+    && ReferenceEquals(Mesh().vertices, beforeChronologyVertices) && ReferenceEquals(Mesh().uv, beforeChronologyUv)
+    && ReferenceEquals(Mesh().triangles, beforeChronologyIndices), "颜色先后变化应只上传颜色，不重建顶点/UV/索引");
 var expectedAfterReuse = new[] { chronologicalColors[1], chronologicalColors[2], chronologicalColors[3], chronologicalColors[0] };
 AssertDisplayOrder(expectedAfterReuse, "厨具新蓝单没有排到黄红绿之后");
 Check(ReferenceEquals(chronologyRoot, Roots().Single()) && UObject.Created == chronologyCreated
@@ -268,6 +323,65 @@ PublishChronology(105, ChronologicalTarget(0, 1, chronologicalColors[0]), Chrono
 AssertDisplayOrder(new[] { chronologicalColors[0], chronologicalColors[1] }, "厨具同色合并未采用最早有效声明");
 PublishChronology(106, ChronologicalTarget(1, 2, chronologicalColors[1]), ChronologicalTarget(4, 5, chronologicalColors[0]));
 AssertDisplayOrder(new[] { chronologicalColors[1], chronologicalColors[0] }, "较早同色单退出后厨具仍沿用其位置");
+
+// 调色路径不能把“与分隔边相同的用户颜色”误判成边缘。用完整冷构造作独立输出参照，
+// 比较全部顶点/UV/索引/颜色，并另外断言快速路径没有Clear/顶点/UV/索引上传或GPU读回。
+var edgeLike = new RuntimeTargetHighlightColor(45, 32, 30);
+var colorReferenceOrders = new[] { ChronologicalTarget(0, 80, edgeLike), ChronologicalTarget(1, 81, chronologicalColors[0]),
+    ChronologicalTarget(2, 82, chronologicalColors[1]), ChronologicalTarget(3, 83, chronologicalColors[2]) };
+PublishChronology(107, firstOrders);
+var fastMesh = Mesh(); var fastUploads = fastMesh.Uploads; var fastColorUploads = fastMesh.ColorUploads;
+var fastVertices = fastMesh.vertices; var fastUv = fastMesh.uv; var fastIndices = fastMesh.triangles;
+var fastReadbacks = Texture2D.ReadPixelsCalls; var fastTemplateReads = cluster.SurfaceReads;
+PublishChronology(108, colorReferenceOrders);
+Check(fastMesh.Uploads == fastUploads && fastMesh.ColorUploads == fastColorUploads + 1
+    && ReferenceEquals(fastVertices, fastMesh.vertices) && ReferenceEquals(fastUv, fastMesh.uv)
+    && ReferenceEquals(fastIndices, fastMesh.triangles) && Texture2D.ReadPixelsCalls == fastReadbacks
+    && cluster.SurfaceReads == fastTemplateReads + 1, "同色数调色仍触发完整构图/纹理读回或多次模板读取");
+var fastRoot = Roots().Single();
+var freshColors = new RuntimeUiTargetSetSnapshot(108, 1, colorReferenceOrders);
+var freshBlocks = RuntimeCookerColorBlocks.Create(source.transform);
+var freshRoot = Roots().Single(value => !ReferenceEquals(value, fastRoot));
+var freshSurface = RuntimeCookerBackgroundSurface.Read(entry.GridPosition, source);
+Check(freshBlocks.Apply(freshColors.GetCookerClaims(1), freshColors.Palette, freshSurface), "参照冷构造未完成");
+var freshMesh = freshRoot.Components.OfType<MeshFilter>().Single().sharedMesh;
+Check(fastMesh.vertices.Length == freshMesh.vertices.Length && fastMesh.triangles.Length == freshMesh.triangles.Length,
+    "快速调色和冷构造输出长度不一致");
+for (var index = 0; index < fastMesh.vertices.Length; index++)
+    Check(fastMesh.vertices[index] == freshMesh.vertices[index] && fastMesh.uv[index] == freshMesh.uv[index]
+        && fastMesh.colors32[index] == freshMesh.colors32[index] && fastMesh.triangles[index] == freshMesh.triangles[index],
+        "快速调色改变完整几何/UV/索引，或误改固定分隔色");
+Check(SampleBackground(-.49f, 0, fastRoot) == SampleBackground(-.49f, 0, freshRoot)
+    && SampleBackground(-.35f, -.3f, fastRoot) == SampleBackground(-.35f, -.3f, freshRoot)
+    && SampleBackground(.13f, .13f, fastRoot) == default, "快速调色改变分隔边、同色订单区或透明孔洞");
+freshBlocks.Dispose();
+
+// 同经营短暂空单隐藏并保留已经完成的自有视觉。稳定空单不继续扫描游戏、不重新创建资源；
+// 再次来单仍完整重读表面和shape，来源未变才允许原位恢复，不把缓存身份当显示许可。
+var idleCreated = UObject.Created; var idleDestroyed = UObject.Objects.Count(value => value.Destroyed);
+var idleTemplates = cluster.SurfaceReads; var idleTiles = tiles.SurfaceReads; var idleReadbacks = Texture2D.ReadPixelsCalls;
+var idleRoot = Roots().Single(); var idleMesh = Mesh(); var idleUploads = idleMesh.Uploads; var idleColors = idleMesh.ColorUploads;
+Refresh(109, 0);
+Check(ReferenceEquals(Roots().Single(), idleRoot) && !idleRoot.activeSelf, "空单没有保留隐藏的自有视觉");
+var idleAllocationStart = GC.GetAllocatedBytesForCurrentThread();
+for (var tick = 0; tick < 10000; tick++) RuntimeCookerHighlightService.Tick();
+var idleAllocation = GC.GetAllocatedBytesForCurrentThread() - idleAllocationStart;
+Check(idleAllocation == 0 && cluster.SurfaceReads == idleTemplates && tiles.SurfaceReads == idleTiles
+    && UObject.Created == idleCreated && UObject.Objects.Count(value => value.Destroyed) == idleDestroyed, "稳定空单仍有读取、分配、创建或销毁");
+PublishChronology(110, colorReferenceOrders);
+Check(ReferenceEquals(Roots().Single(), idleRoot) && idleRoot.activeSelf && idleMesh.Uploads == idleUploads
+    && idleMesh.ColorUploads == idleColors && Texture2D.ReadPixelsCalls == idleReadbacks
+    && UObject.Created == idleCreated && cluster.SurfaceReads == idleTemplates + 2,
+    "相同来源再来单没有只做完整复核，重复创建、上传或读回");
+Refresh(111, 0);
+var idleOldVertex = originalSprite.vertices[0];
+originalSprite.vertices[0] = new Vector2(idleOldVertex.x + .012f, idleOldVertex.y);
+PublishChronology(112, colorReferenceOrders);
+Check(ReferenceEquals(Roots().Single(), idleRoot) && idleRoot.activeSelf && idleMesh.Uploads == idleUploads + 1,
+    "空单期间同Sprite形变被错误当作纯身份命中，或未恢复完整当前几何");
+originalSprite.vertices[0] = idleOldVertex;
+PublishChronology(113, colorReferenceOrders);
+Console.WriteLine($"COOKER-EVENT-REUSE colorOnlyGeometryUploads=0; colorOnlyColorUploads=1; coldFullSurface=3; idleResumeFullSurface=2; idleTicks=10000; idleAllocated={idleAllocation}; sourceMutationValidated=true");
 
 // 原模板可有父层；实际世界矩阵和tile平移应生效，不能照搬一个猜测的格宽或居中PPU。
 var parent = new GameObject("SelectionParent"); templateRoot.transform.SetParent(parent.transform, false);
@@ -300,9 +414,9 @@ RuntimeCookerHighlightService.UpdateTargets(Targets(170, 1)); RuntimeCookerHighl
 Check(cluster.SurfaceReads == surfaceReadsBeforeBudget, "预算耗尽时仍枚举了昂贵厨具模板表面");
 Check(Roots().All(value => !value.activeSelf), "重建被分帧时仍绘制旧颜色");
 RuntimeCookerHighlightService.UpdateTargets(new RuntimeUiTargetSetSnapshot(171, 1, Array.Empty<RuntimeUiTargetSnapshot>()));
-RuntimeCookerHighlightService.Tick(); Check(Roots().Length == 0, "预算耗尽阻止了旧厨具视觉立即撤回");
+RuntimeCookerHighlightService.Tick(); Check(Roots().All(value => !value.activeSelf), "预算耗尽阻止了旧厨具视觉立即撤回");
 RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
-Check(Roots().Length == 0, "被撤回目标从上一帧待办恢复");
+Check(Roots().All(value => !value.activeSelf), "被撤回目标从上一帧待办恢复");
 RuntimeVisualWorkBudget.Reset(); Refresh(172);
 RuntimeCookerHighlightService.BeginTopologyMutation("first"); RuntimeCookerHighlightService.BeginTopologyMutation("nested");
 Check(Owned().Length == 0, "拓扑变更未立即释放自有背景");
@@ -352,6 +466,180 @@ Check(ReferenceEquals(groupedRoot, Roots().Single()) && groupedMesh.Uploads == g
     "原生排序组变化导致背景对象或网格被反复重建");
 Check(RuntimeCookerHighlightService.Status.Contains($"/group:{group.Pointer:x}:{group.sortingLayerID}:{group.sortingOrder}", StringComparison.Ordinal),
     "诊断没有记录精确父排序组身份及当前排序");
+GeometryCapture.Add("dynamic-sorting", Roots());
+// 排序诊断推迟后仍是原生组件边界；若此处同步撤销目标，已完成的旧画面必须同帧收回。
+tiles.interactable.gameObject.BeforeDiagnosticRead = () =>
+{
+    tiles.interactable.gameObject.BeforeDiagnosticRead = null;
+    RuntimeCookerHighlightService.UpdateTargets(Targets(320, 0));
+};
+Refresh(319);
+Check(Roots().All(value => !value.activeSelf), "诊断读取期间目标撤销后仍发布旧视觉");
+Refresh(321);
+Check(Colors() == 8 && Roots().Single().activeSelf, "诊断回调撤销后无法恢复完整八色视觉");
+foreach (var revokeThroughTopology in new[] { false, true })
+{
+    tiles.interactable.gameObject.BeforeDiagnosticRead = () =>
+    {
+        tiles.interactable.gameObject.BeforeDiagnosticRead = null;
+        if (revokeThroughTopology)
+        {
+            RuntimeCookerHighlightService.BeginTopologyMutation("diagnostic reentry");
+            RuntimeCookerHighlightService.CompleteTopologyMutation("diagnostic reentry");
+        }
+        else RuntimeCookerHighlightService.Suspend("diagnostic reentry");
+    };
+    Refresh(322);
+    Check(Roots().Length == 0 && RuntimeCookerHighlightService.Status.Contains("cookers=0", StringComparison.Ordinal),
+        "诊断回调关闭/完整拓扑变更后复活了已释放的视觉记录");
+    RuntimeCookerHighlightService.Resume("diagnostic recovery");
+    Refresh(323);
+    Check(Colors() == 8 && Roots().Single().activeSelf, "诊断关闭/拓扑回调后无法恢复完整视觉");
+}
+
+// 冷来源的三个实际边界分别受同一个软预算约束；只给真实getter注入确定超过1.5ms的延迟，
+// 不改生产计时器。慢格网后不能进入图块，慢图块后不能枚举模板；热步骤仍允许合并。
+var preparationGrid = NightScene.MapManager.Instance.referenceGrid;
+void SlowGridOnce() => preparationGrid.BeforeCenterRead = () =>
+{ preparationGrid.BeforeCenterRead = null; Thread.Sleep(4); };
+void BeginPreparation(long generation)
+{
+    RuntimeVisualWorkBudget.Reset(); RuntimeCookerHighlightService.Resume("source preparation regression");
+    RuntimeCookerHighlightService.UpdateTargets(Targets(generation, 8));
+}
+void FinishPreparation(long generation)
+{
+    RuntimeVisualWorkBudget.Reset(); Refresh(generation);
+    Check(Roots().Length == 1 && Roots().Single().activeSelf && Colors() == 8,
+        "准备失效后未能用全新现场数据恢复完整视觉");
+}
+// 模拟一场新经营连续两帧读目录都超预算。第一帧必须推迟首口锅的格网准备，第二帧
+// 则必须推进；即使目录一直很慢，也不能让到单高亮陷入永久等待。
+RuntimeNightBusinessLifecycle.Snapshot = new(true, 52, Environment.CurrentManagedThreadId);
+RuntimeCookerHighlightService.Resume("slow first cooker directory");
+var directoryProbeOwner = new object();
+var firstDirectoryGridReads = preparationGrid.CenterReads;
+RuntimePerformanceDiagnostics.BindStageRecorder(directoryProbeOwner, (key, _) =>
+{
+    if (key == "ui.cooker.directory") Thread.Sleep(4);
+});
+RuntimeVisualWorkBudget.Reset();
+RuntimeVisualWorkBudget.BeginFrame();
+Refresh(3497, session: 52);
+Check(preparationGrid.CenterReads == firstDirectoryGridReads && Roots().Length == 0,
+    "首目录超预算后在同一帧提前构建了厨具格网");
+RuntimeVisualWorkBudget.BeginFrame();
+Refresh(3498, session: 52);
+Check(preparationGrid.CenterReads > firstDirectoryGridReads, "持续慢目录饿死了第二帧的首锅准备");
+RuntimePerformanceDiagnostics.ClearStageRecorder(directoryProbeOwner);
+RuntimeNightBusinessLifecycle.Snapshot = new(true, 1, Environment.CurrentManagedThreadId);
+FinishPreparation(3499);
+BeginPreparation(3500);
+var preparedTileReads = tiles.SurfaceReads;
+var preparedTemplateReads = cluster.SurfaceReads;
+var preparedGridReads = preparationGrid.CenterReads;
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
+RuntimeCookerHighlightService.Tick();
+Check(tiles.SurfaceReads == preparedTileReads && cluster.SurfaceReads == preparedTemplateReads
+    && preparationGrid.CenterReads == preparedGridReads, "没有预算仍执行了来源准备");
+RuntimeVisualWorkBudget.Reset(); RuntimeVisualWorkBudget.BeginFrame(); SlowGridOnce(); RuntimeCookerHighlightService.Tick();
+Check(preparationGrid.CenterReads == preparedGridReads + 3 && tiles.SurfaceReads == preparedTileReads
+    && cluster.SurfaceReads == preparedTemplateReads && Roots().Length == 0,
+    "慢格网步骤后无视软预算继续读取来源或创建视觉");
+tiles.BeforeTileRead = () => { tiles.BeforeTileRead = null; Thread.Sleep(4); };
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+Check(tiles.SurfaceReads == preparedTileReads + 1 && cluster.SurfaceReads == preparedTemplateReads && Roots().Length == 0,
+    "慢来源身份步骤后无视软预算进入完整模板读取");
+FinishPreparation(3501);
+var warmPreparationStages = new Dictionary<string, int>(StringComparer.Ordinal);
+var warmPreparationOwner = new object();
+RuntimePerformanceDiagnostics.BindStageRecorder(warmPreparationOwner, (key, elapsed) =>
+    warmPreparationStages[key] = warmPreparationStages.TryGetValue(key, out var count) ? count + 1 : 1);
+Refresh(3502);
+RuntimePerformanceDiagnostics.ClearStageRecorder(warmPreparationOwner);
+Check(warmPreparationStages.GetValueOrDefault("ui.cooker.surface") > 0
+    && !warmPreparationStages.ContainsKey("ui.cooker.prepareGrid")
+    && !warmPreparationStages.ContainsKey("ui.cooker.prepareIdentity"),
+    "已完成来源的热复核重复进入冷只读准备");
+RuntimeCookerHighlightService.Resume("no target means no preparation");
+RuntimeCookerHighlightService.UpdateTargets(Targets(3503, 0));
+preparedTileReads = tiles.SurfaceReads; preparedGridReads = preparationGrid.CenterReads;
+preparedTemplateReads = cluster.SurfaceReads;
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+Check(tiles.SurfaceReads == preparedTileReads && preparationGrid.CenterReads == preparedGridReads
+    && cluster.SurfaceReads == preparedTemplateReads && Roots().Length == 0,
+    "无真实目标时仍触发了来源准备或创建");
+
+// 同步回调可以发生在任一准备边界，甚至 Begin+Complete 已在同一调用栈结束。
+// 必须撤销当前准备，不能因为目标对象未变/拓扑depth归零而重新插回进度或视觉。
+foreach (var phase in new[] { "grid", "identity", "template" })
+foreach (var change in new[] { "clear", "replace", "topology", "suspend", "session" })
+{
+    BeginPreparation(3510);
+    if (phase != "grid")
+    {
+        SlowGridOnce(); RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+    }
+    if (phase == "template")
+    {
+        tiles.BeforeTileRead = () => { tiles.BeforeTileRead = null; Thread.Sleep(4); };
+        RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+    }
+    Action revoke = () =>
+    {
+        preparationGrid.BeforeCenterRead = null; tiles.BeforeTileRead = null; cluster.BeforeSurfaceRead = null;
+        switch (change)
+        {
+            case "clear": RuntimeCookerHighlightService.UpdateTargets(Targets(3511, 0)); break;
+            case "replace": RuntimeCookerHighlightService.UpdateTargets(Targets(3511, 4)); break;
+            case "topology":
+                RuntimeCookerHighlightService.BeginTopologyMutation("prepare reentry");
+                RuntimeCookerHighlightService.CompleteTopologyMutation("prepare reentry"); break;
+            case "suspend": RuntimeCookerHighlightService.Suspend("prepare reentry"); break;
+            case "session": RuntimeNightBusinessLifecycle.Snapshot = new(true, 2, Environment.CurrentManagedThreadId); break;
+        }
+    };
+    if (phase == "grid") preparationGrid.BeforeCenterRead = revoke;
+    else if (phase == "identity") tiles.BeforeTileRead = revoke;
+    else cluster.BeforeSurfaceRead = revoke;
+    RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+    Check(Roots().Length == 0, $"{phase}/{change}回调后旧准备创建或发布了视觉");
+    RuntimeNightBusinessLifecycle.Snapshot = new(true, 1, Environment.CurrentManagedThreadId);
+    RuntimeCookerHighlightService.Resume("prepare callback recovery"); FinishPreparation(3512);
+}
+
+// 两次只读结果只用于拒绝过期进度；完整读取发现矩阵、精灵或锚点换代时应从头开始，
+// 并且全程没有提前创建Mesh。相同控制器键移到新坐标也不能沿用旧格网准备。
+foreach (var changedSource in new[] { "matrix", "sprite", "anchor", "coordinate" })
+{
+    BeginPreparation(3520); SlowGridOnce(); RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+    tiles.BeforeTileRead = () => { tiles.BeforeTileRead = null; Thread.Sleep(4); };
+    RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+    var temporarySprite = new Sprite { texture = originalTexture };
+    var replacementPreparationObject = new GameObject("PrepareReplacementSource");
+    replacementPreparationObject.transform.SetParent(layout.transform, false);
+    var replacementPreparationSource = replacementPreparationObject.Add(new SpriteRenderer());
+    var originalPosition = gameRoot.transform.position;
+    if (changedSource == "matrix") tiles.interactable.CellTransform = Matrix4x4.Translate(new Vector3(.03f, 0, 0));
+    if (changedSource == "sprite") tiles.Tile.sprite = temporarySprite;
+    if (changedSource == "anchor") animator.m_CookerSpriteRenderer = replacementPreparationSource;
+    if (changedSource == "coordinate")
+    {
+        RuntimeCookerReflection.Entries[0] = new RuntimeCookerControllerEntry
+        { Controller = controller, GridPosition = new(3, 4, 0), ControllerIdentity = entry.ControllerIdentity };
+        gameRoot.transform.position = preparationGrid.GetCellCenterWorld(new Vector3Int(3, 4, 0));
+        SlowGridOnce();
+    }
+    RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick();
+    Check(Roots().Length == 0, changedSource + "变化后旧准备被当成创建许可");
+    RuntimeCookerReflection.Entries[0] = entry; gameRoot.transform.position = originalPosition;
+    tiles.interactable.CellTransform = Matrix4x4.identity; tiles.Tile.sprite = originalSprite;
+    animator.m_CookerSpriteRenderer = source;
+    UObject.Destroy(replacementPreparationObject); UObject.Destroy(temporarySprite);
+    // 第一次可能只撤销变更期间的新准备，后续必须以当前身份有限恢复。
+    RuntimeVisualWorkBudget.Reset(); Refresh(3521); Refresh(3522); FinishPreparation(3523);
+}
+RuntimeVisualWorkBudget.Reset();
 
 // CookAnimator 与控制器身份不变，但其 m_CookerSpriteRenderer 指向新对象时，旧背景必须重绑。
 var replacedSource = source;
@@ -365,6 +653,7 @@ Check(replacedOwned.Where(value => value.name != "MystiaStewardCompanion.CookerA
     && !replacedSource.Destroyed, "替换渲染器时遗留旧背景或误销毁原生锅体");
 Check(ReferenceEquals(Roots().Single().transform.Parent, source.transform)
     && Roots().Single().transform.position == gameRoot.transform.position, "同一组件根下替换source未按精确新身份重绑");
+GeometryCapture.Add("replacement-source", Roots());
 
 var foreignObject = new GameObject("UnrelatedCookerVisual");
 var foreignSource = foreignObject.Add(new SpriteRenderer());
@@ -399,6 +688,7 @@ Refresh(40); Check(Roots().Length == 1 && ReferenceEquals(Roots().Single().trans
     && ReferenceEquals(GroupOf(Roots().Single().Components.OfType<MeshRenderer>().Single()), secondGroup), "单锅排序失败清空其他正常厨具");
 var readsBeforeSecondCooker = Texture2D.ReadPixelsCalls;
 source.sortingOrder = 0; Refresh(41); Check(Roots().Length == 2, "单锅排序恢复后未重新接入");
+GeometryCapture.Add("two-cookers", Roots());
 var sharedTextures = Roots().Select(value => value.Components.OfType<MeshRenderer>().Single().sharedMaterial!.mainTexture).ToArray();
 Check(ReferenceEquals(sharedTextures[0], sharedTextures[1]) && Texture2D.ReadPixelsCalls == readsBeforeSecondCooker,
     "多个厨具使用同一图块时没有共享遮罩或重复读回");
@@ -471,6 +761,91 @@ Check(stepRoot.activeSelf && stepMesh.Uploads == 2 && Colors() == 4, "来源变�
 stepBlocks.Dispose(); originalSprite.vertices = savedStepVertices; RuntimeCookerAlphaMask.ReleaseUnused();
 Check(Owned().Length == 0, "单步骤取消/发布测试遗留自有资源");
 
+// 正式服务的隐藏构图步骤不再重读shape，但最终提交必须重新验证所有纯值。将变化放在
+// 构图完成之后并耗尽真实软预算，保证它发生在“冻结结果已存在、尚未提交”的跨帧窗口。
+var entriesBeforeHiddenWork = RuntimeCookerReflection.Entries.ToArray();
+RuntimeCookerReflection.Entries.Clear(); RuntimeCookerReflection.Entries.Add(entry);
+foreach (var mutation in new[] { "vertices", "uv", "indices", "matrix", "template", "topology", "clear", "replace" })
+{
+    RuntimeVisualWorkBudget.Reset(); RuntimeCookerHighlightService.Resume("hidden work revalidation");
+    var verticesBeforeHidden = originalSprite.vertices.ToArray(); var uvBeforeHidden = originalSprite.uv.ToArray();
+    var indicesBeforeHidden = originalSprite.triangles.ToArray(); var matrixBeforeHidden = tiles.interactable.CellTransform;
+    var templateBeforeHidden = regionalObject.transform.position;
+    var hiddenOwner = new object(); var changedHidden = false;
+    RuntimePerformanceDiagnostics.BindStageRecorder(hiddenOwner, (key, _) =>
+    {
+        if (key != "ui.cooker.geometryBuild" || changedHidden) return;
+        changedHidden = true;
+        switch (mutation)
+        {
+            case "vertices": originalSprite.vertices[0] = new(verticesBeforeHidden[0].x + .013f, verticesBeforeHidden[0].y); break;
+            case "uv": originalSprite.uv[0] = new(uvBeforeHidden[0].x + .007f, uvBeforeHidden[0].y); break;
+            case "indices": (originalSprite.triangles[0], originalSprite.triangles[1]) = (originalSprite.triangles[1], originalSprite.triangles[0]); break;
+            case "matrix": tiles.interactable.CellTransform = Matrix4x4.Translate(new Vector3(.04f, .02f, 0)); break;
+            case "template": regionalObject.transform.position = new(templateBeforeHidden.x + .03f, templateBeforeHidden.y, templateBeforeHidden.z); break;
+            case "topology": RuntimeCookerHighlightService.BeginTopologyMutation("hidden callback"); RuntimeCookerHighlightService.CompleteTopologyMutation("hidden callback"); break;
+            case "clear": RuntimeCookerHighlightService.UpdateTargets(Targets(8802, 0)); break;
+            case "replace": RuntimeCookerHighlightService.UpdateTargets(Targets(8802, 4)); break;
+        }
+        Thread.Sleep(4);
+    });
+    RuntimeCookerHighlightService.UpdateTargets(Targets(8801, 8));
+    for (var tick = 0; tick < 20 && !changedHidden; tick++) { RuntimeVisualWorkBudget.BeginFrame(); RuntimeCookerHighlightService.Tick(); }
+    RuntimePerformanceDiagnostics.ClearStageRecorder(hiddenOwner);
+    Check(changedHidden && Roots().All(value => !value.activeSelf), mutation + "在隐藏工作中发生后提前发布了冻结旧网格");
+    if (mutation == "topology") Check(Roots().Length == 0, "同步拓扑完成后复活已销毁的隐藏工作");
+    RuntimeVisualWorkBudget.Reset();
+    if (mutation == "clear")
+    {
+        RuntimeCookerHighlightService.Tick();
+        Check(Roots().Length == 0, "未完成工作在空单时进入了只允许已提交视觉的缓存池");
+    }
+    else
+    {
+        for (var tick = 0; tick < 20 && !Roots().Any(value => value.activeSelf); tick++) RuntimeCookerHighlightService.Tick();
+        Check(Roots().Length == 1 && Roots().Single().activeSelf, mutation + "在最终门禁撤回后未恢复当前事实");
+        var finalTarget = Targets(8803, mutation == "replace" ? 4 : 8);
+        var currentRoot = Roots().Single(); var currentMesh = Mesh();
+        var referenceBlocks = RuntimeCookerColorBlocks.Create(source.transform);
+        var referenceRoot = Roots().Single(value => !ReferenceEquals(value, currentRoot));
+        Check(referenceBlocks.Apply(finalTarget.GetCookerClaims(1), finalTarget.Palette,
+            RuntimeCookerBackgroundSurface.Read(entry.GridPosition, source)), mutation + "完整参照构造失败");
+        var referenceMesh = referenceRoot.Components.OfType<MeshFilter>().Single().sharedMesh;
+        Check(currentMesh.vertices.Length == referenceMesh.vertices.Length && currentMesh.triangles.Length == referenceMesh.triangles.Length,
+            mutation + "恢复后输出长度与当前事实完整重建不一致");
+        for (var index = 0; index < currentMesh.vertices.Length; index++)
+            Check(currentMesh.vertices[index] == referenceMesh.vertices[index] && currentMesh.uv[index] == referenceMesh.uv[index]
+                && currentMesh.colors32[index] == referenceMesh.colors32[index] && currentMesh.triangles[index] == referenceMesh.triangles[index],
+                mutation + "最终提交沿用过期几何/UV/索引/颜色");
+        Check(currentRoot.transform.position == referenceRoot.transform.position, mutation + "最终位置仍使用旧来源");
+        referenceBlocks.Dispose();
+    }
+    RuntimeCookerHighlightService.Abandon("hidden revalidation complete");
+    originalSprite.vertices = verticesBeforeHidden; originalSprite.uv = uvBeforeHidden; originalSprite.triangles = indicesBeforeHidden;
+    tiles.interactable.CellTransform = matrixBeforeHidden; regionalObject.transform.position = templateBeforeHidden;
+}
+RuntimeCookerReflection.Entries.Clear(); RuntimeCookerReflection.Entries.AddRange(entriesBeforeHiddenWork);
+RuntimeVisualWorkBudget.Reset();
+
+// 原生读回同步撤销时，遮罩租约可能在节点Dispose之后才返回。必须归还这个“迟到”的
+// 租约，不能让已经退出的构造重新持有自有纹理或随后发布旧节点。
+foreach (var callback in new[] { "topology", "suspend" })
+{
+    RuntimeCookerHighlightService.Resume("mask reentry lease");
+    var maskReentered = false;
+    Texture2D.BeforeReadPixels = () =>
+    {
+        Texture2D.BeforeReadPixels = null; maskReentered = true;
+        if (callback == "topology")
+        { RuntimeCookerHighlightService.BeginTopologyMutation("mask native callback"); RuntimeCookerHighlightService.CompleteTopologyMutation("mask native callback"); }
+        else RuntimeCookerHighlightService.Suspend("mask native callback");
+    };
+    Refresh(8890, 8);
+    Check(maskReentered && Owned().Length == 0 && !originalTexture.Destroyed,
+        callback + "在读回期间撤销后遗留迟到遮罩租约或复活节点");
+}
+RuntimeCookerHighlightService.Abandon("mask reentry complete");
+
 // 八口锅与四个持续等待的Owner竞争；每帧都是等价新目标对象，不能重置已经完成的步骤。
 // 使用帧数验证公平推进，不对墙钟速度设不稳定门槛；打印实际调度延迟供整体报告审查。
 var addedNativeRoots = new List<GameObject>();
@@ -499,6 +874,7 @@ for (var tick = 1; tick <= 240; tick++)
     if (visible == 8) { allCookerFrames = tick; break; }
 }
 Check(allCookerFrames > 0, "持续同内容发布或Owner竞争使八锅构造长期饥饿");
+GeometryCapture.Add("eight-cookers", Roots());
 Console.WriteLine($"COOKER-PRESENTATION cookers=8; targets=8; otherOwners=4; firstFrames={firstCookerFrame}; allFrames={allCookerFrames}; boundary=managed-stubs-not-game-ms");
 var colorOnlyReads = Texture2D.ReadPixelsCalls;
 var firstColorFrame = 0; var allColorFrames = 0;
@@ -522,7 +898,7 @@ Console.WriteLine($"COOKER-COLOR-RECOVERY cookers=8; targets=4; otherOwners=4; f
 RuntimeCookerHighlightService.UpdateTargets(Targets(1200, 0));
 RuntimeVisualWorkBudget.BeginFrame(); RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Focus);
 RuntimeCookerHighlightService.Tick();
-Check(Roots().Length == 0, "八锅撤回在预算耗尽时留下活动或待建节点");
+Check(Roots().Length == 8 && Roots().All(root => !root.activeSelf), "八锅撤回应立即隐藏已完成节点并有界保留，不能显示或重新建造");
 RuntimeCookerHighlightService.Abandon("eight cooker staged progress complete");
 Check(Owned().Length == 0, "经营结束后八锅构造遗留自有资源或闲置遮罩");
 // 第一口锅每帧改变自己的形状，永远不满足最终上传的稳定条件。最多连续六次许可
@@ -557,6 +933,129 @@ foreach (var nativeRoot in addedNativeRoots) UObject.Destroy(nativeRoot);
 RuntimeVisualWorkBudget.Reset();
 Check(finalSceneOwned.All(value => value.Destroyed) && Owned().Length == 0 && !originalTexture.Destroyed,
     "场景结束未归还全部遮罩租约，或误销毁原图集");
+
+// 隐藏厨具池上限独立验证：17个真实替身控制器/锚点逐个退回空单，最早的自有资源
+// 被淘汰，但原生节点和图集不动。拓扑与经营代次变化必须清空池及未使用遮罩。
+var entriesBeforePool = RuntimeCookerReflection.Entries.ToArray();
+var poolNativeRoots = new List<GameObject>(); var poolOwnedRoots = new List<GameObject>();
+RuntimeCookerReflection.Entries.Clear(); RuntimeCookerHighlightService.Resume("idle pool bound");
+for (var index = 0; index < 17; index++)
+{
+    var nativePoolRoot = new GameObject("PoolNativeCooker" + index); poolNativeRoots.Add(nativePoolRoot);
+    var position = new RuntimeCookerGridPosition(50 + index, 4, 0);
+    nativePoolRoot.transform.position = NightScene.MapManager.Instance.referenceGrid.GetCellCenterWorld(new Vector3Int(position.X, position.Y, position.Z));
+    var poolLayout = new GameObject("PoolNativeLayout"); poolLayout.transform.SetParent(nativePoolRoot.transform, false);
+    poolLayout.Add(new SortingGroup { sortingLayerID = -1270080849, sortingOrder = index });
+    var poolVisual = new GameObject("PoolNativeVisual"); poolVisual.transform.SetParent(poolLayout.transform, false);
+    var poolSource = poolVisual.Add(new SpriteRenderer { sortingLayerID = -1270080849, sortingOrder = 0 });
+    var poolAnimator = nativePoolRoot.Add(new NightScene.UI.CookingUtility.CookAnimator { m_CookerSpriteRenderer = poolSource });
+    RuntimeCookerReflection.Entries.Clear();
+    RuntimeCookerReflection.Entries.Add(new RuntimeCookerControllerEntry { Controller = new TestController { visual = poolAnimator },
+        GridPosition = position, ControllerIdentity = "ptr:idle-pool-" + index });
+    Refresh(9000 + index * 2, 8);
+    var shown = Roots().Single(value => value.activeSelf); poolOwnedRoots.Add(shown);
+    Refresh(9001 + index * 2, 0);
+    Check(Roots().Length == Math.Min(index + 1, 16) && Roots().All(value => !value.activeSelf),
+        "空单厨具缓存超过16项或仍展示旧声明");
+}
+Check(poolOwnedRoots[0].Destroyed && poolOwnedRoots.Skip(1).All(value => !value.Destroyed)
+    && poolNativeRoots.All(value => !value.Destroyed) && !originalTexture.Destroyed,
+    "第17个隐藏项未只淘汰最旧自有视觉，或错误销毁原生资源");
+RuntimeCookerHighlightService.BeginTopologyMutation("pooled topology"); RuntimeCookerHighlightService.CompleteTopologyMutation("pooled topology");
+Check(Owned().Length == 0, "拓扑变化遗漏隐藏池或其遮罩租约");
+Refresh(9050, 8); Refresh(9051, 0);
+RuntimeNightBusinessLifecycle.Snapshot = new(true, 2, Environment.CurrentManagedThreadId);
+RuntimeCookerHighlightService.Tick();
+Check(Owned().Length == 0 && poolNativeRoots.All(value => !value.Destroyed), "经营代次变化未销毁缓存，或误动原生节点");
+RuntimeNightBusinessLifecycle.Snapshot = new(true, 1, Environment.CurrentManagedThreadId);
+RuntimeCookerHighlightService.Abandon("idle pool complete");
+RuntimeCookerReflection.Entries.Clear(); RuntimeCookerReflection.Entries.AddRange(entriesBeforePool);
+foreach (var nativePoolRoot in poolNativeRoots) UObject.Destroy(nativePoolRoot);
+Console.WriteLine("COOKER-IDLE-POOL maximum=16; seventeenthEvictsOldest=true; topologyAndSessionRelease=true; originalAssetsPreserved=true");
+
+// 入池前的SetActive也可能同步触发撤销。此时条目已经移出活动字典，必须由当前栈
+// 自行回收，不能在ReleaseAll之后又塞回池中，更不能漏掉其最后一份遮罩租约。
+RuntimeCookerReflection.Entries.Clear(); RuntimeCookerReflection.Entries.Add(entry);
+foreach (var callback in new[] { "topology", "suspend", "session" })
+{
+    RuntimeCookerHighlightService.Resume("idle hide reentry"); Refresh(9060, 8);
+    var hidingRoot = Roots().Single(); var hideReentered = false;
+    hidingRoot.BeforeSetActive = () =>
+    {
+        hidingRoot.BeforeSetActive = null; hideReentered = true;
+        if (callback == "topology")
+        { RuntimeCookerHighlightService.BeginTopologyMutation("hide callback"); RuntimeCookerHighlightService.CompleteTopologyMutation("hide callback"); }
+        else if (callback == "suspend") RuntimeCookerHighlightService.Suspend("hide callback");
+        else RuntimeNightBusinessLifecycle.Snapshot = new(true, 2, Environment.CurrentManagedThreadId);
+    };
+    Refresh(9061, 0);
+    Check(hideReentered && Owned().Length == 0 && !originalTexture.Destroyed,
+        callback + "在隐藏回调中撤销后仍插回隐藏池或留下遮罩");
+    RuntimeNightBusinessLifecycle.Snapshot = new(true, 1, Environment.CurrentManagedThreadId);
+}
+RuntimeCookerHighlightService.Abandon("idle hide reentry complete");
+RuntimeCookerReflection.Entries.Clear(); RuntimeCookerReflection.Entries.AddRange(entriesBeforePool);
+
+// 批量退出必须先摘下全部所有权，再进入可能同步回调的自有SetActive/Destroy。
+// 分别从活动集合、隐藏池和异线程待回收队列退出；第一项回调不能使枚举失效、
+// 漏收后续项或提前完成遮罩清理后留下最后一份租约。
+foreach (var location in new[] { "active", "idle", "deferred" })
+foreach (var callback in new[] { "topology", "suspend" })
+{
+    RuntimeCookerHighlightService.Resume("bulk disposal reentry"); Refresh(9062, 8);
+    Check(Roots().Length >= 2, "批量回收夹具未包含至少两项，不能证明回调后仍释放后续节点");
+    if (location == "idle") Refresh(9063, 0);
+    var bulkOwned = Owned(); var bulkRoot = Roots()[0]; var bulkReentered = false;
+    bulkRoot.BeforeSetActive = () =>
+    {
+        bulkRoot.BeforeSetActive = null; bulkReentered = true;
+        if (callback == "topology")
+        { RuntimeCookerHighlightService.BeginTopologyMutation("dispose callback"); RuntimeCookerHighlightService.CompleteTopologyMutation("dispose callback"); }
+        else RuntimeCookerHighlightService.Suspend("dispose callback");
+    };
+    if (location == "deferred")
+    {
+        Task.Run(() => RuntimeCookerHighlightService.Suspend("background disposal queue")).GetAwaiter().GetResult();
+        Check(!bulkReentered && bulkOwned.All(value => !value.Destroyed), "后台撤回直接访问或销毁了Unity自有资源");
+        RuntimeCookerHighlightService.Tick();
+    }
+    else RuntimeCookerHighlightService.Suspend("bulk disposal");
+    Check(bulkReentered && bulkOwned.All(value => value.Destroyed) && Owned().Length == 0
+        && !originalTexture.Destroyed && !gameRoot.Destroyed,
+        location + "/" + callback + "批量释放同步回调后遗留节点/遮罩或错误销毁游戏资源");
+}
+Console.WriteLine("COOKER-DISPOSE-REENTRY active=true; idle=true; deferred=true; callbacks=topology,suspend; lateLeaseLeak=false");
+
+// 扫描中正常入池、颜色撤回和来源失效也会进入SetActive。同步屏障后必须立刻结束
+// 原扫描，既不能继续枚举已清空的StaleKeys，也不能继续读取本栈余下的旧目录包装。
+foreach (var scanStage in new[] { "unclaimed", "color", "directory" })
+foreach (var callback in new[] { "topology", "suspend" })
+{
+    RuntimeCookerHighlightService.Resume("scan withdrawal reentry"); Refresh(9064, 8);
+    // 调度游标可能先建第二口锅，不能按对象创建顺序假定这是目录第一项。
+    var firstScanSource = ((TestController)RuntimeCookerReflection.Entries[0].Controller).visual.m_CookerSpriteRenderer;
+    var scanRoot = Roots().Single(value => ReferenceEquals(value.transform.Parent, firstScanSource.transform));
+    var scanReentered = false;
+    scanRoot.BeforeSetActive = () =>
+    {
+        scanRoot.BeforeSetActive = null; scanReentered = true;
+        if (callback == "topology")
+        { RuntimeCookerHighlightService.BeginTopologyMutation("scan callback"); RuntimeCookerHighlightService.CompleteTopologyMutation("scan callback"); }
+        else RuntimeCookerHighlightService.Suspend("scan callback");
+    };
+    if (scanStage == "unclaimed")
+        foreach (var existingEntry in RuntimeCookerReflection.Entries) ((TestController)existingEntry.Controller).State.TypeIds = new[] { 2 };
+    if (scanStage == "directory") tiles.interactable.CellTransform = Matrix4x4.Translate(new Vector3(.03f, 0, 0));
+    var scanStateReads = RuntimeCookerReflection.StateReads;
+    Refresh(9065, scanStage == "color" ? 4 : 8);
+    Check(scanReentered && Owned().Length == 0 && !RuntimeCookerHighlightService.Status.Contains("unavailable:", StringComparison.Ordinal),
+        scanStage + "/" + callback + "扫描同步撤销后仍恢复显示或把正常撤回记录为集合枚举故障");
+    if (scanStage == "directory") Check(RuntimeCookerReflection.StateReads - scanStateReads == 1,
+        "目录第一项触发同步撤回后继续读取了后续旧游戏包装");
+    foreach (var existingEntry in RuntimeCookerReflection.Entries) ((TestController)existingEntry.Controller).State.TypeIds = new[] { 1 };
+    tiles.interactable.CellTransform = Matrix4x4.identity;
+}
+Console.WriteLine("COOKER-SCAN-REENTRY unclaimed=true; color=true; directory=true; callbacks=topology,suspend; staleWrapperReads=0");
 
 // 单独执行遮罩管线，覆盖图集小区域、半透明像素、共享引用及错误路径；RT替身只复制像素，不模拟GPU。
 var atlas = new Texture2D(8, 8, TextureFormat.RGBA32, false, false) { wrapMode = TextureWrapMode.Clamp };
@@ -918,4 +1417,50 @@ Check(MathF.Abs(OutputArea(firstDesk) - .995f * (50 / 48f)) < .00001f
 Span<RuntimeTargetHighlightColor> emptyClaimsBuffer = stackalloc RuntimeTargetHighlightColor[8];
 Check(RuntimeCookerColorBlockLayout.CollectColors(RuntimeUiTargetKinds.None, default, emptyClaimsBuffer) == 0,
     "默认调色板的空声明未能正常撤回");
+// 缓存仅保存具体Type及精确签名，绝不能保存某一次中心坐标或跨类型套用MethodInfo。
+var pointProbe = new PointMethodProbe<int> { Offset = 2 };
+var cacheProbePoint = new Vector3Int(3, 4, 0);
+var pointFirst = RuntimeCookerBackgroundSurface.ReadCellCenterWorld(pointProbe, cacheProbePoint);
+var pointResolved = RuntimeCookerBackgroundSurface.MetadataResolutionCount;
+pointProbe.Offset = 9;
+Check(pointFirst == new Vector3(5, 4, 0)
+    && RuntimeCookerBackgroundSurface.ReadCellCenterWorld(pointProbe, cacheProbePoint) == new Vector3(12, 4, 0)
+    && RuntimeCookerBackgroundSurface.MetadataResolutionCount == pointResolved,
+    "缓存误存坐标结果或没有复用同Type的方法元数据");
+var otherPointProbe = new PointMethodProbe<long> { Offset = 5 };
+Check(RuntimeCookerBackgroundSurface.ReadCellCenterWorld(otherPointProbe, cacheProbePoint) == new Vector3(8, 4, 0)
+    && RuntimeCookerBackgroundSurface.MetadataResolutionCount == pointResolved + 1,
+    "不同具体Type串用了MethodInfo");
+Check(RuntimeCookerBackgroundSurface.ReadCellCenterWorld(new OverloadedPointMethodProbe(), cacheProbePoint) == new Vector3(3, 4, 0),
+    "反射正缓存按名称错选了不同参数重载");
+foreach (var invalid in new object[] { new WrongPointResultProbe(), new WrongPointParameterProbe() })
+{
+    var entriesBeforeInvalid = RuntimeCookerBackgroundSurface.CachedMethodCount;
+    var resolutionsBeforeInvalid = RuntimeCookerBackgroundSurface.MetadataResolutionCount;
+    for (var attempt = 0; attempt < 2; attempt++)
+    {
+        var rejected = false;
+        try { RuntimeCookerBackgroundSurface.ReadCellCenterWorld(invalid, cacheProbePoint); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected, "错误返回值/参数签名仍进入成功缓存");
+    }
+    Check(RuntimeCookerBackgroundSurface.CachedMethodCount == entriesBeforeInvalid
+        && RuntimeCookerBackgroundSurface.MetadataResolutionCount == resolutionsBeforeInvalid + 2,
+        "失败被负缓存，后续读取不再按当前类型重试");
+}
+// 用纯托管封闭类型填满边界，不创建Unity对象；饱和仅停止保留元数据，合法调用继续工作。
+object? lastPointProbe = null;
+for (var index = 0; index < 40; index++)
+{
+    var typeArgument = (index < 20 ? typeof(int) : typeof(long)).MakeArrayType(index % 20 + 1);
+    lastPointProbe = Activator.CreateInstance(typeof(PointMethodProbe<>).MakeGenericType(typeArgument))!;
+    Check(RuntimeCookerBackgroundSurface.ReadCellCenterWorld(lastPointProbe, cacheProbePoint) == new Vector3(3, 4, 0),
+        "正缓存容量满后拒绝合法中心读取");
+}
+var resolvedAtCapacity = RuntimeCookerBackgroundSurface.MetadataResolutionCount;
+Check(RuntimeCookerBackgroundSurface.CachedMethodCount == 32
+    && RuntimeCookerBackgroundSurface.ReadCellCenterWorld(lastPointProbe!, cacheProbePoint) == new Vector3(3, 4, 0)
+    && RuntimeCookerBackgroundSurface.MetadataResolutionCount == resolvedAtCapacity + 1,
+    "元数据缓存超过固定32项，或容量满时保留了未计数条目");
 Console.WriteLine($"runtime-cooker-color-blocks: {assertions} assertions passed; 10000 unchanged ticks allocated {allocation} bytes; clipped separators, blank-GPU recovery, bounded retry cache and hierarchy verified; native GPU/game not exercised.");
+GeometryCapture.Save();

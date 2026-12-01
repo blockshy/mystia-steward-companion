@@ -2,7 +2,7 @@
 <#
 将真实打包入口复制到仓库 temp 内的人工布局，注入固定的源身份元数据，验证全树打包和
 旧 dist 保护。载荷只是文本占位，不调用 exe、不读取游戏或正式编译目录。
-仅本夹具用文件存在门禁替代真实 PE/VS/自包含运行闭包检查；原检查由对应 audit 和真实包证据覆盖。
+仅本夹具用文件/摘要门禁替代真实 PE/VS/自包含运行闭包及R2R语义检查；原检查由对应专项和真实包证据覆盖。
 #>
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -10,6 +10,7 @@ $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $fixture = Join-Path $repository ('temp/flutter-package-' + [Guid]::NewGuid().ToString('N'))
 $modRoot = Join-Path $fixture 'mods/bepinex'
 $output = Join-Path $modRoot 'bin/Release'
+$readyToRun = Join-Path $output 'ready-to-run'
 $runner = Join-Path $fixture 'apps/companion-flutter/build/windows/x64/runner/Release'
 $updater = Join-Path $fixture 'native/updater/target/release/mystia-steward-companion-updater.exe'
 $worker = Join-Path $fixture 'apps/companion-worker/bin/Release/publish/win-x64'
@@ -50,17 +51,77 @@ if(plugin)for(const name of ['MystiaStewardCompanion.Worker.dll','MystiaStewardC
   if(!readFileSync(path.join(directory,name)).equals(readFileSync(path.join(plugin,name))))throw new Error('mixed worker assembly');
 "@
 Write-Fixture (Join-Path $fixture 'scripts/worker-runtime.mjs') $workerStub
+# 本专项验证真实打包事务及R2R来源选择，不把文本载荷冒充可执行PE。
+# 仅在人工仓库中替换离线语义门禁，仍要求VerifyOnly并核对四输入/输出摘要。
+# 完整语义、编译锁和源码身份拒绝由ReadyToRun真实产物专项负责。
+Write-Fixture (Join-Path $modRoot 'tools/compile-mod-ready-to-run.ps1') @'
+param([string]$InputDirectory,[string]$OutputDirectory,[string]$ReferenceDir,[switch]$VerifyOnly)
+$ErrorActionPreference='Stop'
+if(-not $VerifyOnly){throw '打包不可隐式重新编译R2R。'}
+$proof=Get-Content -LiteralPath (Join-Path $OutputDirectory 'ready-to-run-verification.json') -Raw | ConvertFrom-Json
+foreach($inputFile in $proof.Inputs){
+    if((Get-FileHash -LiteralPath (Join-Path $InputDirectory $inputFile.Name)).Hash -cne $inputFile.Hash){throw 'fixture stale R2R input'}
+}
+$path=Join-Path $OutputDirectory 'MystiaStewardCompanion.BepInEx.dll'
+$digest=(Get-FileHash -LiteralPath $path).Hash
+if($digest -cne $proof.CandidateSha256){throw 'fixture stale R2R output'}
+# 人工竞态仅改夹具内源文件，验证复制后的摘要绑定能发现验证与复制之间的变化。
+if(Test-Path -LiteralPath (Join-Path $OutputDirectory 'change-business-after-verify.fixture')){
+    [IO.File]::WriteAllText((Join-Path $InputDirectory 'MystiaStewardCompanion.Business.dll'),'changed-after-verify')
+}
+[pscustomobject]@{CandidateSha256=$digest;ModPath=$path;Mode='Verified';InputFiles=@($proof.Inputs | ForEach-Object {[pscustomobject]@{name=$_.Name;sha256=$_.Hash}})}
+'@
+function Write-ReadyToRunProof {
+    $inputs = foreach ($name in @('MystiaStewardCompanion.BepInEx.dll','MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) {
+        $source = Join-Path $output $name
+        [pscustomobject]@{ Name=$name; Hash=$(if (Test-Path -LiteralPath $source) { (Get-FileHash -LiteralPath $source).Hash } else { 'missing' }) }
+    }
+    $proof = @{ Inputs=@($inputs); CandidateSha256=(Get-FileHash -LiteralPath (Join-Path $readyToRun 'MystiaStewardCompanion.BepInEx.dll')).Hash }
+    Write-Fixture (Join-Path $readyToRun 'ready-to-run-verification.json') ($proof | ConvertTo-Json -Depth 5)
+}
 $workerFiles = @(& node --input-type=module -e "import {workerRequiredFiles} from '$module'; console.log(JSON.stringify(workerRequiredFiles));" | ConvertFrom-Json)
 if ($LASTEXITCODE -ne 0) { throw '读取Worker必需清单失败。' }
 foreach ($name in @($workerFiles) + @('System.Text.Json.dll')) { Write-Fixture (Join-Path $worker $name) "fixture-$name" }
 foreach ($name in @('mystia-steward-companion.exe','flutter_windows.dll','test_plugin.dll','data/icudtl.dat','data/flutter_assets/example.txt','data/flutter_assets/assets/help-content.json','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','THIRD-PARTY-NOTICES.txt','data/app.so','data/flutter_assets/AssetManifest.bin','data/flutter_assets/FontManifest.json','data/flutter_assets/NOTICES.Z')) { Write-Fixture (Join-Path $runner $name) "fixture-$name" }
 Write-Fixture $updater 'fixture-updater'
 Write-Fixture (Join-Path $output 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod'
+Write-Fixture (Join-Path $readyToRun 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod-r2r'
+Write-ReadyToRunProof
 $previous = Join-Path $modRoot 'dist/previous.txt'; Write-Fixture $previous 'previous-complete-package'
 $rejected = $false
 try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
 if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package') { throw '缺少业务 DLL 时未保留原 dist。' }
 foreach ($name in @('MystiaStewardCompanion.Contracts.dll','MystiaStewardCompanion.Business.dll','MystiaStewardCompanion.Worker.dll')) { Write-Fixture (Join-Path $output $name) "fixture-$name" }
+Write-ReadyToRunProof
+# 缺少证明、已变化IL或R2R输出均须在事务创建前失败；拒绝后保留原dist。
+foreach ($case in @('missing-proof','stale-input','stale-output')) {
+    $proofFile = Join-Path $readyToRun 'ready-to-run-verification.json'
+    if ($case -eq 'missing-proof') { Remove-Item -LiteralPath $proofFile }
+    if ($case -eq 'stale-input') { Write-Fixture (Join-Path $output 'MystiaStewardCompanion.BepInEx.dll') 'changed-original-il' }
+    if ($case -eq 'stale-output') { Write-Fixture (Join-Path $readyToRun 'MystiaStewardCompanion.BepInEx.dll') 'changed-r2r' }
+    $rejected = $false
+    try { & $script -UpdaterPath $updater | Out-Null } catch { $rejected = $true }
+    if (-not $rejected -or [IO.File]::ReadAllText($previous) -cne 'previous-complete-package' -or
+        @(Get-ChildItem -LiteralPath $modRoot -Directory | Where-Object Name -Match '^dist\.(staging|backup)-').Count) {
+        throw "R2R $case 未在事务开始前拒绝，或未保留旧dist。"
+    }
+    Write-Fixture (Join-Path $output 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod'
+    Write-Fixture (Join-Path $readyToRun 'MystiaStewardCompanion.BepInEx.dll') 'fixture-mod-r2r'
+    Write-ReadyToRunProof
+}
+# 门禁结束后输入发生变化：允许进入staging，但必须拒绝并清理自身事务、保留旧包。
+$raceMarker = Join-Path $readyToRun 'change-business-after-verify.fixture'
+Write-Fixture $raceMarker 'enabled'
+$raceRejection = ''
+try { & $script -UpdaterPath $updater | Out-Null } catch { $raceRejection = $_.Exception.Message }
+if ($raceRejection -notlike '*复制后的共享IL与ReadyToRun输入证明不一致*' -or
+    [IO.File]::ReadAllText($previous) -cne 'previous-complete-package' -or
+    @(Get-ChildItem -LiteralPath $modRoot -Directory | Where-Object Name -Match '^dist\.(staging|backup)-').Count) {
+    throw '复制前共享IL变化未被拒绝，或旧dist/事务清理异常。'
+}
+Remove-Item -LiteralPath $raceMarker
+Write-Fixture (Join-Path $output 'MystiaStewardCompanion.Business.dll') 'fixture-MystiaStewardCompanion.Business.dll'
+Write-ReadyToRunProof
 # 自包含目录逐项遗漏/空文件，都必须在替换旧包之前失败。
 foreach ($name in $workerFiles) {
     Remove-Item -LiteralPath (Join-Path $worker $name)
@@ -128,6 +189,8 @@ foreach ($name in @('client-data', 'data/Client-Data', 'preferences.json', 'wind
 & $script -UpdaterPath $updater | Out-Null
 if (Test-Path -LiteralPath $previous) { throw '旧 dist 未成套替换。' }
 $package = Join-Path $modRoot 'dist/mystia-steward-companion'
+if ([IO.File]::ReadAllText((Join-Path $package 'MystiaStewardCompanion.BepInEx.dll')) -cne 'fixture-mod-r2r' -or
+    [IO.File]::ReadAllText((Join-Path $output 'MystiaStewardCompanion.BepInEx.dll')) -cne 'fixture-mod') { throw 'Mod未选择已验证R2R或改写了原IL。' }
 $manifest = Get-Content -LiteralPath (Join-Path $package 'package-manifest.json') -Raw | ConvertFrom-Json
 $expectedFiles = 19 + $workerFiles.Count + 1 # 原18项 + 根Worker库 + 完整Worker树（含非关键依赖）。
 if ($manifest.files.Count -ne $expectedFiles) { throw '完整清单遗漏插件、运行库、许可或资源。' }

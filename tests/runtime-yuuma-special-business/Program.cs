@@ -984,7 +984,7 @@ static void VerifyGenerationGate(string source)
     var readTarget = Normalize(ExtractMethod(source, "private static SpecialBusinessTarget ReadTargetForChallenge("));
     AssertContains(
         readTarget,
-        "if(!TargetContextMatchesLocked(rawChallengeType,expectedKind)){returnSpecialBusinessTarget.Empty;}",
+    "if(!TargetContextMatchesLocked(rawChallengeType,expectedKind)){_targetProjectionKey=null;_targetProjection=null;returnSpecialBusinessTarget.Empty;}",
         "A stale HUD target is no longer rejected at the projection boundary.");
 
     var resetTarget = Normalize(ExtractMethod(source, "private static void ResetTargetStateLocked("));
@@ -3184,9 +3184,19 @@ static void VerifyYuumaManualOrderCaptureContract(
         "outmanualOrder,outmanualEvaluationCallback",
         "Captured special Yuuma lookup does not receive the current wrapper manual state.");
 
-    var capturedNormalLookup = Normalize(ExtractNamedMethod(
+    // 单候选与多候选现在共用现场复核。先核对两条入口都将原请求、控制器及特殊结算用途
+    // 传给该方法，再在真正执行回调的范围内检查归属、身份、手动状态与投影的先后关系。
+    var normalDispatch = Normalize(ExtractNamedMethod(
         matchingSource,
         "FindCapturedRuntimeNormalOrder"));
+    AssertContains(normalDispatch, "MatchLiveNormalCandidate(captured,request,manager,purpose,score,candidateCount)",
+        "单候选必须经相同的现场归属与手动订单核验。");
+    AssertContains(normalDispatch, "FindRankedNormalCandidate(capturedOrders,request,manager,purpose,outcandidateCount)",
+        "多个普客候选必须保留同一特殊结算用途。");
+    var rankedNormal = Normalize(ExtractNamedMethod(matchingSource, "FindRankedNormalCandidate"));
+    AssertContains(rankedNormal, "MatchLiveNormalCandidate(candidate.Order,request,manager,purpose,candidate.Score,candidateCount)",
+        "排序后的每个普客候选都必须经过现场复核。");
+    var capturedNormalLookup = Normalize(ExtractNamedMethod(matchingSource, "MatchLiveNormalCandidate"));
     var capturedNormalOwnershipGate = capturedNormalLookup.IndexOf(
         "TryInvokeInstanceValue(captured.ControllerObject,\"PeekOrders\")",
         StringComparison.Ordinal);
@@ -3259,7 +3269,7 @@ static void VerifyYuumaManualOrderCaptureContract(
         "Normal-order callback validation is no longer scoped to Yuuma settlement.");
     AssertContains(
         capturedNormalLookup,
-        "try{varcurrentOrder=TryInvokeInstanceValue(captured.ControllerObject,\"PeekOrders\");varownedByController=currentOrder!=null&&CompareObjectIdentity(currentOrder,captured.OrderObject)==RuntimeObjectIdentityComparison.Same;if(!ownedByController)continue;}catch{continue;}",
+        "try{varcurrentOrder=TryInvokeInstanceValue(captured.ControllerObject,\"PeekOrders\");varownedByController=currentOrder!=null&&CompareObjectIdentity(currentOrder,captured.OrderObject)==RuntimeObjectIdentityComparison.Same;if(!ownedByController)returnnull;}catch{returnnull;}",
         "Captured normal orders can outlive their exact controller ownership.");
     AssertDoesNotContain(
         capturedNormalLookup,

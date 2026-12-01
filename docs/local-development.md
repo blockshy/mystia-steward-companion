@@ -43,6 +43,8 @@ pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <Flutter目录>
 
 该入口自动核验或恢复测试运行库，再构建 HTTP 宿主并运行完整应用/契约测试；`-SkipFlutterBuild` 只跳过 Windows 客户端编译，不跳过这些前置验证。默认宿主运行库目录为 `temp/flutter-mod-host-runtime`，离线可向恢复脚本传入锁定原始 ZIP；单独构建宿主也可用 `-p:BepInExRuntimeDirectory=<目录>` 指定已核验的其他目录。发布 workflow 的隔离目录清理及来源约束见[发布流程](local-release.md#隔离宿主测试依赖)。
 
+正式 Windows 构建在原 IL 生成后，使用锁定的 .NET 6.0.7 Crossgen2 将 Mod 主 DLL 离线编译为 ReadyToRun，并验证全部元数据和 IL 保持一致。原 IL 保留在 `mods/bepinex/bin/Release`，预编译产物及验证证据在其 `ready-to-run` 子目录；普通 `dotnet build` 不自动执行此步骤。Business、Contracts、Worker 三个共享 DLL 继续使用原 IL，两侧字节保持一致。工具来源、独立重编译及验证边界见[ReadyToRun 分发](local-release.md#readytorun-mod-分发)。
+
 构建只生成本地产物，不部署游戏、不创建标签、不发布 GitHub Release。完整 Windows 运行树 ZIP、Mod ZIP 与可选双 ABI APK 输出到 `mods/bepinex/dist`。安装入口为 `mods/bepinex/tools/install-local-package.ps1`，接收包含完整运行树与 `package-manifest.json` 的解包目录并核对全部载荷，默认只读校验，显式 `-Execute` 才执行安装；不能直接把 ZIP 路径传作包目录，也不能单独复制主 EXE 或 DLL。
 
 公开版 v1.3.1 首次升级的默认流程是手动删除旧插件目录并解压完整新包、保留配置根，随后由新 Mod 自动迁移主 CFG 并在验证后清除旧原件。发布清单协议与普通 updater 均阻止跨代自动安装；开发安装仍使用前述 PowerShell 入口。边界及配置接管顺序见[手动首次升级](update-system.md#v131-手动首次升级)。
@@ -55,7 +57,7 @@ pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <Flutter目录>
 
 普通 Flutter `build-windows` 输出通用 EXE，仍使用每用户 AppData。便携分发由 `build-release.ps1` 最后的规范打包步骤生成：`mods/bepinex/dist/mystia-steward-companion-windows-x64/` 及对应独立 ZIP。该目录使用 `mystia-steward-companion-portable.exe` 和 `portable-client-v1.manifest`，主程序字节与 Mod 包内客户端相同；完整格式与跨包校验见[发布流程](local-release.md#独立-windows-分发契约)。不要在普通构建树中手工改名或补标记来代替打包。
 
-需要只复查打包时，先准备当前源码对应的 Mod DLL、完整 Flutter Release 树及 updater，再运行 `pwsh -File mods/bepinex/tools/package-release.ps1`；可用其 `-CompanionDirectory`、`-UpdaterPath` 显式选择输入。此入口不重新编译，也不会清理污染输入；运行过的便携目录含 `client-data`，不得用作构建输入。客户端启动、迁移或窗口测试使用完整包的独占测试副本，不能直接在待分发目录生成真实偏好或凭据。
+需要只复查打包时，先准备当前源码对应的四个 IL DLL、已验证的 ReadyToRun Mod、完整 Flutter Release 树、自包含 Worker 及 updater，再运行 `pwsh -File mods/bepinex/tools/package-release.ps1`；可用其 `-CompanionDirectory`、`-WorkerDirectory`、`-UpdaterPath`、`-ReferenceDir` 显式选择输入。打包重新核验 `bin/Release/ready-to-run` 的证据、输入与输出身份，缺失或过期即停止，不回落到 IL。此入口不重新编译交付组件，也不会清理污染输入；运行过的便携目录含 `client-data`，不得用作构建输入。客户端启动、迁移或窗口测试使用完整包的独占测试副本，不能直接在待分发目录生成真实偏好或凭据。
 
 便携目录、原生存储及首次初始化 UI 是不同验证层次，命令与隔离来源规则集中在[验证指南](validation-guide.md#独立-windows-客户端验证)。`build-release.ps1` 的 Flutter/HTTP 和整包检查不隐含纯 Win32 存储专项、实际首次启动或跨电脑验收。
 

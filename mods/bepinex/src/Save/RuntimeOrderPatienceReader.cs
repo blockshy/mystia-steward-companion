@@ -64,6 +64,33 @@ internal static class RuntimeOrderPatienceReader
     internal static NightBusinessContext? Refresh(NightBusinessContext? context)
     {
         if (context == null || context.Orders.Count == 0) return context;
+        if (context.Orders.Count > 1) return RefreshMultiple(context);
+        // 仍取当前捕获快照（含原有清理过期项语义），先证明唯一再访问游戏对象。
+        // 本次只有一个待发布生命周期，其它桌位的耐心既不影响本行也不会被发布。
+        var lifecycle = context.Orders[0].OrderLifecycleSequence;
+        double? ratio = null;
+        try
+        {
+            if (context.OrdersReadComplete && string.IsNullOrEmpty(context.Error) && SpecialOrderRuntimeCapture.IsBusinessReady)
+            {
+                var rows = SpecialOrderRuntimeCapture.Snapshot(CapturedOrderMaxAge);
+                CapturedRuntimeSpecialOrder? target = null;
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    if (rows[i].OrderLifecycleSequence != lifecycle) continue;
+                    if (target != null) { target = null; break; }
+                    target = rows[i];
+                }
+                if (target != null) ratio = Read(target.OrderObject, target.ControllerObject, RuntimeOrderKind.Special, lifecycle);
+            }
+        }
+        catch { ratio = null; }
+        return ProjectSingle(context, ratio);
+    }
+
+    /// <summary>多稀客保留全体生命周期分组与重复检查，相关泛型查询仅在确有多单时执行。</summary>
+    private static NightBusinessContext RefreshMultiple(NightBusinessContext context)
+    {
         var values = new Dictionary<long, double?>();
         try
         {
@@ -88,6 +115,33 @@ internal static class RuntimeOrderPatienceReader
     internal static NormalBusinessContext? Refresh(NormalBusinessContext? context)
     {
         if (context == null || context.Orders.Count == 0) return context;
+        if (context.Orders.Count > 1) return RefreshMultiple(context);
+        var lifecycle = context.Orders[0].OrderLifecycleSequence;
+        double? ratio = null;
+        try
+        {
+            if (context.OrdersReadComplete && string.IsNullOrEmpty(context.Error) && NormalOrderRuntimeCapture.IsBusinessReady)
+            {
+                // 首个普客的 DTO 与捕获行不保证一一对应。必须检查整份快照里的同身份行数，
+                // 即使第一条指针有效也不能在尚未排除重复时读取，更不能猜测同桌的其它控制器。
+                var rows = NormalOrderRuntimeCapture.Snapshot(CapturedOrderMaxAge);
+                CapturedRuntimeNormalOrder? target = null;
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    if (rows[i].OrderLifecycleSequence != lifecycle) continue;
+                    if (target != null) { target = null; break; }
+                    target = rows[i];
+                }
+                if (target != null) ratio = Read(target.OrderObject, target.ControllerObject, RuntimeOrderKind.Normal, lifecycle);
+            }
+        }
+        catch { ratio = null; }
+        return ProjectSingle(context, ratio);
+    }
+
+    /// <summary>多普客保留全体生命周期分组；采集失败或相同身份出现多次时一律撤销相应观察。</summary>
+    private static NormalBusinessContext RefreshMultiple(NormalBusinessContext context)
+    {
         var values = new Dictionary<long, double?>();
         try
         {
@@ -110,6 +164,9 @@ internal static class RuntimeOrderPatienceReader
     /// <summary>同一类的活动生命周期由终态仓全局唯一分配；DTO自身重复身份时不附加任何观察值。</summary>
     internal static NightBusinessContext Project(NightBusinessContext context, IReadOnlyDictionary<long, double?> values)
     {
+        if (context.Orders.Count == 0) return context;
+        if (context.Orders.Count == 1)
+            return ProjectSingle(context, values.TryGetValue(context.Orders[0].OrderLifecycleSequence, out var single) ? single : null);
         var duplicates = context.Orders.GroupBy(order => order.OrderLifecycleSequence).Where(group => group.Count() != 1)
             .Select(group => group.Key).ToHashSet();
         var changed = false;
@@ -130,6 +187,9 @@ internal static class RuntimeOrderPatienceReader
 
     internal static NormalBusinessContext Project(NormalBusinessContext context, IReadOnlyDictionary<long, double?> values)
     {
+        if (context.Orders.Count == 0) return context;
+        if (context.Orders.Count == 1)
+            return ProjectSingle(context, values.TryGetValue(context.Orders[0].OrderLifecycleSequence, out var single) ? single : null);
         var duplicates = context.Orders.GroupBy(order => order.OrderLifecycleSequence).Where(group => group.Count() != 1)
             .Select(group => group.Key).ToHashSet();
         var changed = false;
@@ -147,6 +207,31 @@ internal static class RuntimeOrderPatienceReader
     }
 
     private static bool IsRatio(double? ratio) => ratio.HasValue && double.IsFinite(ratio.Value) && ratio is >= 0 and <= 1;
+
+    /// <summary>单稀客不需要构建重复键集合。只有耐心确实改变时才替换上下文和订单。</summary>
+    private static NightBusinessContext ProjectSingle(NightBusinessContext context, double? ratio)
+    {
+        var order = context.Orders[0];
+        if (!context.OrdersReadComplete || !string.IsNullOrEmpty(context.Error) || order.OrderLifecycleSequence <= 0
+            || order.HasServedFood && order.HasServedBeverage || !IsRatio(ratio)) ratio = null;
+        if (order.PatienceRemainingRatio == ratio) return context;
+        return new NightBusinessContext {
+            Place = context.Place, PlaceLabel = context.PlaceLabel, Orders = new(1) { Copy(order, ratio) },
+            ActiveRareGuests = context.ActiveRareGuests, ActiveRareGuestsReadComplete = context.ActiveRareGuestsReadComplete,
+            OrdersReadComplete = context.OrdersReadComplete, Source = context.Source, Error = context.Error,
+        };
+    }
+
+    /// <summary>单普客复用原有评价与送达门禁；现场读取失败时即撤销旧值，不能把旧比例用于调度。</summary>
+    private static NormalBusinessContext ProjectSingle(NormalBusinessContext context, double? ratio)
+    {
+        var order = context.Orders[0];
+        if (!context.OrdersReadComplete || !string.IsNullOrEmpty(context.Error) || order.OrderLifecycleSequence <= 0
+            || order.HasEvaluated || order.ReadyToEvaluate || order.HasServedFood && order.HasServedBeverage || !IsRatio(ratio)) ratio = null;
+        if (order.PatienceRemainingRatio == ratio) return context;
+        return new NormalBusinessContext { Orders = new(1) { Copy(order, ratio) },
+            OrdersReadComplete = context.OrdersReadComplete, Source = context.Source, Error = context.Error };
+    }
 
     /// <summary>完整复制原订单，只替换现场观察值，不能重建trace、点单时间、需求或任务配方。</summary>
     private static NightBusinessOrder Copy(NightBusinessOrder order, double? ratio) => new() {

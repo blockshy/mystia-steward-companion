@@ -22,6 +22,28 @@ internal sealed class RuntimeNormalOrderProjection
             _firstSeen.Clear();
             _generation = generation;
         }
+        if (orders is IReadOnlyList<NormalBusinessOrder> rows && rows.Count <= 1)
+        {
+            // 零行也要推进离场语义；随后同一地址再出现时，必须重新记录首次观察时间。
+            if (rows.Count == 0)
+            {
+                _firstSeen.Clear();
+                return new List<NormalBusinessOrder>();
+            }
+
+            // 该批确实只有一个来源，免建分组字典与键顺序表。先取旧时间，再淘汰其它键；
+            // 多单退为一单时，幸存订单保留时间，已离开订单不能在复用地址后继承旧时间。
+            var key = BuildOrderKey(rows[0]);
+            var alreadySeen = _firstSeen.TryGetValue(key, out var firstSeen);
+            if (!alreadySeen || _firstSeen.Count > 1)
+            {
+                _firstSeen.Clear();
+                if (!alreadySeen) firstSeen = now;
+                _firstSeen.Add(key, firstSeen);
+            }
+            // 单来源同样需要归一化无效身份、去重标签并独占输出列表，沿用完整归并规则。
+            return new List<NormalBusinessOrder>(1) { Merge(rows, firstSeen) };
+        }
         var groups = new Dictionary<string, List<NormalBusinessOrder>>(StringComparer.Ordinal);
         var keys = new List<string>();
         foreach (var order in orders)
@@ -79,9 +101,7 @@ internal sealed class RuntimeNormalOrderProjection
         var foodTags = new List<string>();
         var beverageTags = new List<string>();
         var sources = new List<string>();
-        var foodSet = new HashSet<string>(StringComparer.Ordinal);
-        var beverageSet = new HashSet<string>(StringComparer.Ordinal);
-        var sourceSet = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string>? foodSet = null, beverageSet = null, sourceSet = null;
         foreach (var order in orders)
         {
             first ??= order;
@@ -121,9 +141,9 @@ internal sealed class RuntimeNormalOrderProjection
             controller |= order.ControllerAvailable;
             automate |= order.CanAutomate;
             if (firstReason == null && !string.IsNullOrWhiteSpace(order.ActionBlockReason)) firstReason = order.ActionBlockReason;
-            foreach (var tag in order.FoodPreferenceTags) if (foodSet.Add(tag)) foodTags.Add(tag);
-            foreach (var tag in order.BeveragePreferenceTags) if (beverageSet.Add(tag)) beverageTags.Add(tag);
-            if (!string.IsNullOrWhiteSpace(order.Source) && sourceSet.Add(order.Source)) sources.Add(order.Source);
+            foreach (var tag in order.FoodPreferenceTags) AddUnique(foodTags, ref foodSet, tag);
+            foreach (var tag in order.BeveragePreferenceTags) AddUnique(beverageTags, ref beverageSet, tag);
+            if (!string.IsNullOrWhiteSpace(order.Source)) AddUnique(sources, ref sourceSet, order.Source);
         }
         if (first == null) throw new InvalidOperationException("不能合并空订单分组。");
         if (lifecycleConflict) lifecycle = -1;
@@ -162,8 +182,18 @@ internal sealed class RuntimeNormalOrderProjection
             ActionBlockReason = lifecycle <= 0 ? "订单活动生命周期身份缺失或冲突，暂不执行自动化。"
                 : automate ? "" : firstReason ?? "订单仍在 HUD 中，但未读取到可执行客人控制器。",
             FirstSeenAtUtc = firstSeen ?? first.FirstSeenAtUtc,
-            Source = string.Join("/", sources),
+            Source = sources.Count == 1 ? sources[0] : string.Join("/", sources),
         };
+    }
+
+    /// <summary>
+    /// 首笔普客一般只有少量偏好标签和一个来源。长度很小时直接按字符串的序数相等性查找；
+    /// 长列表只创建一次辅助集合，避免大量来源归并退化为平方级比较。输出始终按首次出现顺序独立保存。
+    /// </summary>
+    private static void AddUnique(List<string> ordered, ref HashSet<string>? seen, string value)
+    {
+        if (seen == null && ordered.Count >= 8) seen = new HashSet<string>(ordered, StringComparer.Ordinal);
+        if (seen != null ? seen.Add(value) : !ordered.Contains(value)) ordered.Add(value);
     }
 
     private static bool IsSpecificName(string? value)
