@@ -32,8 +32,6 @@ public sealed partial class AutomationCoordinator
             || J.Bool(state["manualResolutionRequired"])) return false;
 
         _awaitingBeverageSnapshot.Add(request.StateKey);
-        var index = (int)J.Num(request.Payload["cookerControllerIndex"], -1);
-        if (index >= 0) _usedCookers.Remove(index);
         return true;
     }
 

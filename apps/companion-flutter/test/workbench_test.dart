@@ -8,6 +8,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart' show FSwitch;
 import 'package:mystia_steward_companion/app/steward_app.dart';
+import 'package:mystia_steward_companion/app/workbench_model.dart'
+    show object, records;
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/features/settings.dart';
 
@@ -147,8 +149,15 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.textContaining('蘑菇').last);
     await tester.pump();
-    await tester.tap(find.text('设置已选 1 项'));
-    await tester.pump();
+    // 查看设备可以勾选，但数量框和框内确认按钮均为禁用状态。
+    expect(
+      tester
+          .widget<StewardIconButton>(
+            find.byKey(const ValueKey('inventory-bulk-confirm')),
+          )
+          .onPressed,
+      isNull,
+    );
     expect(model.writes, isEmpty);
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pumpWidget(const SizedBox());
@@ -164,12 +173,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.textContaining('蘑菇').last);
     await tester.pump();
-    await tester.tap(find.text('设置已选 1 项'));
+    await tester.tap(find.byKey(const ValueKey('inventory-bulk-confirm')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(model.writes, isEmpty);
-    await tester.tap(find.text('设置已选 1 项'));
+    await tester.tap(find.byKey(const ValueKey('inventory-bulk-confirm')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('确认'));
     await tester.pumpAndSettle();
@@ -208,7 +217,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.textContaining('蘑菇').last);
     await tester.pump();
-    await tester.tap(find.text('设置已选 1 项'));
+    await tester.tap(find.byKey(const ValueKey('inventory-bulk-confirm')));
     await tester.pumpAndSettle();
     model.snapshot = {...model.snapshot, 'runtimeDaySceneGeneration': 2};
     model.publish();
@@ -259,12 +268,19 @@ void main() {
   testWidgets('普通暂停可以重试，人工安全屏障不能通过重试绕过', (tester) async {
     final model = FixtureModel();
     addTearDown(model.dispose);
+    // 第一张现场订单使用有效的生命周期；诊断联结走原生身份，重试仍用协调器动作键。
+    final order = object(
+      records(model.recommendations['recommendations']).first['order'],
+    );
+    order['orderLifecycleSequence'] = 1;
     model.business = {
       ...model.business,
       'automation': {
         'rareDiagnostics': [
           {
             'orderKey': 'rare-paused',
+            'kind': 'rare',
+            'colorOrderIdentity': order,
             'title': '暂停订单',
             'paused': true,
             'manualResolutionRequired': false,
@@ -275,6 +291,7 @@ void main() {
     await launch(tester, model, const Size(1280, 800));
     await tester.tap(find.text('自动化状态'));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('重试暂停订单'));
     await tester.tap(find.text('重试暂停订单'));
     await tester.pumpAndSettle();
     expect(model.writes.single.$1, 'retry');
@@ -285,6 +302,8 @@ void main() {
         'rareDiagnostics': [
           {
             'orderKey': 'rare-paused',
+            'kind': 'rare',
+            'colorOrderIdentity': order,
             'title': '暂停订单',
             'paused': true,
             'manualResolutionRequired': true,

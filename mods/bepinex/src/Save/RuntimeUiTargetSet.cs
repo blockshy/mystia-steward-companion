@@ -49,7 +49,7 @@ internal sealed class RuntimeUiTargetSnapshot
         int beverageId,
         int cookerTypeId,
         string targetRevision,
-        int colorSlot = -1)
+        int colorSlot = -1, IEnumerable<int>? eligibleCookerIds = null)
     {
         ArgumentNullException.ThrowIfNull(orderTraceId);
         ArgumentNullException.ThrowIfNull(orderKey);
@@ -144,6 +144,8 @@ internal sealed class RuntimeUiTargetSnapshot
         RecipeId = recipeId;
         BeverageId = beverageId;
         CookerTypeId = cookerTypeId;
+        EligibleCookerIds = eligibleCookerIds == null ? null
+            : Array.AsReadOnly(CopyExactIds(eligibleCookerIds, 128, false, true, nameof(eligibleCookerIds)));
         TargetRevision = targetRevision;
         IdentityKey = $"{Kind}:{OrderTraceId}:{OrderLifecycleSequence}:{OrderKey}";
         _ingredientIds = normalizedIngredientIds;
@@ -188,6 +190,8 @@ internal sealed class RuntimeUiTargetSnapshot
     public int BeverageId { get; }
 
     public int CookerTypeId { get; }
+    /// <summary>当前订单的合格实物型号。旧版缺字段按类型，空集不声明任何厨具。</summary>
+    public IReadOnlyList<int>? EligibleCookerIds { get; }
 
     public string TargetRevision { get; }
 
@@ -214,6 +218,8 @@ internal sealed class RuntimeUiTargetSnapshot
             && RecipeId == other.RecipeId
             && BeverageId == other.BeverageId
             && CookerTypeId == other.CookerTypeId
+            && (EligibleCookerIds == null ? other.EligibleCookerIds == null
+                : other.EligibleCookerIds != null && EligibleCookerIds.SequenceEqual(other.EligibleCookerIds))
             && string.Equals(TargetRevision, other.TargetRevision, StringComparison.Ordinal)
             && _ingredientIds.SequenceEqual(other._ingredientIds)
             && _extraIngredientIds.SequenceEqual(other._extraIngredientIds);
@@ -288,6 +294,8 @@ internal sealed class RuntimeUiTargetSetSnapshot
     private readonly Dictionary<int, RuntimeUiTargetKinds> _ingredientClaims = new();
     private readonly Dictionary<int, RuntimeUiTargetKinds> _beverageClaims = new();
     private readonly Dictionary<int, RuntimeUiTargetKinds> _cookerClaims = new();
+    private readonly Dictionary<(int Type, int Model), RuntimeUiTargetKinds> _cookerModelClaims = new();
+    public bool HasCookerModelClaims => _cookerModelClaims.Count > 0;
 
     public static readonly RuntimeUiTargetSetSnapshot Disabled = new(
         generation: 0,
@@ -329,7 +337,16 @@ internal sealed class RuntimeUiTargetSetSnapshot
                 foreach (var ingredientId in target.IngredientIds) AddClaim(_ingredientClaims, ingredientId, target.Claim);
                 AddClaim(_beverageClaims, target.BeverageId, target.Claim);
             }
-            if (target.CookerHighlightEnabled) AddClaim(_cookerClaims, target.CookerTypeId, target.Claim);
+            if (target.CookerHighlightEnabled)
+            {
+                if (target.EligibleCookerIds == null) AddClaim(_cookerClaims, target.CookerTypeId, target.Claim);
+                else foreach (var model in target.EligibleCookerIds)
+                {
+                    var key = (target.CookerTypeId, model);
+                    _cookerModelClaims.TryGetValue(key, out var existingClaim);
+                    _cookerModelClaims[key] = existingClaim | target.Claim;
+                }
+            }
             if (!target.SeatHighlightEnabled || target.DeskCode < 0) continue;
             var combined = target.Claim;
             if (seatClaims.TryGetValue(target.DeskCode, out var existing)) combined |= existing.Claims;
@@ -377,6 +394,9 @@ internal sealed class RuntimeUiTargetSetSnapshot
     public RuntimeUiTargetKinds GetIngredientClaims(int ingredientId) => ReadClaim(_ingredientClaims, ingredientId);
     public RuntimeUiTargetKinds GetBeverageClaims(int beverageId) => ReadClaim(_beverageClaims, beverageId);
     public RuntimeUiTargetKinds GetCookerClaims(int cookerTypeId) => ReadClaim(_cookerClaims, cookerTypeId);
+    /// <summary>热路径使用发布时构建的复合索引，未知型号只能承载历史按类型的声明。</summary>
+    public RuntimeUiTargetKinds GetCookerClaims(int cookerTypeId, int modelId)
+        => GetCookerClaims(cookerTypeId) | _cookerModelClaims.GetValueOrDefault((cookerTypeId, modelId));
 
     /// <summary>
     /// 取得某个显示条目所有有效声明中最早的点单序号。普客与稀客共用生命周期计数器，

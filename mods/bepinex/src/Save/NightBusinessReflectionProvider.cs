@@ -603,6 +603,8 @@ internal sealed class NightBusinessReflectionProvider
             controller,
             RuntimeOrderKind.Special,
             out var orderLifecycleSequence);
+        var servedFood = RuntimeServedOrderItem.Read(readableOrder, food: true);
+        var servedBeverage = RuntimeServedOrderItem.Read(readableOrder, food: false);
         var result = new NightBusinessOrder
         {
             OrderLifecycleSequence = lifecycleAvailable ? orderLifecycleSequence : -1,
@@ -632,8 +634,13 @@ internal sealed class NightBusinessReflectionProvider
             ExtraFundByBuff = ReadNullableIntMember(controller, "ExtraFundByBuff"),
             WillPayMoney = ReadNullableBoolMember(controller, "WillPayMoney"),
             RemainingOrderCount = ReadNullableIntMember(controller, "RemainOrderCount"),
-            HasServedFood = ReadOrderServedState(readableOrder, "ServFood", "ServedFoodInAir"),
-            HasServedBeverage = ReadOrderServedState(readableOrder, "ServBeverage", "ServedBeverageInAir"),
+            FreeOrderCount = ReadNullableIntMember(controller, "FreeOrderCount"),
+            HasReorderOverride = RuntimeGuestReorderFacts.HasOverride(controller),
+            NextQueuedFreeOrder = RuntimeGuestReorderFacts.NextQueuedFreeOrder(controller),
+            HasServedFood = servedFood.Handled, HasServedBeverage = servedBeverage.Handled,
+            ServedFoodId = servedFood.Id, ServedFoodTagIds = servedFood.Tags, ServedFoodCookerId = servedFood.CookerId,
+            ServedFoodHasReorderPoison = servedFood.HasReorderPoison,
+            ServedBeverageId = servedBeverage.Id, ServedBeverageTagIds = servedBeverage.Tags,
             PatienceRemainingRatio = lifecycleAvailable
                 ? RuntimeOrderPatienceReader.Read(readableOrder, controller, RuntimeOrderKind.Special, orderLifecycleSequence) : null,
         };
@@ -756,6 +763,8 @@ internal sealed class NightBusinessReflectionProvider
                     () => DescribeOrderCandidate(captured.OrderObject, captured.ControllerObject));
                 continue;
             }
+            var servedFood = RuntimeServedOrderItem.Read(captured.OrderObject, food: true, captured.IsFulfilled);
+            var servedBeverage = RuntimeServedOrderItem.Read(captured.OrderObject, food: false, captured.IsFulfilled);
             var order = new NightBusinessOrder
             {
                 OrderLifecycleSequence = captured.OrderLifecycleSequence,
@@ -781,10 +790,13 @@ internal sealed class NightBusinessReflectionProvider
                 ExtraFundByBuff = activeGuest?.ExtraFundByBuff ?? ReadNullableIntMember(captured.ControllerObject, "ExtraFundByBuff"),
                 WillPayMoney = activeGuest?.WillPayMoney ?? ReadNullableBoolMember(captured.ControllerObject, "WillPayMoney"),
                 RemainingOrderCount = ReadNullableIntMember(captured.ControllerObject, "RemainOrderCount"),
-                HasServedFood = captured.IsFulfilled
-                    || (captured.OrderObject != null && ReadOrderServedState(captured.OrderObject, "ServFood", "ServedFoodInAir")),
-                HasServedBeverage = captured.IsFulfilled
-                    || (captured.OrderObject != null && ReadOrderServedState(captured.OrderObject, "ServBeverage", "ServedBeverageInAir")),
+                FreeOrderCount = ReadNullableIntMember(captured.ControllerObject, "FreeOrderCount"),
+                HasReorderOverride = RuntimeGuestReorderFacts.HasOverride(captured.ControllerObject),
+                NextQueuedFreeOrder = RuntimeGuestReorderFacts.NextQueuedFreeOrder(captured.ControllerObject),
+                HasServedFood = servedFood.Handled, HasServedBeverage = servedBeverage.Handled,
+                ServedFoodId = servedFood.Id, ServedFoodTagIds = servedFood.Tags, ServedFoodCookerId = servedFood.CookerId,
+                ServedFoodHasReorderPoison = servedFood.HasReorderPoison,
+                ServedBeverageId = servedBeverage.Id, ServedBeverageTagIds = servedBeverage.Tags,
                 PatienceRemainingRatio = RuntimeOrderPatienceReader.Read(captured.OrderObject, captured.ControllerObject,
                     RuntimeOrderKind.Special, captured.OrderLifecycleSequence),
             };
@@ -1000,8 +1012,19 @@ internal sealed class NightBusinessReflectionProvider
             ExtraFundByBuff = order.ExtraFundByBuff ?? fallbackOrder?.ExtraFundByBuff,
             WillPayMoney = order.WillPayMoney ?? fallbackOrder?.WillPayMoney,
             RemainingOrderCount = order.RemainingOrderCount ?? fallbackOrder?.RemainingOrderCount,
+            // 续单覆盖与免费余单是可立即改变的运行态。若重复来源冲突（含一侧读失败），
+            // 不借另一条成功记录将“本桌是否仍须概率判定”硬判为真或假。
+            FreeOrderCount = fallbackOrder == null || fallbackOrder.FreeOrderCount == order.FreeOrderCount ? order.FreeOrderCount : null,
+            HasReorderOverride = fallbackOrder == null || fallbackOrder.HasReorderOverride == order.HasReorderOverride
+                ? order.HasReorderOverride : null,
+            NextQueuedFreeOrder = fallbackOrder == null || fallbackOrder.NextQueuedFreeOrder == order.NextQueuedFreeOrder
+                ? order.NextQueuedFreeOrder : null,
             HasServedFood = order.HasServedFood,
             HasServedBeverage = order.HasServedBeverage,
+            ServedFoodId = order.ServedFoodId, ServedFoodTagIds = order.ServedFoodTagIds, ServedFoodCookerId = order.ServedFoodCookerId,
+            ServedFoodHasReorderPoison = fallbackOrder == null || fallbackOrder.ServedFoodHasReorderPoison == order.ServedFoodHasReorderPoison
+                ? order.ServedFoodHasReorderPoison : null,
+            ServedBeverageId = order.ServedBeverageId, ServedBeverageTagIds = order.ServedBeverageTagIds,
             // 仅保留本次已核实来源；失败不从较旧候选或同桌客人回填耐心。
             PatienceRemainingRatio = order.PatienceRemainingRatio,
         };
@@ -1034,16 +1057,6 @@ internal sealed class NightBusinessReflectionProvider
         if (string.Equals(order.Source, "OrderController", StringComparison.Ordinal)) score += 2;
         if (string.Equals(order.Source, "ServePanel", StringComparison.Ordinal)) score += 1;
         return score;
-    }
-
-    private static bool ReadOrderServedState(object order, params string[] memberNames)
-    {
-        foreach (var memberName in memberNames)
-        {
-            if (GetMemberValue(order, memberName) != null) return true;
-        }
-
-        return false;
     }
 
     private static bool ReadOrderFreeState(object order)

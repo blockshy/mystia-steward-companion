@@ -581,7 +581,7 @@ namespace MystiaStewardCompanion.Save
         public string ControllerIdentity { get; init; } = "";
     }
     internal sealed class RuntimeCookerControllerState
-    { public bool CouldOpen = true; public bool IsEmptyDesk; public IReadOnlyList<int> TypeIds = new[] { 1 }; }
+    { public bool CouldOpen = true; public bool IsEmptyDesk; public object Cooker = new(); public IReadOnlyList<int> TypeIds = new[] { 1 }; }
     internal sealed class TestController
     {
         public NightScene.UI.CookingUtility.CookAnimator visual = null!;

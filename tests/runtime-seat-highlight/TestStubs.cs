@@ -1186,10 +1186,15 @@ namespace NightScene.Tiles
         public Tilemap interactable { get; set; } = new();
         public DEYU.UniversalUISystem.UIElementCluster onSelection { get; set; } = new();
         public Dictionary<int, (InteractableTile Tile, Vector3Int Position)> Desks { get; } = new();
+        // 与正式 interop 属性同名；模拟管理器仍在而原生桌位字典已被撤回的拆场窗口。
+        public bool TablesReleased { get; set; }
+        public Dictionary<int, (InteractableTile Tile, Vector3Int Position)>? allGuestTables => TablesReleased ? null : Desks;
+        public int DeskReads { get; private set; }
 
         public InteractableTile? GetCustomerDesk(int deskCode, out Vector3Int position)
         {
-            if (Desks.TryGetValue(deskCode, out var desk))
+            DeskReads++;
+            if (allGuestTables!.TryGetValue(deskCode, out var desk))
             {
                 position = desk.Position;
                 return desk.Tile;

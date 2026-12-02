@@ -162,7 +162,7 @@ void main() {
             Column(
               children: [
                 // 自动化信息属于壳层页头，正文高度预算只约束实际经营内容。
-                ServiceAutomationHeader(model),
+                ServiceBarrierAction(model),
                 SizedBox(height: height, child: ServicePage(model)),
               ],
             ),

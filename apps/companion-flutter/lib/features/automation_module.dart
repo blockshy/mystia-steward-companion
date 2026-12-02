@@ -13,15 +13,17 @@ class AutomationModule extends StatelessWidget {
   const AutomationModule(this.model, {super.key});
   final WorkbenchModel model;
 
-  Widget _toggle(String key, String title) => SettingToggle(
-    title,
-    model.profile[key] == true,
-    model.canEdit ? (value) => model.updateProfile({key: value}) : null,
-    key: ValueKey(key),
-  );
+  Widget _toggle(String key, String title, {String? description}) =>
+      SettingToggle(
+        title,
+        model.profile[key] == true,
+        model.canEdit ? (value) => model.updateProfile({key: value}) : null,
+        key: ValueKey(key),
+        description: description,
+      );
 
   /// 普客与稀客的并发数各自保存；重试和回滚仍使用同一份共享字段。
-  /// 同一个字段分别出现在两类步骤中，不能拆成两个虚假的独立配置值。
+  /// 每个字段仅有一个编辑入口，恢复设置以同一套上限分别约束两类订单。
   Widget _number(
     String group,
     String key,
@@ -45,20 +47,39 @@ class AutomationModule extends StatelessWidget {
   /// autoMaxRollbacks 计的是订单重新规划，不会回滚存档、退回材料或撤销已提交的操作。
   /// 页面只保留设置时必须知道的生效条件与零值含义；清零、恢复和人工确认边界在
   /// 完整帮助中说明。删减说明不改变共享字段、可编辑权限、取值范围或保存调用。
-  List<Widget> _recovery(String group) => [
-    const SizedBox(height: 8),
-    _number(group, 'autoMaxStepRetries', '同一步骤失败上限（共享）', 3, 1, 10),
+  List<Widget> _recovery() => [
+    _number('shared', 'autoMaxStepRetries', '同一步骤失败上限', 3, 1, 10),
     Text(
       '启用出错暂停时生效；首次失败计入。',
-      key: ValueKey('$group-step-failure-help'),
+      key: const ValueKey('shared-step-failure-help'),
       style: StewardText.caption,
     ),
-    _number(group, 'autoMaxRollbacks', '重新安排次数上限（共享）', 2, 0, 5),
+    _number('shared', 'autoMaxRollbacks', '重新安排次数上限', 2, 0, 5),
     Text(
       '达到上限即暂停；0 表示不自动重新安排。',
-      key: ValueKey('$group-replanning-help'),
+      key: const ValueKey('shared-replanning-help'),
       style: StewardText.caption,
     ),
+  ];
+
+  /// 完成订单与取送子步骤由宿主按原有规则一起保存。缩进与说明使双向联动可见，
+  /// 保留从子步骤直接启用父项的原入口，避免为同一次操作另设确认步骤。
+  List<Widget> _steps(String prefix, String lastStep, String lastLabel) => [
+    _toggle('${prefix}StartCooking', '开始烹饪'),
+    _toggle(
+      '${prefix}CompleteOrder',
+      '完成订单',
+      description: '关闭时一并关闭下方两项，启用任一子步骤会开启完成订单。',
+    ),
+    for (final step in {
+      '${prefix}TakeBeverage': '取送酒水',
+      lastStep: lastLabel,
+    }.entries)
+      Padding(
+        padding: const EdgeInsets.only(left: 12),
+        child: _toggle(step.key, step.value),
+      ),
+    _toggle('${prefix}StopOnError', '出错暂停'),
   ];
 
   @override
@@ -84,30 +105,15 @@ class AutomationModule extends StatelessWidget {
       ),
       Section('普客自动化', [
         _toggle('autoNormalOrderEnabled', '自动处理普客'),
-        for (final entry in const {
-          'autoNormalStartCooking': '开始烹饪',
-          'autoNormalCompleteOrder': '完成订单',
-          'autoNormalTakeBeverage': '取送酒水',
-          'autoNormalDeliverFood': '送出料理',
-          'autoNormalStopOnError': '出错暂停',
-        }.entries)
-          _toggle(entry.key, entry.value),
+        ..._steps('autoNormal', 'autoNormalDeliverFood', '送出料理'),
         _number('normal', 'autoNormalConcurrency', '普客并发数', 3, 1, 6),
-        ..._recovery('normal'),
       ]),
       Section('稀客自动化', [
         _toggle('autoRareOrderEnabled', '自动处理稀客'),
-        for (final entry in const {
-          'autoPrepStartCooking': '开始烹饪',
-          'autoPrepCompleteOrder': '完成订单',
-          'autoPrepTakeBeverage': '取送酒水',
-          'autoPrepCollectCooking': '收取料理',
-          'autoPrepStopOnError': '出错暂停',
-        }.entries)
-          _toggle(entry.key, entry.value),
+        ..._steps('autoPrep', 'autoPrepCollectCooking', '收取料理'),
         _number('rare', 'autoRareConcurrency', '稀客并发数', 2, 1, 4),
-        ..._recovery('rare'),
       ]),
+      Section('共享恢复设置', _recovery()),
     ],
   );
 }

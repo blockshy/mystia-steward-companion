@@ -92,7 +92,7 @@ internal static class CookingIngredientWaitTests
         var source = File.ReadAllText(Path.Combine(root!.FullName, "mods/bepinex/src/Save/RuntimeOrderPreparationService.Cooking.cs"));
         var inventoryCheck = source.IndexOf("if (!HasEnoughIngredients(ingredientIds", StringComparison.Ordinal);
         var waitingReturn = source.IndexOf("return CookingStartResult.WaitForIngredients(", StringComparison.Ordinal);
-        var deduction = source.IndexOf("InvokeRuntimeStorageOut(\"IngredientOut\"", StringComparison.Ordinal);
+        var deduction = source.IndexOf("couldReturnIngredients = CommitCookingPayment(", StringComparison.Ordinal);
         var setCook = source.IndexOf("InvokeInstance(cookController, \"SetCook\"", StringComparison.Ordinal);
         Check(inventoryCheck >= 0 && waitingReturn > inventoryCheck && deduction > waitingReturn && setCook > deduction,
             "可恢复缺料返回必须在实际扣料和SetCook之前，不能覆盖已提交分支。");

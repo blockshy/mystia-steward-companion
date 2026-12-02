@@ -382,9 +382,9 @@ public sealed class RuntimeNormalOrderSnapshotService
 
         // 固定阶段名只计数值；关闭诊断时 scope 不读时钟，不为每个字段输出日志。
         using var stateScope = RuntimePerformanceDiagnostics.MeasureStage("capture.normal.state");
-        // 依次采样六个财务字段、送达/评价和耐心。组间顺序与原生读取顺序相同，避免同步
+        // 依次采样财务与余单字段、送达/评价和耐心。组间顺序与原生读取顺序相同，避免同步
         // 回调或换单时观察到不同状态。使用固定 getter 名，兼容读取不必按订单拼接字符串。
-        int? fund, baseFund, maxFund, extraFund, remaining;
+        int? fund, baseFund, maxFund, extraFund, remaining, freeCount;
         bool? willPay, freeOrder;
         using (RuntimePerformanceDiagnostics.MeasureFrameDetail("capture.normal.finance"))
         {
@@ -398,12 +398,20 @@ public sealed class RuntimeNormalOrderSnapshotService
             extraFund = ReadNullableIntMember("ExtraFundByBuff", "get_ExtraFundByBuff", financeSources);
             willPay = ReadNullableBoolMember("WillPayMoney", "get_WillPayMoney", financeSources);
             remaining = ReadNullableIntMember("RemainOrderCount", "get_RemainOrderCount", financeSources);
+            freeCount = ReadNullableIntMember("FreeOrderCount", "get_FreeOrderCount", financeSources);
         }
         bool servedFood, servedBeverage, ready, evaluated;
+        bool? servedFoodPoison;
+        int? servedBeverageId;
         using (RuntimePerformanceDiagnostics.MeasureFrameDetail("capture.normal.service"))
         {
-            servedFood = SafeGet(readableOrder, "ServFood") != null || SafeGet(readableOrder, "ServedFoodInAir") != null;
-            servedBeverage = SafeGet(readableOrder, "ServBeverage") != null || SafeGet(readableOrder, "ServedBeverageInAir") != null;
+            // 复用同次落桌观察，不以飞行中的商品或固定点单的目标编号替代实际供给。
+            var tableFood = SafeGet(readableOrder, "ServFood");
+            servedFood = tableFood != null || SafeGet(readableOrder, "ServedFoodInAir") != null;
+            var tableBev = SafeGet(readableOrder, "ServBeverage");
+            servedBeverage = tableBev != null || SafeGet(readableOrder, "ServedBeverageInAir") != null;
+            servedFoodPoison = RuntimeServedOrderItem.ReadDeliveredFoodPoison(tableFood);
+            servedBeverageId = RuntimeServedOrderItem.ReadDeliveredId(tableBev, false);
             ready = RuntimeReflectionUtility.ToBool(SafeGet(readableOrder, "IsFullfilled"));
             evaluated = RuntimeReflectionUtility.ToBool(SafeGet(controller, "HasEvaluated") ?? SafeInvoke(controller, "get_HasEvaluated"));
         }
@@ -432,12 +440,17 @@ public sealed class RuntimeNormalOrderSnapshotService
             ExtraFundByBuff = extraFund,
             WillPayMoney = willPay,
             RemainingOrderCount = remaining,
+            FreeOrderCount = freeCount,
+            HasReorderOverride = RuntimeGuestReorderFacts.HasOverride(controller),
+            NextQueuedFreeOrder = RuntimeGuestReorderFacts.NextQueuedFreeOrder(controller),
             FoodId = facts.FoodId,
             FoodName = facts.FoodName,
             BeverageId = facts.BeverageId,
             BeverageName = facts.BeverageName,
             HasServedFood = servedFood,
             HasServedBeverage = servedBeverage,
+            ServedFoodHasReorderPoison = servedFoodPoison,
+            ServedBeverageId = servedBeverageId,
             ReadyToEvaluate = ready,
             HasEvaluated = evaluated,
             PatienceRemainingRatio = patience,

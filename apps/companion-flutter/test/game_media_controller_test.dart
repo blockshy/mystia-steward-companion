@@ -16,6 +16,7 @@ class _MediaTransport implements CompanionTransport, CompanionImageTransport {
   String phase = 'ready', generation = 'generation-a';
   int manifestReads = 0, imageReads = 0, reloads = 0;
   int count = 1;
+  bool includeCookers = false;
   bool corrupt = false,
       duplicate = false,
       failReload = false,
@@ -63,7 +64,13 @@ class _MediaTransport implements CompanionTransport, CompanionImageTransport {
         return {
           'version': 1,
           'generation': generation,
-          'items': [...items, if (duplicate) items.first],
+          'items': [
+            ...items,
+            if (duplicate) items.first,
+            if (includeCookers)
+              for (final kind in ['cooker', 'cooker-model'])
+                {...items.first, 'kind': kind, 'key': '$kind:1', 'id': 1},
+          ],
           'recipes': [
             {
               'foodId': 0,
@@ -119,6 +126,19 @@ Future<void> _turn() => Future<void>.delayed(Duration.zero);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('标准类型与同号实物采用两个清单条目和两个独立图片请求', () async {
+    final transport = _MediaTransport()..includeCookers = true;
+    final controller = GameMediaController()..bind(_api(transport));
+    addTearDown(controller.dispose);
+    await controller.synchronize();
+    for (final kind in ['cooker', 'cooker-model']) {
+      expect(controller.imageFor(kind, 1), isNull);
+      await _turn();
+      expect(controller.imageFor(kind, 1), isNotNull);
+    }
+    expect(controller.imageFor('cooker-model', 5001), isNull);
+    expect(transport.imageReads, 2);
+  });
   test('已缓存宿主启动只核验清单，不伪装成重新提取，完成前不提前就绪', () async {
     final transport = _MediaTransport()..manifestWait = Completer<void>();
     final controller = GameMediaController()..bind(_api(transport));

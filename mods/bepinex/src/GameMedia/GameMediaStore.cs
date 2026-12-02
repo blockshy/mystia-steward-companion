@@ -19,7 +19,7 @@ internal sealed class GameMediaStore
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
         { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict };
     private static readonly HashSet<string> Kinds = new(StringComparer.Ordinal)
-        { "food", "beverage", "ingredient", "cooker", "rare-guest", "normal-group" };
+        { "food", "beverage", "ingredient", "cooker", "cooker-model", "rare-guest", "normal-group" };
     private readonly string _root;
     private readonly object _ioGate = new();
     private sealed record Current(string Generation, string SourceFingerprint, string ManifestSha256);
@@ -278,7 +278,7 @@ internal sealed class GameMediaStore
                     var entries = Directory.GetFileSystemEntries(directory);
                     if (entries.Any(path => Directory.Exists(path)
                         || (Path.GetFileName(path) is not ("manifest.json" or "startup.json") && !Regex.IsMatch(Path.GetFileName(path),
-                            "^(food|beverage|ingredient|cooker|rare-guest|normal-group)-[0-9]+\\.png$")))) continue;
+                            "^(food|beverage|ingredient|cooker|cooker-model|rare-guest|normal-group)-[0-9]+\\.png$")))) continue;
                     foreach (var path in entries) CheckPath(path);
                     foreach (var path in entries) File.Delete(path);
                     Directory.Delete(directory, recursive: false);

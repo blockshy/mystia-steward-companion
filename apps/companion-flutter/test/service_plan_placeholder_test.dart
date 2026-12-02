@@ -137,7 +137,7 @@ void main() {
 
   for (final (width, scale) in [(640.0, 1.0), (640.0, 1.5), (390.0, 1.5)]) {
     for (final rare in [true, false]) {
-      testWidgets('典型方案替换等结构占位，后续位置不动 $width/$scale rare=$rare', (
+      testWidgets('紧凑占位由实际方案替换，后续刷新不反复预留 $width/$scale rare=$rare', (
         tester,
       ) async {
         final model = FixtureModel(desktop: width >= 640, orderCount: 0);
@@ -185,9 +185,15 @@ void main() {
         await tester.pump();
         expect(find.byType(ServicePlanPlaceholder), findsNothing);
         expect(find.text('海鲜汤'), findsOneWidget);
+        final ready = tester.getTopLeft(
+          find.byKey(const ValueKey('next-order-position')),
+        );
+        expect(ready.dy, greaterThan(before.dy));
+        model.publish();
+        await tester.pump();
         expect(
           tester.getTopLeft(find.byKey(const ValueKey('next-order-position'))),
-          before,
+          ready,
         );
         expect(find.byType(AnimatedSize), findsNothing);
         expect(tester.takeException(), isNull);
@@ -239,7 +245,30 @@ void main() {
     expect(model.writes, isEmpty);
   });
 
-  testWidgets('经历等待的列表行滚出再返回保留布局下限，移除后销毁', (tester) async {
+  testWidgets('普客原点单被制作约束阻断时只显示原因与原菜酒', (tester) async {
+    final model = FixtureModel(desktop: false, orderCount: 0);
+    addTearDown(model.dispose);
+    final row = {
+      ..._row(false, pending: false),
+      'displayPlans': <DataMap>[],
+      'blockedMessages': ['缺少蒸锅'],
+      'selectionMessage': '缺少蒸锅',
+    };
+    await open(
+      tester,
+      model,
+      ServiceOrderSummary(model, row, rare: false),
+      390,
+      1.5,
+    );
+    expect(find.text('缺少蒸锅'), findsOneWidget);
+    expect(find.text('原料理：真实原点料理'), findsOneWidget);
+    expect(find.text('原酒水：真实原点酒水'), findsOneWidget);
+    expect(find.text('海鲜汤'), findsNothing);
+    expect(find.text('方案'), findsNothing);
+  });
+
+  testWidgets('已就绪行滚出再返回按正文重建，无须保活以记住占位高度', (tester) async {
     final model = FixtureModel(desktop: false, orderCount: 0);
     final scroll = ScrollController();
     addTearDown(model.dispose);
@@ -276,12 +305,12 @@ void main() {
       390,
       1.5,
     );
-    final state = tester.state(find.byType(ServicePlanRegion));
     final pendingHeight = tester.getSize(find.byKey(cardKey)).height;
     row = _row(true, pending: false);
     model.publish();
     await tester.pump();
-    expect(tester.getSize(find.byKey(cardKey)).height, pendingHeight);
+    final readyHeight = tester.getSize(find.byKey(cardKey)).height;
+    expect(readyHeight, greaterThan(pendingHeight));
 
     await tester.scrollUntilVisible(
       find.byKey(endKey),
@@ -291,19 +320,16 @@ void main() {
     await tester.pump();
     expect(scroll.offset, greaterThan(1000));
     expect(find.byKey(cardKey).hitTestable(), findsNothing);
-    expect(state.mounted, isTrue);
     scroll.jumpTo(0);
     await tester.pump();
-    expect(tester.state(find.byType(ServicePlanRegion)), same(state));
-    expect(tester.getSize(find.byKey(cardKey)).height, pendingHeight);
+    expect(tester.getSize(find.byKey(cardKey)).height, readyHeight);
     expect(find.byType(ServicePlanPlaceholder), findsNothing);
     expect(find.text('海鲜汤'), findsOneWidget);
 
-    // 保活仅保存该行的布局状态，现场订单删除后必须销毁，不能残留旧方案或无限累积。
+    // 现场撤单时，任何窗口都不能保留上一单的方案。
     includeOrder = false;
     model.publish();
     await tester.pump();
-    expect(state.mounted, isFalse);
     expect(find.byKey(cardKey), findsNothing);
     expect(find.text('海鲜汤'), findsNothing);
     expect(tester.takeException(), isNull);

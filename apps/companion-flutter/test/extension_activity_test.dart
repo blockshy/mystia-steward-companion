@@ -11,6 +11,7 @@ import 'package:mystia_steward_companion/ui/module_switch_row.dart';
 import 'package:mystia_steward_companion/ui/page_activity.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
+import 'support/select_option.dart';
 import 'support/fixture_model.dart';
 
 /// 扩展提示只验证真实 DTO 形状的展示投影，不连接 HTTP 或启动游戏。
@@ -133,7 +134,7 @@ void main() {
     await open(tester, fixture, channel);
     expect(channel.value, isNull);
     expect(find.text('ready'), findsNothing);
-    expect(find.text('进行中'), findsNWidgets(2));
+    expect(find.text('进行中'), findsOneWidget);
     await tab(tester, '稀客邀请');
     expect(channel.value, isNull);
     expect(find.text('当前日间场景没有新的可邀请稀客。'), findsNothing);
@@ -149,7 +150,10 @@ void main() {
       tester.widget<ModuleSwitchRow>(find.byType(ModuleSwitchRow)).explanation,
       contains('未知库存不会按零处理'),
     );
-    expect(find.byKey(const ValueKey('inventory-items')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('inventory-items-ingredient')),
+      findsOneWidget,
+    );
     expect(fixture.writes, isEmpty);
     expect(tester.takeException(), isNull);
   });
@@ -264,8 +268,7 @@ void main() {
     };
     fixture.resources['/missions/available'] = valid;
     await open(tester, fixture, channel);
-    await tester.tap(find.text('可接取'));
-    await tester.pumpAndSettle();
+    await chooseSelectValue(tester, 'mission-status-select', 'available');
     expect(channel.value?.message, '等待读取存档');
     expect(channel.value?.error, isFalse);
     expect(find.textContaining('mission-runtime-not-ready'), findsNothing);

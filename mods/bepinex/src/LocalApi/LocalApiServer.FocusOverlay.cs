@@ -53,11 +53,18 @@ internal sealed partial class LocalApiServer
         try { media = _gameMediaService?.Manifest(); }
         catch (MystiaStewardCompanion.GameMedia.GameMediaException) { }
         var colors = gameUiTargets["orderColors"]?.ToJsonString() ?? "";
-        var scope = new GameFocusOverlaySourceScope(frame.SourceContext.ToJsonString(), frame.CatalogJson);
+        var scope = GameFocusOverlaySourceScope.FromContext(frame.SourceContext, frame.CatalogJson);
+        // 使用发布本业务帧时的权威偏好；副设备的本地草稿或旧帧都不能恢复已撤销的色条。
+        bool BandEnabled(string kind) => J.Bool(frame.Preferences["gameUiEnabled"])
+            && J.Bool(frame.Preferences[kind + "GameUiEnabled"]) && J.Bool(frame.Preferences[kind + "OrderColorBandEnabled"]);
+        var rareBand = BandEnabled("rare");
+        var normalBand = BandEnabled("normal");
         if (ReferenceEquals(result, _focusPlanResult)
             && ReferenceEquals(media, _focusPlanMedia) && colors == _focusPlanColors
-            && _focusPreparedPlans?.SourceScope == scope) return _focusPreparedPlans;
-        var plans = GameFocusOverlayProjection.Capture(frame.Snapshot, result, frame.Data, media, gameUiTargets, scope);
+            && _focusPreparedPlans?.SourceScope == scope && _focusPreparedPlans.RareColorBand == rareBand
+            && _focusPreparedPlans.NormalColorBand == normalBand) return _focusPreparedPlans;
+        var plans = GameFocusOverlayProjection.Capture(frame.Snapshot, result, frame.Data, media, gameUiTargets, scope)
+            with { RareColorBand = rareBand, NormalColorBand = normalBand };
         _focusPreparedPlans = plans;
         _focusPlanResult = result;
         _focusPlanMedia = media;

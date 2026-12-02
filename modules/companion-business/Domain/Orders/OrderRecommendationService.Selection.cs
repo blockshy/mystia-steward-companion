@@ -79,6 +79,24 @@ public static partial class OrderRecommendationService
             p.Evaluation, p.FoodValue.NativeNegativeTags);
     }
     private static string IngredientLabel(double id) => id == 5002 ? "噗噗呦果" : id == 5005 ? "辣椒水" : $"#{Key(id)}";
+
+    /// <summary>保留每侧最高喜恶贡献及能触发事件保底的候选，满足原有硬约束后再进入精确配对。</summary>
+    private static JsonObject[] AddNightCandidates(JsonObject[] baseline, JsonObject[] candidates, JsonObject demand,
+        JsonObject context, bool food)
+    {
+        var customer = Obj(demand["customer"]);
+        var active = Numbers(context["nightEffectIds"]).ToHashSet();
+        var tag = Str(context[food ? "nightCultureTag" : "nightAlcoholTag"]);
+        var floor = active.Contains(food ? 24 : 62);
+        var nativeFloors = context[food ? "nightFoodFloors" : "nightDrinkFloors"];
+        var eligible = candidates.Where(c => NormalTargetSelector.NoHardFailures(c))
+            .Select(c => (Candidate: c, Floor: Math.Max(floor && Strings(c["activeTags"]).Contains(tag) ? 4 : 0,
+                    NightCookerEvaluation.MatchedFloor(nativeFloors, Strings(c["activeTags"]))),
+                Tune: NightCookerEvaluation.PreferenceScore(c, customer, food))).ToArray();
+        return baseline.Concat(eligible.Where(x => x.Floor > 0).OrderByDescending(x => x.Floor).ThenBy(x => Num(x.Candidate[food ? "recipe" : "beverage"]?["price"]))
+            .Take(12).Select(x => x.Candidate)).Concat(eligible.OrderByDescending(x => x.Tune)
+            .ThenBy(x => Num(x.Candidate[food ? "recipe" : "beverage"]?["price"])).Take(16).Select(x => x.Candidate)).Distinct().ToArray();
+    }
     private static JsonObject AddReasons(JsonObject plan, JsonObject rule, JsonObject sort, JsonObject? planning = null)
     {
         // 私有调用方传入本轮刚生成的独立方案，可直接补充解释；不是外部输入或候选缓存值。

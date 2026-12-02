@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart' as material;
+import 'package:mystia_steward_companion/features/menu_recipe_media.dart';
 import 'package:mystia_steward_companion/features/service_menu_adapter.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/menu_item_content.dart';
@@ -71,6 +72,29 @@ void main() {
       home: child,
     );
   }
+
+  test('厨具后缀保留即时、极短和小数耗时，缺实物或时长时保留原名', () {
+    const name = '核能·烤架';
+    for (final (seconds, expected) in [
+      (6, '$name | 约6秒'),
+      (6.5, '$name | 约6.5秒'),
+      (1.005, '$name | 约1.01秒'),
+      (2.675, '$name | 约2.68秒'),
+      (9.9949, '$name | 约9.99秒'),
+      (9.995, '$name | 约10秒'),
+      (.01, '$name | 约0.01秒'),
+      (.001, '$name | 不足0.01秒'),
+      (-0.0, '$name | 约0秒'),
+      (-1, name),
+      (double.nan, name),
+      (null, name),
+    ]) {
+      final method = {'cookerModelId': 0, 'estimatedBaseCookSeconds': seconds};
+      expect(serviceCookerLabel(method, name), expected);
+      expect(serviceCookerLabel(method, name, showCookTime: false), name);
+    }
+    expect(serviceCookerLabel({'estimatedBaseCookSeconds': 6}, name), name);
+  });
 
   // 特殊成品没有可伪造的普通配方；必须明确区分现场制作基底和保温箱成品。
   for (final stored in [false, true]) {
@@ -157,9 +181,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('竹笋海鲜味噌汤'), findsOneWidget);
-        expect(find.text('豆腐|无限'), findsNWidgets(2));
-        expect(find.text('海苔|未知'), findsOneWidget);
-        expect(find.text('蘑菇|3'), findsOneWidget);
+        expect(find.text('豆腐 | 无限'), findsNWidgets(2));
+        expect(find.text('海苔 | 未知'), findsOneWidget);
+        expect(find.text('蘑菇 | 3'), findsOneWidget);
         expect(find.text('标价 55'), findsOneWidget);
         expect(find.text('基础成本 12'), findsOneWidget);
         expect(find.text('材料成本 18'), findsOneWidget);
@@ -284,7 +308,7 @@ void main() {
       for (final name in names)
         tester.getRect(
           find.byWidgetPredicate(
-            (widget) => widget is OrderTag && widget.text == '$name|未知',
+            (widget) => widget is OrderTag && widget.text == '$name | 未知',
           ),
         ),
     ];
@@ -728,9 +752,9 @@ void main() {
           scale: 1.5,
         ),
       );
-      expect(find.text('豆腐|未知'), findsNWidgets(2));
-      expect(find.text('海苔|未知'), findsNWidgets(2));
-      expect(find.text('松露|未知'), findsNWidgets(2));
+      expect(find.text('豆腐 | 未知'), findsNWidgets(2));
+      expect(find.text('海苔 | 未知'), findsNWidgets(2));
+      expect(find.text('松露 | 未知'), findsNWidgets(2));
       expect(find.text('+'), findsOneWidget);
       expect(
         find.descendant(

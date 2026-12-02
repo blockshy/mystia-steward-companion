@@ -1696,15 +1696,16 @@ internal static partial class RuntimeOrderPreparationService
             var eventManager = GetExactSingletonInstance(EventManagerTypeName);
             var freeMethod = eventManager == null
                 ? null
-                : FindExactInstanceMethod(eventManager.GetType(), "get_IsFreeBevServe", 0, typeof(bool));
+                : InvocationMetadata.FindExactMethod(eventManager.GetType(), "get_IsFreeBevServe",
+                    BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes);
             var extraMethod = eventManager == null
                 ? null
-                : FindExactInstanceMethod(eventManager.GetType(), "get_ExtraCostBevs", 0, typeof(int));
+                : InvocationMetadata.FindExactMethod(eventManager.GetType(), "get_ExtraCostBevs",
+                    BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes);
             if (eventManager == null
                 || freeMethod?.Invoke(eventManager, null) is not bool freeValue
                 || extraMethod?.Invoke(eventManager, null) is not int extraValue
-                || extraValue < 1
-                || extraValue > 64)
+                || extraValue < 1)
             {
                 diagnostic = "EventManager 酒水免费/额外消耗规则形态或值域无效。";
                 return false;

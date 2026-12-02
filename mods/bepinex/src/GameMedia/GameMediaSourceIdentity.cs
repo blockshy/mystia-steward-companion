@@ -12,7 +12,8 @@ namespace MystiaStewardCompanion.GameMedia;
 internal sealed record GameMediaSourceIdentity(string SourceFingerprint, string? StartupFingerprint,
     string? StartupFailureReason = null, int BundleCount = 0)
 {
-    internal const string AlgorithmVersion = "notebook-pixel-avatar-v1-sprite-mesh-128";
+    // 启动凭据也包含提取版本。新增实物型号后必须撤销只有五种类型图的旧代，否则主菜单会提前接受残缺清单。
+    internal const string AlgorithmVersion = "notebook-pixel-avatar-v1-sprite-mesh-128-cooker-model-v1";
     // 当前完整 DLC 安装实测有 7,934 个资源包，旧 4,096 上限会使每次启动永久失去复用凭据。
     // 这里约束的是后台读取的文件元数据条目，不是图片数量；保留 65,536 的独立有界容量，
     // 允许游戏资源增长，同时防止异常目录造成无界枚举/排序。图片本身仍遵守 Store 的严格上限。
@@ -30,7 +31,7 @@ internal sealed record GameMediaSourceIdentity(string SourceFingerprint, string?
             throw new InvalidDataException("游戏资源索引大小不在预期范围。");
         using var sha256 = SHA256.Create();
         var catalogHash = Convert.ToHexString(sha256.ComputeHash(stream));
-        // 保持原有 source 指纹字节公式，旧 PNG 仍能在真实目录通过后原代升级启动凭据。
+        // 指纹同时绑定提取规则和游戏资源，任一变化都会使原代失效。
         var source = Hash(AlgorithmVersion + "\n" + unityVersion + "\n" + applicationVersion + "\n" + catalogHash);
         if (!ValidLabels(activeDlcLabels)) return new(source, null, "dlc-state-unavailable");
         var files = new List<BundleStamp>();

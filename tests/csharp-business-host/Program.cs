@@ -212,6 +212,8 @@ static JsonElement Profile()
 {
     var fields = new[] { "automationEnabled", "gameUiEnabled", "rareGuestParticipationModuleEnabled", "autoRareOrderEnabled", "autoNormalOrderEnabled", "autoNormalTakeBeverage", "autoNormalStartCooking", "autoNormalDeliverFood", "autoNormalCompleteOrder", "autoNormalStopOnError", "autoPrepCompleteOrder", "autoPrepTakeBeverage", "autoPrepStartCooking", "autoPrepCollectCooking", "autoPrepStopOnError", "filterMissingCookers", "missionRecipePriorityEnabled", "rareGameUiPinningEnabled", "normalGameUiPinningEnabled", "rareRecipeVariantEnabled", "normalRecipeVariantEnabled", "rareCookerHighlightEnabled", "normalCookerHighlightEnabled", "rareSeatHighlightEnabled", "normalSeatHighlightEnabled", "rareOrderHighlightEnabled", "normalOrderHighlightEnabled" };
     var p = fields.ToDictionary(key => key, _ => (object)false, StringComparer.Ordinal);
+    p["rareOrderColorBandEnabled"] = true; p["normalOrderColorBandEnabled"] = true;
+    p["cookerEffectsModuleEnabled"] = true; p["buffEffectsModuleEnabled"] = true;
     // 类别总开关默认开启，仍由原有全局开关和分项决定是否发布游戏辅助。
     p["rareGameUiEnabled"] = true; p["normalGameUiEnabled"] = true;
     foreach (var key in new[] { "automationEnabled", "autoNormalOrderEnabled", "autoNormalStartCooking", "filterMissingCookers" }) p[key] = true;
@@ -225,8 +227,8 @@ static JsonElement Profile()
     p["rareGuestParticipationAutoResumeThresholdPercent"] = 30;
     p["rareGuestParticipationAutoResumePosition"] = "tail";
     p["recommendationBudgetPolicy"] = "block"; p["recipeVariantLimitPerBase"] = 1;
-    var keys = new[] { "foodPreference", "beveragePreference", "negativeRisk", "extraCount", "resourcePressure", "totalCost", "profit", "beverageStock" };
-    p["recommendationSortProfile"] = new { preset = "custom", objectives = keys.Select(key => new { key, enabled = true, weight = 50, direction = key is "negativeRisk" or "extraCount" or "resourcePressure" or "totalCost" ? "asc" : "desc" }).ToArray() };
+    var keys = new[] { "foodPreference", "beveragePreference", "negativeRisk", "extraCount", "resourcePressure", "totalCost", "profit", "beverageStock", "cookTime", "reorderChance" };
+    p["recommendationSortProfile"] = new { preset = "custom", objectives = keys.Select(key => new { key, enabled = true, weight = key == "reorderChance" ? 0 : 50, direction = key is "negativeRisk" or "extraCount" or "resourcePressure" or "totalCost" ? "asc" : "desc" }).ToArray() };
     p["recommendationExclusions"] = new { excludedIngredientIds = Array.Empty<int>(), excludedBeverageIds = Array.Empty<int>() };
     return JsonSerializer.SerializeToElement(p);
 }

@@ -5,6 +5,7 @@ import '../app/workbench_model.dart';
 import '../ui/entity_image.dart';
 import '../ui/steward_opacity.dart';
 import '../ui/steward_style.dart';
+import 'extension_modules.dart' show effectNumber, effectBonus;
 
 /// 现场厨具共享紧凑信息行：名称、状态在首行，游戏原文效果在次行。
 /// 状态来自宿主稳定原因码，说明只使用实例Text投影，不从类型或英文诊断猜测。
@@ -16,6 +17,7 @@ class CurrentCookerRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final raw = cooker['typeIds'];
+    final modelId = entityImageId(cooker['cookerId']);
     final ids =
         raw is List &&
             raw.isNotEmpty &&
@@ -56,6 +58,31 @@ class CurrentCookerRow extends StatelessWidget {
     final effect = cooker['metadataStatus'] != 'ready'
         ? '说明未读取'
         : label(cooker['effect'], '游戏未提供效果说明');
+    // 未识别行为使用占位的 1 和 0，不能把这两个占位数当成已读取到的厨具效果。
+    final native = object(cooker['nativeEffect']);
+    final known =
+        native['behavior'] is String &&
+        native['behavior'] != '' &&
+        native['behavior'] != 'unknown';
+    final facts = [
+      if (native['baseTimeMultiplier'] case final num value
+          when known && value.isFinite && value != 1)
+        '基础耗时 ×${effectNumber(value)}',
+      if (native['baseReorderBonus'] case final num value
+          when known && value.isFinite && value != 0)
+        '基础续单 ${effectBonus(value)}',
+      // 只显示有差异的资产参数。额外耗时、肉类耗时和续单增量依赖具体成品，
+      // 使用“条件”区分于基础参数，不在列表中拼出一个所有菜品通用的最终结果。
+      if (native['extraTimeMultiplier'] case final num value
+          when known && value.isFinite && value != 1)
+        '条件耗时 ×${effectNumber(value)}',
+      if (native['meatTimeMultiplier'] case final num value
+          when known && value.isFinite && value != 1)
+        '肉类耗时 ×${effectNumber(value)}',
+      if (native['extraReorderBonus'] case final num value
+          when known && value.isFinite && value != 0)
+        '条件续单 ${effectBonus(value)}',
+    ];
     return Semantics(
       container: true,
       explicitChildNodes: true,
@@ -72,13 +99,14 @@ class CurrentCookerRow extends StatelessWidget {
                     runSpacing: StewardDensity.supportingGap,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      // 图片目录是标准类型命名空间，实例ID绝不能作为图片ID使用。
-                      for (final id in ids.isEmpty ? <int?>[null] : ids)
-                        EntityImage(
-                          kind: EntityImageKind.cooker,
-                          id: id,
-                          fallback: FLucideIcons.cookingPot,
-                        ),
+                      // 一台多功能厨具只显示一张实物图。旧快照缺少型号时，才用唯一已知类型的通用图。
+                      EntityImage(
+                        kind: modelId == null
+                            ? EntityImageKind.cooker
+                            : EntityImageKind.cookerModel,
+                        id: modelId ?? (ids.length == 1 ? ids.single : null),
+                        fallback: FLucideIcons.cookingPot,
+                      ),
                       Text(name, style: StewardText.value),
                     ],
                   ),
@@ -110,6 +138,8 @@ class CurrentCookerRow extends StatelessWidget {
                 color: context.theme.colors.mutedForeground,
               ),
             ),
+            if (facts.isNotEmpty)
+              Text(facts.join(' · '), style: StewardText.caption),
           ],
         ),
       ),

@@ -24,7 +24,6 @@ public sealed partial class AutomationCoordinator
     private readonly HashSet<string> _currentOrderKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<long, PendingCommand> _pending = new();
     private readonly Queue<Continuation> _continuations = new();
-    private readonly HashSet<int> _usedCookers = new();
     private readonly List<string> _rejectedRecipes = new();
     private AutomationInputView _input = AutomationInputView.FromOwnedJson(new JsonObject());
     private string _session = "";
@@ -106,6 +105,8 @@ public sealed partial class AutomationCoordinator
             _session = session;
             _businessGeneration = generation;
         }
+        // 本帧如撤销了在途命令，保护期从观察到撤销的这一周期起算；即使门控提前返回也应换周期。
+        RefreshCookingPeriod(nowMs);
         var key = string.Join("|", _session, _businessGeneration, J.Key(J.Num(authority["authorityRevision"])),
             J.Key(J.Num(authority["automationEpoch"])), J.Bool(authority["leaseOwned"]), J.Bool(authority["allowed"]));
         if (key != _authorityKey)
@@ -139,21 +140,6 @@ public sealed partial class AutomationCoordinator
             _message = "等待已提交动作的订单与库存事实刷新。";
             return Status(commands);
         }
-        var bucket = nowMs / RareTickMs;
-        if (_cookerBucket != bucket)
-        {
-            _cookerBucket = bucket;
-            _usedCookers.Clear();
-        }
-        // 尚未返回的开锅请求保留其精确槽位，不能因跨调度周期就重复预约。
-        foreach (var request in _pending.Values)
-        {
-            if (J.Bool(request.Payload["autoStartCooking"]) && J.Num(request.Payload["cookerControllerIndex"], -1) >= 0)
-                _usedCookers.Add((int)J.Num(request.Payload["cookerControllerIndex"]));
-            if (request.ContinuationPayload is JsonObject continuation && J.Bool(continuation["autoStartCooking"]) && J.Num(continuation["cookerControllerIndex"], -1) >= 0)
-                _usedCookers.Add((int)J.Num(continuation["cookerControllerIndex"]));
-        }
-
         DrainContinuations(commands, nowMs);
         var normalDue = _lastNormalTick == long.MinValue || nowMs - _lastNormalTick >= NormalTickMs;
         var rareDue = _lastRareTick == long.MinValue || nowMs - _lastRareTick >= RareTickMs;
@@ -242,11 +228,18 @@ public sealed partial class AutomationCoordinator
         lock (_gate)
         {
             if (!_pending.Remove(requestId, out var request)) return;
-            if (!IsCurrent(request)) return;
+            RefreshCookingPeriod(Math.Max(_lastNow, nowMs));
+            if (!IsCurrent(request))
+            {
+                // 迟到回执不能改写订单。已经签发的开锅动作继续保护到当前周期结束。
+                AddCookingSlot(_recentCookingSlots, request.Payload);
+                return;
+            }
             if (request.Action == "ack-barrier") { CompleteAcknowledgement(request, response, nowMs); return; }
             var automation = J.Obj(response["automation"]);
             if (J.Str(automation["reasonCode"]) == "automation-lease-unavailable" || J.Str(automation["stage"]) == "lease")
             {
+                AddCookingSlot(_recentCookingSlots, request.Payload);
                 _authorized = false;
                 _runtimeEnabled = false;
                 InvalidateRequests();
@@ -258,6 +251,10 @@ public sealed partial class AutomationCoordinator
             if (TryDeferRareParticipationAdmission(state, request, response, nowMs)) return;
             ApplyOrderResponse(state, request, response, nowMs);
             if (TryAcceptBeverageYield(state, request, response)) return;
+            // 命令出队后，确认未开锅即结束它自己的预约；已提交或情况不明时保护本轮旧快照。
+            // 预检携带的后续动作没有进入游戏，由下面真正获准入队的续接单独持有。
+            if (J.Bool(request.Payload["autoStartCooking"]) && !ConfirmsUnusedCookingSlot(response, automation))
+                AddCookingSlot(_recentCookingSlots, request.Payload);
             // 被宿主或适配器拒绝的请求不能触发“预检后准备”续接；等待只允许既有流程继续对账。
             if (J.Str(automation["outcome"]) is not ("progressed" or "completed" or "waiting")) return;
             if (J.Bool(state["paused"]) || J.Bool(state["completed"]) || J.Num(state["nextAttemptAtMs"]) > nowMs) return;
@@ -299,13 +296,6 @@ public sealed partial class AutomationCoordinator
             || AutomationMachine.RequiresManual(J.Str(automation["reasonCode"]),
                 J.Objects(response["steps"]).Select(step => J.Str(step["code"])))) return false;
 
-        // 本次请求完全没有执行，释放它预留但未使用的精确槽位；不影响其他在途命令。
-        foreach (var payload in new[] { request.Payload, request.ContinuationPayload })
-        {
-            if (payload is null || !J.Bool(payload["autoStartCooking"])) continue;
-            var index = (int)J.Num(payload["cookerControllerIndex"], -1);
-            if (index >= 0) _usedCookers.Remove(index);
-        }
         if (J.Bool(state["paused"]) || J.Bool(state["manualResolutionRequired"])) return true;
 
         // 保留尚未到期的既有等待；提供有界冷却避免同一不完整输入形成紧密循环。
@@ -328,12 +318,6 @@ public sealed partial class AutomationCoordinator
         lock (_gate)
         {
             if (!_pending.Remove(requestId, out var request)) return;
-            foreach (var payload in new[] { request.Payload, request.ContinuationPayload })
-            {
-                if (payload is null || !J.Bool(payload["autoStartCooking"])) continue;
-                var index = (int)J.Num(payload["cookerControllerIndex"], -1);
-                if (index >= 0) _usedCookers.Remove(index);
-            }
             if (request.Action == "complete-normal") _lastNormalTick = long.MinValue;
             else if (request.Action is "prepare-rare" or "complete-rare") _lastRareTick = long.MinValue;
         }
@@ -344,7 +328,10 @@ public sealed partial class AutomationCoordinator
     {
         lock (_gate)
         {
-            if (!_pending.Remove(requestId, out var request) || !IsCurrent(request)) return;
+            if (!_pending.Remove(requestId, out var request)) return;
+            RefreshCookingPeriod(Math.Max(_lastNow, nowMs));
+            AddCookingSlot(_recentCookingSlots, request.Payload);
+            if (!IsCurrent(request)) return;
             if (request.Action == "ack-barrier") { _message = message; return; }
             _resetUncertainOrders.Add(request.StateKey);
             var state = _states[request.StateKey];
@@ -423,7 +410,7 @@ public sealed partial class AutomationCoordinator
         _states.Clear();
         _orders.Clear();
         _currentOrderKeys.Clear();
-        _usedCookers.Clear();
+        _recentCookingSlots.Clear();
         _rejectedRecipes.Clear();
         _resetUncertainOrders.Clear();
         _awaitingBeverageSnapshot.Clear();
@@ -435,7 +422,10 @@ public sealed partial class AutomationCoordinator
     {
         // 权限撤销不证明排队动作从未开始；没有明确 Abandon 回执的订单保留重置禁用证据。
         foreach (var request in _pending.Values)
+        {
             if (request.StateKey.Length > 0) _resetUncertainOrders.Add(request.StateKey);
+            AddCookingSlot(_recentCookingSlots, request.Payload);
+        }
         _scopeVersion++;
         _pending.Clear();
         _continuations.Clear();

@@ -329,7 +329,7 @@ void main() {
     (390.0, false),
     (360.0, false),
   ]) {
-    testWidgets('自定义配方计数新增及稀客三条件在 $width 同行', (tester) async {
+    testWidgets('自定义配方计数新增同排，稀客三条件在 $width 按可用空间排列', (tester) async {
       final model = RichPreviewWorkbenchModel(desktop: desktop);
       addTearDown(model.dispose);
       await openCustom(tester, model, Size(width, 900));
@@ -343,6 +343,16 @@ void main() {
       expect(add.left, greaterThan(search.right));
       await tester.tap(find.text('稀客').first);
       await tester.pumpAndSettle();
+      final toggle = find.byKey(const ValueKey('rare-order-tag-filters'));
+      final collapsed = toggle.evaluate().isNotEmpty;
+      if (collapsed) {
+        expect(
+          find.byKey(const ValueKey('rare-food-tag-selector')),
+          findsNothing,
+        );
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+      }
       final controls = [
         for (final key in [
           'rare-customer-selector',
@@ -351,10 +361,21 @@ void main() {
         ])
           tester.getRect(find.byKey(ValueKey(key))),
       ];
-      expect(controls[0].top, controls[1].top);
-      expect(controls[1].top, controls[2].top);
-      expect(controls[2].right, lessThanOrEqualTo(width));
-      // 手机收紧锚点后仍能真实选择标签，弹层不应被同行布局裁切或挡住。
+      if (collapsed) {
+        // 手机把附加标签放在同一第二排，保持顾客、结果和搜索在第一排。
+        expect(controls[1].top, greaterThanOrEqualTo(controls[0].bottom));
+      } else {
+        expect(controls[0].top, controls[1].top);
+        expect(controls[1].left - controls[0].right, closeTo(4, .01));
+      }
+      expect(controls[2].top, controls[1].top);
+      expect(controls[2].left - controls[1].right, closeTo(4, .01));
+      expect(controls[2].width, closeTo(controls[1].width, .01));
+      for (final control in controls) {
+        expect(control.right, lessThanOrEqualTo(width));
+        expect(control.width, inInclusiveRange(72.0, stewardSelectWidth));
+      }
+      // 通过真实标签选择验证换行后的弹层可达，不能只检查几何矩形。
       await select<String>(tester, 'rare-food-tag-selector', '鲜');
       expect(
         tester

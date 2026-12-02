@@ -17,6 +17,7 @@ public sealed partial class AutomationCoordinator
         {
             var runtime = _input.Snapshot["recommendationState"];
             var pool = Cookers.BuildAutomationCookerPool(runtime);
+            var reserved = ReservedCookingSlots();
             // 保留“看起来有锅但无法准入”的原始标量，区分严格空闲、关闭、锁定或未读全；
             // 不记录原生指针，不在诊断时再次读取控制器。类型集合也限制长度。
             var observed = J.Objects(runtime?["placedCookers"]).Take(32).Select(cooker => J.Object(
@@ -26,7 +27,7 @@ public sealed partial class AutomationCoordinator
                 ("availability", DiagnosticText(cooker["automationAvailability"], 48))));
             var slots = J.Objects(pool["slots"]).Take(32).Select(slot => J.Object(
                 ("index", slot["controllerIndex"]), ("types", slot["supportedKeys"]),
-                ("reservedThisPeriod", _usedCookers.Contains((int)J.Num(slot["controllerIndex"], -1)))));
+                ("reservedThisPeriod", reserved.Contains((int)J.Num(slot["controllerIndex"], -1)))));
             var orders = _currentOrderKeys.OrderBy(key => key, StringComparer.Ordinal).Take(16)
                 .Where(key => _states.ContainsKey(key) && _orders.ContainsKey(key))
                 .Select(key =>

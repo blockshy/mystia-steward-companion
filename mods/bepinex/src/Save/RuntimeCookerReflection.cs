@@ -1,4 +1,5 @@
 using System.Reflection;
+using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 
 namespace MystiaStewardCompanion.Save;
@@ -62,6 +63,16 @@ internal static class RuntimeCookerReflection
         "Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray`1";
     private const string MonoSingletonTypeName = "DEYU.Singletons.MonoSingleton`1";
     private const int MaxLockedCookerCount = 256;
+
+    /// <summary>cookerAsset 在 interop 中声明为基类，托管 GetType 可能只能返回这个基类包装。
+    /// 读取实际对象的原生类命名空间与名称，随后仅对核准的游戏资产类转换视图。指针和视图不出本次采集。</summary>
+    internal static string? GetCookerAssetClass(object value)
+    {
+        if (value is not Il2CppObjectBase obj || obj.Pointer == IntPtr.Zero) return null;
+        var nativeClass = IL2CPP.il2cpp_object_get_class(obj.Pointer);
+        if (nativeClass == IntPtr.Zero || IL2CPP.il2cpp_class_get_namespace_(nativeClass) != "GameData.Profile") return null;
+        return IL2CPP.il2cpp_class_get_name_(nativeClass);
+    }
     private const BindingFlags DeclaredInstanceFlags =
         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
 
@@ -782,8 +793,13 @@ internal static class RuntimeCookerReflection
     }
 
     /// <summary>要求直接基类为以当前具体类型闭合的单例泛型，并唯一匹配无参静态实例 getter。</summary>
-    private static bool TryGetExactMonoSingletonInstance(
+    private static bool TryGetExactMonoSingletonInstance(Type concreteType, out object instance)
+        => TryGetExactSingletonInstance(concreteType, MonoSingletonTypeName, out instance);
+
+    /// <summary>同时服务经营事件管理器及当晚配置；只接受指定泛型基类声明的当前实例。</summary>
+    internal static bool TryGetExactSingletonInstance(
         Type concreteType,
+        string genericDefinition,
         out object instance)
     {
         instance = null!;
@@ -807,7 +823,7 @@ internal static class RuntimeCookerReflection
             return false;
         }
 
-        if (definition.FullName != MonoSingletonTypeName
+        if (definition.FullName != genericDefinition
             || arguments.Length != 1
             || arguments[0] != concreteType)
         {

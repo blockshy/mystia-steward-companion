@@ -2000,6 +2000,11 @@ internal sealed partial class LocalApiServer : IDisposable
                 CookerGridX = ReadNullableIntQuery(query, "cookerGridX"),
                 CookerGridY = ReadNullableIntQuery(query, "cookerGridY"),
                 CookerGridZ = ReadNullableIntQuery(query, "cookerGridZ"),
+                ExpectedCookerId = ReadNullableIntQuery(query, "expectedCookerId"),
+                ExpectedNightCookingRuleSignature = ReadStringQuery(query, "expectedNightCookingRuleSignature"),
+                // 缺字段兼容旧请求；有字段但非整数进入主线程的无效事实分支，不能静默退化成省略检查。
+                ExpectedServedBeverageId = HasQueryParameter(query, "expectedServedBeverageId")
+                    ? ReadNullableIntQuery(query, "expectedServedBeverageId") ?? -2 : null,
                 AutoCollectCooking = ReadBoolQuery(query, "autoCollectCooking") ?? false,
                 AutoDeliverFood = ReadBoolQuery(query, "autoDeliverFood") ?? false,
                 AutoCompleteOrder = ReadBoolQuery(query, "autoCompleteOrder") ?? false,

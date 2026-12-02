@@ -7,6 +7,7 @@ import 'package:mystia_steward_companion/app/workbench_model.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 
 import '../tool/preview/rich_preview_workbench_model.dart';
+import 'support/select_option.dart';
 
 /// 在展示层端口记录实际请求，验证可见输入与传入 C# 查询的条件一致，而非只检查文字。
 class _QueryRecordingModel extends RichPreviewWorkbenchModel {
@@ -86,7 +87,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     // 单品参考保持原有名称、详情与自定义往返工作流，首次进入稀客则显示成对方案。
-    await tester.tap(find.text('料理参考'));
+    await chooseSelectOption(tester, 'recommendation-result-category', '料理参考');
     await tester.pumpAndSettle();
     await tester.enterText(input('筛选料理名称'), '味噌');
     await tester.pump(const Duration(milliseconds: 250));

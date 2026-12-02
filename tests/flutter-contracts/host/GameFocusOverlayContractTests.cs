@@ -47,6 +47,7 @@ internal static partial class GameFocusOverlayContractTests
             Scenario("资源代次切换", VerifyRichMediaGeneration);
             Scenario("特殊产物基底图片与成品供给", VerifyRichSpecialProducts);
             Scenario("订单底色与方案独立", VerifyRichColors);
+            Scenario("经营辅助候选经内存发布后保留订单亮条", VerifyPublishedHighlightColors);
             Scenario("不完整目录和未知基础配方", VerifyRichUnknowns);
             Scenario("完整展示来源及无关进度复用", VerifyFullSourceScope);
             Scenario("来源轻量缓存及业务提交边界", () => VerifySourcePublication(root));
@@ -121,8 +122,8 @@ internal static partial class GameFocusOverlayContractTests
         Check(frame.Visible && frame.Rows.Count == 2, "有效经营中的两类订单应可见。");
         Check(frame.Rows[0].Heading == "1 桌 · 测试普客" && frame.Rows[0].Badges.Last().Text == "待送达", "普客桌号与状态应位于标题行。");
         Check(frame.Rows[1].Heading == "2 桌 · 测试稀客" && frame.Rows[1].Badges.Last().Text == "待送达", "稀客桌号应由零基转为一基。");
-        Contains(frame.Rows[0].Text(), "方案 · 煎豆腐", "煎豆腐、油锅", "配方 · 豆腐|未知、鸡蛋|未知 + 海苔|未知", " + 绿茶、合计未知");
-        Contains(frame.Rows[1].Text(), "方案 · 味噌汤", "味噌汤、煮锅", "配方 · 豆腐|未知、海苔|未知 + 蘑菇|未知", " + 果汁、合计未知");
+        Contains(frame.Rows[0].Text(), "方案 · 煎豆腐", "煎豆腐、油锅", "配方 · 豆腐 | 未知、鸡蛋 | 未知 + 海苔 | 未知", " + 绿茶、合计未知");
+        Contains(frame.Rows[1].Text(), "方案 · 味噌汤", "味噌汤、煮锅", "配方 · 豆腐 | 未知、海苔 | 未知 + 蘑菇 | 未知", " + 果汁、合计未知");
         // 捕获之后原始JSON可被后台调用者释放或修改；已发布短文本必须保持独立。
         result["normalOrderDetailPlans"]![0]!["executionFood"]!["name"] = "意外后写";
         Check(Compose(snapshot, plans).Rows[0].Text().Contains("方案 · 煎豆腐"), "后台输入后写污染了已冻结方案。");
@@ -379,7 +380,7 @@ internal static partial class GameFocusOverlayContractTests
             food["extraIngredients"] = new JsonArray(new JsonObject { ["name"] = "蝉蜕" });
             var text = Compose(snapshot, Capture(snapshot, result)).Rows.Single(row => row.Identity.Contains(":True:")).Text();
             if (stored) Contains(text, "方案 · 黑暗料理", "黑暗料理、保温箱成品");
-            else Contains(text, "方案 · 黑暗料理", "基底 · 凉拌豆腐", "凉拌豆腐、料理台", "配方 · 豆腐|未知 + 蝉蜕|未知");
+            else Contains(text, "方案 · 黑暗料理", "基底 · 凉拌豆腐", "凉拌豆腐、料理台", "配方 · 豆腐 | 未知 + 蝉蜕 | 未知");
             Check(!text.Contains("料理 #-1") && !text.Contains("配方 · 待确认"), "黑暗料理不能回落到不存在的目录配方。");
         }
     }

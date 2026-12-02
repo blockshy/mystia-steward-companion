@@ -33,6 +33,7 @@ class IntegerSetting extends StatefulWidget {
     required this.onSave,
     this.onDraftChanged,
     this.expandTrackOnNarrowWidth = false,
+    this.inlineValue = false,
     this.unit = '',
     this.continuous = false,
     this.resetKey,
@@ -49,6 +50,10 @@ class IntegerSetting extends StatefulWidget {
   /// 紧凑设置框在可用宽度不足时把滑轨独占一行，标题和数值保留在同一行。
   /// 普通宽屏和既有设置继续使用右侧控制列，字号改变后按当前实际宽度重新判断。
   final bool expandTrackOnNarrowWidth;
+
+  /// 权重表已标明各自的目标，数值紧靠滑轨，省去独占一行的重复标题。
+  /// 读屏仍使用完整 title，共用相同的拖动提交、键盘防抖和连接切换撤销逻辑。
+  final bool inlineValue;
   final bool continuous;
   final Object? resetKey;
   @override
@@ -186,7 +191,9 @@ class _IntegerSettingState extends State<IntegerSetting> {
         ? PageActivity(message: '${widget.title}待应用')
         : null,
     child: Padding(
-      padding: StewardDensity.settingPadding,
+      padding: widget.inlineValue
+          ? EdgeInsets.zero
+          : StewardDensity.settingPadding,
       child: LayoutBuilder(
         builder: (context, bounds) {
           final value = Text(
@@ -229,6 +236,19 @@ class _IntegerSettingState extends State<IntegerSetting> {
                   '${widget.title} ${_fromFraction(value)}${widget.unit}',
             ),
           );
+          if (widget.inlineValue) {
+            // 固定数字栏宽度，经过个位、十位和三位数时滑轨端点保持不动。
+            return Row(
+              children: [
+                Expanded(child: track),
+                const SizedBox(width: StewardDensity.controlGap),
+                SizedBox(
+                  width: MediaQuery.textScalerOf(context).scale(30),
+                  child: Align(alignment: Alignment.centerRight, child: value),
+                ),
+              ],
+            );
+          }
           if (widget.expandTrackOnNarrowWidth &&
               bounds.maxWidth < MediaQuery.textScalerOf(context).scale(292)) {
             return Column(

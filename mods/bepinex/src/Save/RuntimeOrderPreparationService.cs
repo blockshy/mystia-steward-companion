@@ -552,7 +552,8 @@ internal static partial class RuntimeOrderPreparationService
                             request.CookerGridX,
                             request.CookerGridY,
                             request.CookerGridZ,
-                            target);
+                            target, request.ExpectedCookerId, request.ExpectedNightCookingRuleSignature,
+                            request.ExpectedServedBeverageId, runtimeOrder);
                         if (cookingResult.Ok)
                         {
                             result.Automation.Stage = cookingResult.ExistingJob
@@ -1517,7 +1518,7 @@ internal static partial class RuntimeOrderPreparationService
                                 request.CookerGridX,
                                 request.CookerGridY,
                                 request.CookerGridZ,
-                                target);
+                                target, request.ExpectedCookerId, request.ExpectedNightCookingRuleSignature);
                         if (cookingResult.Ok)
                         {
                             result.Automation.Stage = cookingResult.ExistingJob

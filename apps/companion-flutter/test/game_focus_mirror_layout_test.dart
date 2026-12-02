@@ -7,7 +7,6 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mystia_steward_companion/app/steward_app.dart';
-import 'package:mystia_steward_companion/features/service.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 
 import '../tool/preview/rich_preview_workbench_model.dart';
@@ -53,21 +52,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         final title = find.byKey(const ValueKey('workbench-page-title'));
-        final status = find.text('自动化已开启');
-        expect(status, findsOneWidget);
-        expect(
-          tester.getRect(status).left,
-          greaterThan(tester.getRect(title).right),
-        );
-        expect(
-          tester.getRect(status).center.dy,
-          closeTo(tester.getRect(title).center.dy, 1),
-        );
-        expect(
-          find.descendant(of: find.byType(ServicePage), matching: status),
-          findsNothing,
-          reason: '自动化配置不能再占用经营Tab栏宽度。',
-        );
+        expect(title, findsOneWidget);
+        // 启停属于统计和订单详情。经营页头只为需要玩家处理的待办预留入口。
+        expect(find.text('自动化已开启'), findsNothing);
         Future<void> capture(String name) async {
           final evidence = Platform.environment['MYSTIA_UI_EVIDENCE'];
           if (evidence == null) return;

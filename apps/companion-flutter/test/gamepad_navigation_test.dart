@@ -45,7 +45,7 @@ Future<void> _open(
 void main() {
   WidgetController.hitTestWarningShouldBeFatal = true;
 
-  testWidgets('主栏回落、焦点次栏和唯一 LT/RT 提示，不让多层栏同时切换', (tester) async {
+  testWidgets('扳机仅切工作区，焦点移到其它控件也不改变按钮含义', (tester) async {
     final controller = GamepadNavigationController();
     addTearDown(controller.dispose);
     var main = 'a', secondary = 'x';
@@ -101,10 +101,10 @@ void main() {
     await tester.pumpAndSettle();
     controller.handleAction('nextSubTab');
     await tester.pumpAndSettle();
-    expect((main, secondary, mainWrites, secondaryWrites), ('b', 'y', 1, 1));
+    expect((main, secondary, mainWrites, secondaryWrites), ('c', 'x', 2, 0));
     expect(
       find.descendant(
-        of: find.byKey(const ValueKey('secondary-tabs')),
+        of: find.byKey(const ValueKey('main-tabs')),
         matching: find.text('LT'),
       ),
       findsOneWidget,
@@ -514,6 +514,111 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets(
+    '真实壳层手柄 A 打开下拉、方向键选项、B 取消并归还焦点',
+    (tester) async {
+      final model = FixtureModel(orderCount: 1);
+      // 两个确实可选的地点使“方向键换项”与“重选当前项”有可区分的结果。
+      model.catalog['normalCustomers'] = [
+        {
+          'id': 2,
+          'name': '妖精',
+          'places': ['博丽神社', '魔法森林'],
+        },
+      ];
+      model.localPreferences = {'reduceMotion': true};
+      addTearDown(model.dispose);
+      await tester.runAsync(() => rootBundle.loadString('pubspec.yaml'));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [workbenchProvider.overrideWithValue(model)],
+          child: const StewardApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> press(String action) async {
+        model.input(action);
+        await tester.pumpAndSettle();
+      }
+
+      await press('nextTab');
+      final selector = find.byKey(const ValueKey('normal-place-selector'));
+      final anchor = tester
+          .widget<EditableText>(
+            find.descendant(of: selector, matching: find.byType(EditableText)),
+          )
+          .focusNode;
+      final initial = tester.widget<StewardSelect<String>>(selector).value;
+      anchor.requestFocus();
+      await tester.pumpAndSettle();
+      expect(anchor.hasPrimaryFocus, isTrue);
+      expect(
+        tester.widget<StewardSelect<String>>(selector).items.length,
+        greaterThan(1),
+      );
+      final menuItems = find.byWidgetPredicate(
+        (widget) => widget is FSelectItem<String>,
+      );
+      await press('activate');
+      expect(
+        GamepadNavigationScope.maybeOf(tester.element(selector))!
+            .navigationBlocked,
+        isTrue,
+      );
+      expect(menuItems, findsWidgets);
+      await press('down');
+      await press('back');
+      expect(menuItems, findsNothing);
+      expect(tester.widget<StewardSelect<String>>(selector).value, initial);
+      expect(anchor.hasPrimaryFocus, isTrue);
+      // 改用手柄确认另外一项。这里经过模型输入、壳层分派、真实弹层和页面回调，
+      // 可同时发现触发器吃掉 A、方向键移到背后、B 误退出页面或 Android 丢焦点。
+      await press('activate');
+      await press('down');
+      await press('activate');
+      expect(menuItems, findsNothing);
+      expect(
+        tester.widget<StewardSelect<String>>(selector).value,
+        isNot(initial),
+      );
+      expect(anchor.hasPrimaryFocus, isTrue);
+      // 普通下拉同样经过完整的壳层分派。菜单展开期间逐次核对肩键与扳机，
+      // 防止选项焦点尚未建立时把切页操作发送给背后的推荐工作区。
+      final category = find.byKey(
+        const ValueKey('recommendation-result-category'),
+      );
+      final categoryAnchor = tester
+          .widget<EditableText>(
+            find.descendant(of: category, matching: find.byType(EditableText)),
+          )
+          .focusNode;
+      categoryAnchor.requestFocus();
+      await tester.pumpAndSettle();
+      await press('activate');
+      for (final action in [
+        'previousTab',
+        'nextTab',
+        'previousSubTab',
+        'nextSubTab',
+      ]) {
+        await press(action);
+        expect(menuItems, findsWidgets);
+        expect(tester.widget<StewardSelect<String>>(category).value, 'recipes');
+      }
+      await press('down');
+      await press('activate');
+      expect(menuItems, findsNothing);
+      expect(tester.widget<StewardSelect<String>>(category).value, 'beverages');
+      expect(categoryAnchor.hasPrimaryFocus, isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.android,
+    }),
+  );
+
   for (final width in [360.0, 390.0, 640.0]) {
     testWidgets('手柄提示在 $width / 150% 工具栏有界且保留搜索组词与焦点', (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -531,16 +636,21 @@ void main() {
         StatefulBuilder(
           builder: (context, update) => Column(
             children: [
+              WorkspaceTabs<String>(
+                items: const {'food': '工作区甲', 'beverage': '工作区乙'},
+                value: selected,
+                onChanged: (value) => update(() => selected = value),
+              ),
               PageToolbar(
                 controller: search,
                 searchLabel: '筛选名称',
                 onSearchChanged: (_) {},
-                navigation: WorkspaceTabs<String>(
-                  inToolbar: true,
-                  horizontalScroll: true,
+                navigation: StewardSelect<String>(
+                  label: '浏览类别',
+                  showLabel: false,
                   items: const {'food': '料理', 'beverage': '酒水'},
                   value: selected,
-                  onChanged: (value) => update(() => selected = value),
+                  onChanged: (_) {},
                 ),
               ),
             ],
@@ -548,7 +658,9 @@ void main() {
         ),
         scale: 1.5,
       );
-      final field = find.byType(EditableText);
+      final field = find.byWidgetPredicate(
+        (widget) => widget is EditableText && !widget.readOnly,
+      );
       await tester.enterText(field, '海鲜汤');
       final draft = search.value.copyWith(
         composing: const TextRange(start: 0, end: 2),

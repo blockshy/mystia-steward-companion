@@ -158,7 +158,7 @@ class _WorkbenchShellState extends State<WorkbenchShell>
     '掌握经营状态与实时供给',
     '查看订单方案与执行进度',
     '查找搭配、管理自定义配方',
-    '任务、邀请、库存、自动化与游戏界面辅助',
+    '管理扩展工具与经营效果',
     '连接设备与调整工作台',
     '浏览料理、酒水与游戏图像资源',
   ];
@@ -502,6 +502,7 @@ class _WorkbenchShellState extends State<WorkbenchShell>
                                       child: ExcludeFocus(
                                         excluding: hidden,
                                         child: _pageHeader(
+                                          activity,
                                           compact: compactInput || hideWindowUi,
                                           hideTitle: hideWindowUi,
                                         ),
@@ -576,261 +577,267 @@ class _WorkbenchShellState extends State<WorkbenchShell>
   /// 防止正文上下跳动。Forui 按钮保留键盘、触屏和读屏操作，不只依赖鼠标悬停。
   final _pageHeaderAnchor = GlobalKey(debugLabel: 'page-activity-anchor');
 
-  Widget _pageHeader({bool compact = false, bool hideTitle = false}) => Padding(
-    padding: EdgeInsets.symmetric(
-      vertical: compact ? 0 : (widget.model.desktop ? 18 : 8),
-    ),
-    child: ConstrainedBox(
-      constraints: BoxConstraints(minHeight: stewardControlHeight(context)),
+  /// 标题和状态共用一行，页面介绍收进右端的详情按钮。按钮始终保留同一焦点和
+  /// 最小命中面积，状态的出现或消失不会使正文移位，大字号则由实际行高自然撑开。
+  Widget _pageHeader(
+    PageActivity? activity, {
+    bool compact = false,
+    bool hideTitle = false,
+  }) {
+    final height = stewardControlHeight(context);
+    final colors = context.theme.colors;
+    final statusColor = activity?.error == true
+        ? colors.error
+        : colors.mutedForeground;
+    final title = Semantics(
+      header: true,
+      child: Text(
+        names[index],
+        key: const ValueKey('workbench-page-title'),
+        style: TextStyle(
+          fontSize: widget.model.desktop ? 18 : 16,
+          height: 1.25,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        vertical: compact ? 0 : (widget.model.desktop ? 4 : 2),
+      ),
       child: Row(
         key: _pageHeaderAnchor,
         children: [
-          Expanded(
-            flex: index == 1 ? 3 : 1,
-            child: Offstage(
-              offstage: hideTitle,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      Text(
-                        names[index],
-                        key: const ValueKey('workbench-page-title'),
-                        style: TextStyle(
-                          fontSize: widget.model.desktop ? 23 : 18,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      if (index == 1) ...[
-                        const SizedBox(width: 8),
-                        Flexible(child: ServiceAutomationHeader(widget.model)),
-                      ],
-                    ],
-                  ),
-                  if (widget.model.desktop) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      descriptions[index],
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: StewardText.caption.copyWith(
-                        color: context.theme.colors.mutedForeground,
-                      ),
-                    ),
+          if (!hideTitle) ...[
+            // 只有现场存在待确认事项，才给其操作留出独立空间。提示再长也只占
+            // 右侧的栏，普通经营状态与其他页面同样使用紧凑的单行标题。
+            if (index == 1 &&
+                records(widget.model.automation['safetyBarriers']).isNotEmpty)
+              Expanded(
+                flex: 3,
+                child: Row(
+                  children: [
+                    title,
+                    const SizedBox(width: 8),
+                    Flexible(child: ServiceBarrierAction(widget.model)),
                   ],
-                ],
-              ),
-            ),
-          ),
+                ),
+              )
+            else
+              title,
+            const SizedBox(width: 8),
+          ],
           Expanded(
-            child: ValueListenableBuilder<PageActivity?>(
-              valueListenable: pageActivities[index],
-              builder: (context, activity, _) => activity == null
-                  ? const SizedBox.shrink()
-                  : Align(
-                      alignment: Alignment.centerRight,
-                      child: Padding(
-                        padding: const EdgeInsets.only(left: 12),
-                        child: FTooltip(
-                          tipAnchor: Alignment.topRight,
-                          childAnchor: Alignment.bottomRight,
-                          tipBuilder: (context, _) =>
-                              Text('${activity.message}\n点击查看完整提示'),
-                          child: Semantics(
-                            liveRegion: true,
-                            child: FButton(
-                              key: const ValueKey(
-                                'workbench-page-activity-button',
-                              ),
-                              variant: FButtonVariant.ghost,
-                              size: FButtonSizeVariant.sm,
-                              mainAxisSize: MainAxisSize.min,
-                              style: FButtonStyleDelta.delta(
-                                tappableStyle: const FTappableStyleDelta.delta(
-                                  motion: FTappableMotion.none,
-                                ),
-                                contentStyle: FButtonContentStyleDelta.delta(
-                                  padding: const EdgeInsetsGeometryDelta.value(
-                                    EdgeInsets.zero,
-                                  ),
-                                  constraints: BoxConstraints(
-                                    minHeight: stewardControlHeight(context),
-                                  ),
-                                ),
-                              ),
-                              semanticsLabel: '页面状态：${activity.message}，查看完整提示',
-                              onPress: () =>
-                                  _showPageActivity(pageActivities[index]),
-                              child: Flexible(
-                                child: ExcludeSemantics(
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (activity.busy && !activity.error)
-                                        if (widget.model.reduceMotion ||
-                                            MediaQuery.disableAnimationsOf(
-                                              context,
-                                            ))
-                                          const Icon(
-                                            FLucideIcons.hourglass,
-                                            size: 12,
-                                          )
-                                        else
-                                          const SizedBox(
-                                            width: 12,
-                                            height: 12,
-                                            child: FCircularProgress(),
-                                          )
-                                      else
-                                        Icon(
-                                          activity.error
-                                              ? FLucideIcons.circleAlert
-                                              : FLucideIcons.info,
-                                          size: 13,
-                                          color: activity.error
-                                              ? context.theme.colors.error
-                                              : context
-                                                    .theme
-                                                    .colors
-                                                    .mutedForeground,
-                                        ),
-                                      const SizedBox(width: 6),
-                                      Flexible(
-                                        child: Text(
-                                          activity.message,
-                                          key: const ValueKey(
-                                            'workbench-page-activity',
-                                          ),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: StewardText.caption.copyWith(
-                                            color: activity.error
-                                                ? context.theme.colors.error
-                                                : context
-                                                      .theme
-                                                      .colors
-                                                      .mutedForeground,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: FTooltip(
+                tipAnchor: Alignment.topRight,
+                childAnchor: Alignment.bottomRight,
+                tipBuilder: (context, _) => Text(
+                  activity == null
+                      ? '查看页面说明'
+                      : '${activity.message}\n查看页面说明与完整提示',
+                ),
+                child: Semantics(
+                  liveRegion: activity != null,
+                  child: FButton(
+                    key: const ValueKey('workbench-page-activity-button'),
+                    variant: FButtonVariant.ghost,
+                    size: FButtonSizeVariant.sm,
+                    mainAxisSize: MainAxisSize.min,
+                    style: FButtonStyleDelta.delta(
+                      tappableStyle: const FTappableStyleDelta.delta(
+                        motion: FTappableMotion.none,
+                      ),
+                      contentStyle: FButtonContentStyleDelta.delta(
+                        padding: const EdgeInsetsGeometryDelta.value(
+                          EdgeInsets.zero,
+                        ),
+                        constraints: BoxConstraints(
+                          minWidth: height,
+                          minHeight: height,
                         ),
                       ),
                     ),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-
-  /// 按页头在根浮层中的真实坐标定位，窗口缩放和软键盘占位后重新夹入安全区域。
-  /// 整个面板可滚动，错误消失时仍保留关闭入口；只读当前页面的状态通道。
-  Future<void> _showPageActivity(PageActivityChannel channel) =>
-      showGeneralDialog<void>(
-        context: context,
-        barrierDismissible: true,
-        barrierLabel: '关闭页面提示',
-        barrierColor: const Color(0x00000000),
-        transitionDuration: Duration.zero,
-        pageBuilder: (context, _, _) => LayoutBuilder(
-          builder: (context, constraints) {
-            final media = MediaQuery.of(context);
-            final box =
-                _pageHeaderAnchor.currentContext?.findRenderObject()
-                    as RenderBox?;
-            final end = box != null && box.attached && box.hasSize
-                ? box.localToGlobal(box.size.bottomRight(Offset.zero))
-                : Offset(constraints.maxWidth - 16, media.padding.top + 44);
-            final left = media.padding.left + 8;
-            final right = end.dx.clamp(
-              left,
-              constraints.maxWidth - media.padding.right,
-            );
-            final bottom =
-                constraints.maxHeight -
-                media.viewInsets.bottom -
-                media.padding.bottom;
-            final top = (end.dy + 2).clamp(
-              media.padding.top,
-              bottom.clamp(media.padding.top, double.infinity),
-            );
-            return Stack(
-              children: [
-                Positioned(
-                  right: constraints.maxWidth - right,
-                  top: top,
-                  width: (right - left).clamp(0.0, 480.0),
-                  child: Semantics(
-                    scopesRoute: true,
-                    explicitChildNodes: true,
-                    namesRoute: true,
-                    label: '页面提示',
-                    child: Container(
-                      key: const ValueKey('workbench-page-activity-panel'),
-                      constraints: BoxConstraints(
-                        maxHeight: (bottom - top).clamp(0.0, 420.0),
-                      ),
-                      decoration: BoxDecoration(
-                        color: context.theme.colors.background,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: context.theme.colors.border),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            child: Row(
-                              children: [
-                                const Expanded(
-                                  child: Text(
-                                    '页面提示',
-                                    style: StewardText.sectionTitle,
-                                  ),
-                                ),
-                                StewardButton(
-                                  '关闭',
-                                  onPressed: () => Navigator.pop(context),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Flexible(
-                            child: SingleChildScrollView(
-                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                              child: ValueListenableBuilder<PageActivity?>(
-                                valueListenable: channel,
-                                builder: (context, activity, _) => Text(
-                                  activity?.details?.trim().isNotEmpty == true
-                                      ? activity!.details!
-                                      : activity?.message ?? '当前没有待处理的页面提示。',
+                    semanticsLabel: activity == null
+                        ? '查看${names[index]}页面说明'
+                        : '页面状态：${activity.message}，查看页面说明与完整提示',
+                    onPress: () => _showPageActivity(
+                      pageActivities[index],
+                      descriptions[index],
+                    ),
+                    child: Flexible(
+                      child: ExcludeSemantics(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (activity?.busy == true &&
+                                activity?.error != true)
+                              if (widget.model.reduceMotion ||
+                                  MediaQuery.disableAnimationsOf(context))
+                                const Icon(FLucideIcons.hourglass, size: 12)
+                              else
+                                const SizedBox(
+                                  width: 12,
+                                  height: 12,
+                                  child: FCircularProgress(),
+                                )
+                            else
+                              Icon(
+                                activity?.error == true
+                                    ? FLucideIcons.circleAlert
+                                    : FLucideIcons.info,
+                                size: activity == null ? 16 : 13,
+                                color: statusColor,
+                              ),
+                            if (activity != null) ...[
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  activity.message,
                                   key: const ValueKey(
-                                    'workbench-page-activity-details',
+                                    'workbench-page-activity',
                                   ),
-                                  style: StewardText.body,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: StewardText.caption.copyWith(
+                                    color: statusColor,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ),
-                        ],
+                            ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ],
-            );
-          },
-        ),
-      );
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 按页头在根浮层中的真实坐标定位，窗口缩放和软键盘占位后重新夹入安全区域。
+  /// 提示全文置于介绍前，有限高度留给实际内容。路由的遮罩、Esc、系统返回、
+  /// 手柄返回及读屏关闭动作共用一次弹出操作，返回后还原打开详情前的焦点。
+  Future<void> _showPageActivity(
+    PageActivityChannel channel,
+    String description,
+  ) async {
+    final previousFocus = FocusManager.instance.primaryFocus;
+    final openedWithActivity = channel.value != null;
+    final panelTitle = openedWithActivity ? '页面提示' : '页面说明';
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '关闭$panelTitle',
+      barrierColor: const Color(0x00000000),
+      transitionDuration: Duration.zero,
+      pageBuilder: (context, _, _) => LayoutBuilder(
+        builder: (context, constraints) {
+          final media = MediaQuery.of(context);
+          final box =
+              _pageHeaderAnchor.currentContext?.findRenderObject()
+                  as RenderBox?;
+          final end = box != null && box.attached && box.hasSize
+              ? box.localToGlobal(box.size.bottomRight(Offset.zero))
+              : Offset(constraints.maxWidth - 16, media.padding.top + 44);
+          final left = media.padding.left + 8;
+          final right = end.dx.clamp(
+            left,
+            constraints.maxWidth - media.padding.right,
+          );
+          final bottom =
+              constraints.maxHeight -
+              media.viewInsets.bottom -
+              media.padding.bottom;
+          final top = (end.dy + 2).clamp(
+            media.padding.top,
+            bottom.clamp(media.padding.top, double.infinity),
+          );
+          return Stack(
+            children: [
+              Positioned(
+                right: constraints.maxWidth - right,
+                top: top,
+                width: (right - left).clamp(0.0, 480.0),
+                child: Semantics(
+                  scopesRoute: true,
+                  explicitChildNodes: true,
+                  namesRoute: true,
+                  label: panelTitle,
+                  onDismiss: () => Navigator.of(context).maybePop(),
+                  child: Container(
+                    key: const ValueKey('workbench-page-activity-panel'),
+                    constraints: BoxConstraints(
+                      maxHeight: (bottom - top).clamp(0.0, 420.0),
+                    ),
+                    decoration: BoxDecoration(
+                      color: context.theme.colors.background,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: context.theme.colors.border),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                          child: Text(
+                            panelTitle,
+                            style: StewardText.sectionTitle,
+                          ),
+                        ),
+                        Flexible(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                            child: ValueListenableBuilder<PageActivity?>(
+                              valueListenable: channel,
+                              builder: (context, activity, _) => Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (activity != null ||
+                                      openedWithActivity) ...[
+                                    Text(
+                                      activity?.details?.trim().isNotEmpty ==
+                                              true
+                                          ? activity!.details!
+                                          : activity?.message ??
+                                                '当前没有待处理的页面提示。',
+                                      key: const ValueKey(
+                                        'workbench-page-activity-details',
+                                      ),
+                                      style: StewardText.body,
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  Text(description, style: StewardText.body),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    // 数据或窗口切换可能已经卸载发起页的输入框；只还原当前页仍可接收输入的焦点。
+    if (mounted &&
+        identical(pageActivities[index], channel) &&
+        previousFocus?.context?.mounted == true &&
+        previousFocus!.canRequestFocus) {
+      previousFocus.requestFocus();
+    }
+  }
 
   /// 非桌面平台使用六项底部导航。官方组件保留键盘激活、选中状态、读屏
   /// 位置和焦点样式；SafeArea由最外层统一处理，避免重复增加系统手势区高度。

@@ -149,6 +149,31 @@ internal static class AutomationRecoveryBudgetTests
             && J.Str(rareState["detailMessage"]).Contains("重试暂停订单"),
             "稀客目标错误不覆盖已暂停原因及恢复入口");
         check(J.Arr(batch["commands"]).Count == 0, "补充稀客暂停说明不改变原动作准入拒绝");
+
+        // 在同一配方和目标标签上区分“整个成品被替换”和“正确成品实测标签不符”。
+        // 两种都要实际消费回退预算，但仅后者是后续不应再选原配方的证据。
+        foreach (var wrongProduct in new[] { true, false })
+        {
+            input = Input(normalInput);
+            engine = new AutomationCoordinator();
+            first = J.Objects(engine.Advance(input, 1500)["commands"]).Single();
+            CompleteStart(engine, first, "CJ-TAGS", 1600);
+            J.Obj(input["snapshot"])["specialBusiness"] = J.Object(("active", true),
+                ("challengeTypeAvailable", true), ("challengeType", "Story_WackyCookingCompetition"));
+            var stored = StoredEvent(1, "CJ-TAGS");
+            stored["targetFoodTags"] = new JsonArray("鲜");
+            stored["actualFoodTags"] = new JsonArray("猎奇");
+            if (!wrongProduct)
+            {
+                stored["actualFoodId"] = 11;
+                stored["reasonCode"] = "cooking-tags-mismatch-stored";
+            }
+            Events(input).Add(stored);
+            engine.Advance(input, 2500);
+            check(J.Num(State(engine)["rollbackCount"]) == 1 &&
+                J.Arr(engine.Snapshot()["rejectedRecipeKeys"]).Count == (wrongProduct ? 0 : 1),
+                "怪诞料理按真实成品身份决定是否排除原配方，误产入箱不跳过回退预算");
+        }
     }
 
     /// <summary>采用日志中的精确数值身份，其他输入均来自隔离夹具；不读取用户配置或游戏状态。</summary>

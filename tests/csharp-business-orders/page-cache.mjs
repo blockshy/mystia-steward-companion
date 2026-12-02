@@ -146,8 +146,19 @@ export async function verifyPageCache() {
           Object.assign(rule, { enabled: rule.key === 'beverageStock', weight: 100, direction: 'desc' });
       } });
     scenario('normal-disabled-ingredient', (_, runtime) => { runtime.availableIngredientIds = [2, 3]; }, false, { normal: true, different: true });
-    // 页面没有订单余额输入；预算策略仍是实际候选/行解释的上下文，不能把它与经营余额混为一谈。
-    scenario('rare-budget-policy', value => { value.preferences.recommendationBudgetPolicy = 'ignore'; }, false);
+    // 地区备菜与桌位预算、调度并发独立；显式排除资源与已确认的厨具缺失则必须作用于最终榜单。
+    scenario('normal-automation-concurrency', value => { value.preferences.autoNormalConcurrency = 6; }, true, { normal: true });
+    scenario('normal-excluded', value => {
+      value.preferences.recommendationExclusions = { excludedIngredientIds: [1], excludedBeverageIds: [21] };
+    }, false, { normal: true, different: true, withoutOracle: true });
+    scenario('normal-filter-cookers', value => { value.preferences.filterMissingCookers = true; }, false, {
+      normal: true, different: true, withoutOracle: true, prepare: value => {
+        value.preferences.filterMissingCookers = false;
+        value.snapshot.recommendationState.placedCookerTypeIds = [1];
+        value.snapshot.recommendationState.placedCookers.pop();
+      },
+    });
+    scenario('rare-budget-policy', value => { value.preferences.recommendationBudgetPolicy = 'ignore'; }, true);
     scenario('rare-sort-profile', value => {
       value.preferences.recommendationSortProfile = preferences.normalizeCompanionPreferences({
         recommendationSortProfile: { preset: 'profit' },

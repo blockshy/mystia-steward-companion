@@ -75,7 +75,9 @@ internal sealed partial class LocalApiServer
             ReadRequiredOptionalIdQuery(query, $"{prefix}BeverageId"),
             ReadRequiredOptionalIdQuery(query, $"{prefix}CookerTypeId"),
             ReadStringQuery(query, $"{prefix}Revision"),
-            ReadRequiredNonNegativeIntQuery(query, $"{prefix}ColorSlot"));
+            ReadRequiredNonNegativeIntQuery(query, $"{prefix}ColorSlot"),
+            HasQueryParameter(query, $"{prefix}EligibleCookerIds")
+                ? ReadExactNonNegativeIntListQuery(query, $"{prefix}EligibleCookerIds", 128) : null);
     }
 
     private static void ValidateUiPinningTargetParameters(string query, int targetCount)
@@ -109,7 +111,7 @@ internal sealed partial class LocalApiServer
             }
 
             var suffix = name[digitEnd..];
-            if (!UiPinningTargetFieldSuffixes.Contains(suffix, StringComparer.Ordinal)
+            if ((!UiPinningTargetFieldSuffixes.Contains(suffix, StringComparer.Ordinal) && suffix != "EligibleCookerIds")
                 || !string.Equals(name, $"target{index}{suffix}", StringComparison.Ordinal))
             {
                 throw new FormatException($"Invalid indexed UI target parameter {name}.");

@@ -10,11 +10,12 @@ import 'package:mystia_steward_companion/features/profile_controls.dart';
 import 'package:mystia_steward_companion/features/recommendation_preferences.dart';
 import 'package:mystia_steward_companion/features/recommendations.dart';
 import 'package:mystia_steward_companion/features/settings.dart';
-import 'package:mystia_steward_companion/ui/components.dart';
+import 'package:mystia_steward_companion/ui/steward_select.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
 import 'support/page_activity_assertions.dart';
+import 'support/select_option.dart';
 import 'support/steward_test_fonts.dart';
 
 /// 只延迟纯内存 profile 回传，不伪造 busy 通知，暴露控件自身的同帧双击门闩。
@@ -109,15 +110,11 @@ void main() {
 
   Future<void> choose(WidgetTester tester, String title) async {
     await reveal(tester, modeFinder);
-    final target = find.descendant(of: modeFinder, matching: find.text(title));
-    await tester.ensureVisible(target);
-    await tester.pumpAndSettle();
-    await tester.tap(target);
-    await tester.pumpAndSettle();
+    await chooseSelectOption(tester, 'recommendation-sort-mode', title);
   }
 
   String mode(WidgetTester tester) =>
-      tester.widget<WorkspaceTabs<String>>(modeFinder).value;
+      tester.widget<StewardSelect<String>>(modeFinder).value!;
 
   testWidgets('推荐工作区承接推荐偏好，设置不再提供重复入口', (tester) async {
     final model = _PreferencesModel();
@@ -142,13 +139,49 @@ void main() {
     }.entries) {
       await choose(tester, entry.value);
       expect(mode(tester), entry.key);
+      final actual = records(
+        object(model.profile['recommendationSortProfile'])['objectives'],
+      );
+      final template = records(
+        CompanionProfile.sortPreset(entry.key)['objectives'],
+      );
+      // Map 本身按实例比较；对承载协议的有序目标数组逐项规范化，保留顺序和每个叶字段。
+      String regular(List<DataMap> items) => canonicalJson(
+        items
+            .where(
+              (item) =>
+                  !CompanionProfile.effectObjectiveKeys.contains(item['key']),
+            )
+            .toList(),
+      );
+      expect(regular(actual), regular(template));
       expect(
-        canonicalJson(model.profile['recommendationSortProfile']),
-        canonicalJson(CompanionProfile.sortPreset(entry.key)),
+        actual.singleWhere((item) => item['key'] == 'cookTime')['weight'],
+        55,
       );
       expect(find.text('自定义评分参数'), findsNothing);
       expect(foodObjective, findsNothing);
       expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('推荐偏好只呈现八项常规权重，厨具与 BUFF 的参数由扩展页管理', (tester) async {
+    final model = _PreferencesModel();
+    await mount(tester, model);
+    await choose(tester, '自定义');
+    await reveal(tester, foodObjective);
+    final objectives = jsonObjects(
+      object(model.profile['recommendationSortProfile'])['objectives'],
+    );
+    final regular = objectives.where(
+      (item) => !CompanionProfile.effectObjectiveKeys.contains(item['key']),
+    );
+    expect(regular.length, 8);
+    for (final item in regular) {
+      expect(find.byKey(ValueKey<Object?>(item['key'])), findsOneWidget);
+    }
+    for (final key in CompanionProfile.effectObjectiveKeys) {
+      expect(find.byKey(ValueKey<Object?>(key)), findsNothing);
     }
   });
 
@@ -206,13 +239,13 @@ void main() {
       ..fail = true;
     await mount(tester, model);
     await reveal(tester, modeFinder);
-    final control = tester.widget<WorkspaceTabs<String>>(modeFinder);
+    final control = tester.widget<StewardSelect<String>>(modeFinder);
     control.onChanged('profit');
     control.onChanged('simple');
     await tester.pump();
     expect(model.saves, 1);
     expect(mode(tester), 'balanced');
-    expect(tester.widget<WorkspaceTabs<String>>(modeFinder).enabled, isFalse);
+    expect(tester.widget<StewardSelect<String>>(modeFinder).enabled, isFalse);
     model.gate!.complete();
     await tester.pumpAndSettle();
     expect(mode(tester), 'balanced');

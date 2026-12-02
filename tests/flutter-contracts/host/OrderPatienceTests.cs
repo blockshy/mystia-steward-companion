@@ -139,6 +139,25 @@ internal static class OrderPatienceTests
         Check(rare.PatienceRemainingRatio == .8 && normal.PatienceRemainingRatio == .8, "投影修改了旧发布对象。");
         SameExcept(rareContext, rareNext, "patienceRemainingRatio");
         SameExcept(normalContext, normalNext, "patienceRemainingRatio");
+        // 模拟原生读取器交付的只读副本。两侧均落桌后，耐心投影应清除旧耐心，
+        // 同时完整保留黑暗料理、雀歌标签、真实锅型号、零号酒水和酒水标签的只读边界。
+        var delivered = new NightBusinessOrder {
+            OrderLifecycleSequence = 10, HasServedFood = true, HasServedBeverage = true, PatienceRemainingRatio = .8,
+            ServedFoodId = -1, ServedFoodCookerId = 7, ServedFoodTagIds = Array.AsReadOnly(new[] { -30, 25 }),
+            ServedBeverageId = 0, ServedBeverageTagIds = Array.AsReadOnly(new[] { 1 }),
+        };
+        var completed = RuntimeOrderPatienceReader.Project(Rare(delivered), new Dictionary<long, double?> { [10] = .25 }).Orders.Single();
+        SameExcept(delivered, completed, "patienceRemainingRatio");
+        Check(!ReferenceEquals(completed, delivered) && completed.PatienceRemainingRatio == null && delivered.PatienceRemainingRatio == .8,
+            "完成订单没有生成独立的耐心观察副本。");
+        foreach (var tags in new[] { completed.ServedFoodTagIds, completed.ServedBeverageTagIds })
+        {
+            var rejected = false;
+            try { ((IList<int>)tags!)[0] = 999; } catch (NotSupportedException) { rejected = true; }
+            Check(rejected, "落桌成品的已发布标签可被副本的调用方改写。");
+        }
+        Check(delivered.ServedFoodTagIds.SequenceEqual(new[] { -30, 25 }) && delivered.ServedBeverageTagIds.SequenceEqual(new[] { 1 }),
+            "副本写入尝试污染已发布订单的成品事实。");
         Check(ReferenceEquals(rareNext, RuntimeOrderPatienceReader.Project(rareNext, new Dictionary<long, double?> { [10] = .25 })),
             "稀客同值刷新不应更换上下文引用。");
         Check(ReferenceEquals(normalNext, RuntimeOrderPatienceReader.Project(normalNext, new Dictionary<long, double?> { [20] = .25 })),
@@ -308,6 +327,7 @@ internal static class OrderPatienceTests
                 : type == typeof(double) ? .8d : type == typeof(bool) ? true
                 : type == typeof(DateTime) ? DateTime.UnixEpoch.AddMinutes(++number)
                 : type == typeof(List<string>) ? new List<string> { property.Name, "合成标签" }
+                : type == typeof(IReadOnlyList<int>) ? Array.AsReadOnly(new[] { -30, ++number })
                 : type == typeof(MissionRecipePriority) ? new MissionRecipePriority { TraceId = "R-0010", FoodId = -1, ProductKind = "dark-cuisine",
                     MissionGeneration = 7, BusinessGeneration = 8, GuestId = 30, RuntimeGuestId = 30 } : null;
             if (value == null) throw new InvalidOperationException("新属性必须纳入复制完整性夹具：" + property.Name);

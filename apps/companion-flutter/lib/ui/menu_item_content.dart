@@ -34,6 +34,7 @@ class MenuItemView {
     required this.name,
     this.entityId,
     this.cookerId,
+    this.cookerModelId,
     this.productionRecipeName,
     this.productionRecipeId,
     this.preparedSupply = false,
@@ -56,8 +57,15 @@ class MenuItemView {
   /// 料理使用 Food.id；与独立的游戏 Recipe.id 不同。酒水使用 Beverage.id。
   final int? entityId;
 
-  /// 厨具只使用配方依赖中的 cookerType，不使用摆放位置或升级厨具实体编号。
+  /// 配方要求的基本类型来自已验证的配方依赖；仅有食谱、未指定型号时展示该类型。
   final int? cookerId;
+
+  /// 宿主为本方案选定的具体型号。0 与五种类型中的重号都是有效型号，查图时同时携带命名空间。
+  final int? cookerModelId;
+  EntityImageKind get cookerImageKind => cookerModelId == null
+      ? EntityImageKind.cooker
+      : EntityImageKind.cookerModel;
+  int? get cookerImageId => cookerModelId ?? cookerId;
 
   /// 特殊成品独立于普通配方：仅显示服务端明确提供的实际基底，不把特殊 Food ID 当 Recipe ID。
   final String? productionRecipeName;
@@ -84,6 +92,9 @@ String menuStockText(Object? quantity) {
       ? '$quantity'
       : '未知';
 }
+
+/// 厨具耗时和材料库存共用名称后的数值格式。此分隔符只用于显示，不参与数据查询或身份计算。
+String menuNameWithValue(String name, String value) => '$name | $value';
 
 /// 单份料理或酒水的完整外层内容。名称只出现一次；类别、厨具、材料使用稳定视觉语义，
 /// 数值统计使用与材料等高的语义标签。没有整块不透明背景，继续透出用户设置的Windows透明背景。
@@ -222,8 +233,8 @@ Widget _cookerTag(MenuItemView item) => OrderTag(
   item.cooker ?? '厨具未知',
   kind: OrderTagKind.cooker,
   leading: EntityImage(
-    kind: EntityImageKind.cooker,
-    id: item.cookerId,
+    kind: item.cookerImageKind,
+    id: item.cookerImageId,
     fallback: FLucideIcons.cookingPot,
   ),
 );
@@ -261,7 +272,7 @@ List<Widget> _materialTags(
     for (final ingredient in items)
       OrderTag(
         showStock
-            ? '${ingredient.name}|${ingredient.stock ?? '未知'}'
+            ? menuNameWithValue(ingredient.name, ingredient.stock ?? '未知')
             : ingredient.name,
         kind: kind,
         leading: EntityImage(
@@ -529,6 +540,13 @@ class MenuRecipeRow extends StatelessWidget {
         ...additions.skip(1),
       ] else
         ...additions,
+      // 隐藏基础材料且明确没有加料时也应能读懂这一行。已提供的槽位、未知资料
+      // 或来源标签保持原顺序，只有确实没有任何实际字段时才使用简短的空状态。
+      if (leading.isEmpty &&
+          (!showBase || base?.isEmpty == true) &&
+          (!showExtras || extras?.isEmpty == true) &&
+          (showBase || showExtras))
+        ..._materialTags(const [], !showBase, showStock: showStock),
     ];
     return cells.isEmpty
         ? const SizedBox.shrink()

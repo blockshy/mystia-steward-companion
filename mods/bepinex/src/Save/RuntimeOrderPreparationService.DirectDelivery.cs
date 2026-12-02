@@ -43,11 +43,24 @@ internal static partial class RuntimeOrderPreparationService
         }
 
         var currentQuantity = GetBeverageQuantity(beverageId);
+        if (currentQuantity < -1)
+            return (false, $"{beverageName} 的库存不可确认，尚未送达。", "");
         if (currentQuantity == 0)
         {
             return (false, $"{beverageName} 当前库存为 0，无法送达{orderLabel}。", "");
         }
 
+        // 手动路径取酒先占一份，免费在送达时返一份，倍耗在送达时补扣。常规直送共用
+        // 尤魔路径已经核实的原生规则；在写订单之前确认付得起，不预支返还或将零库存视为可用。
+        if (!TryReadYuumaBeverageCostPolicy(out var free, out var totalCost, out var costDiagnostic))
+            return (false, costDiagnostic, "");
+        var required = free ? 1 : totalCost;
+        if (currentQuantity > 0 && currentQuantity < required)
+            return (false, $"{beverageName} 本单需占用 {required} 份，库存仅 {currentQuantity}。", "");
+        YuumaBeverageStorageContext? costStorage = null;
+        if (currentQuantity > 0 && (free || totalCost > 1)
+            && !TryCreateYuumaBeverageStorageContext(out costStorage, out costDiagnostic))
+            return (false, costDiagnostic, "");
         var sellable = InvokeStatic(DataBaseCoreTypeName, "AsNewBeverage", new object?[] { beverageId });
         if (sellable == null)
         {
@@ -82,22 +95,37 @@ internal static partial class RuntimeOrderPreparationService
             return (false, delivery.Message, delivery.Code);
         }
 
-        if (currentQuantity > 0)
+        // 订单 setter 和送达回调可能同步改变效果或库存。提交后必须按现场规则结算；
+        // 无法读回此时的库存或不能补足时返回既有不确定回执，禁止再次写订单或扣酒。
+        if (!TryReadYuumaBeverageCostPolicy(out free, out totalCost, out costDiagnostic))
+            return (false, $"{beverageName} 已确认送达，但送达后的消耗规则无法确认：{costDiagnostic}",
+                OrderPreparationStepCodes.BeverageDeliveryCommitUncertain);
+        try
         {
-            try
-            {
-                InvokeRuntimeStorageOut("BeverageOut", beverageId);
-            }
-            catch (Exception ex)
-            {
-                return (
-                    false,
-                    $"{beverageName} 已确认送达{orderLabel}，但库存扣减结果无法确认；为避免重复扣库，自动化已停止：{ex.GetBaseException().Message}",
+            currentQuantity = GetBeverageQuantity(beverageId);
+            if (currentQuantity != -1 && currentQuantity < (free ? 1 : totalCost))
+                return (false, $"{beverageName} 已确认送达，随后库存不足以完成本次结算。",
                     OrderPreparationStepCodes.BeverageDeliveryCommitUncertain);
+            if (currentQuantity > 0)
+            {
+                if ((free || totalCost > 1) && costStorage == null && !TryCreateYuumaBeverageStorageContext(out costStorage, out costDiagnostic))
+                    return (false, $"{beverageName} 已确认送达，但库存结算入口不可用：{costDiagnostic}",
+                        OrderPreparationStepCodes.BeverageDeliveryCommitUncertain);
+                InvokeRuntimeStorageOut("BeverageOut", beverageId);
+                if (!IsNightBusinessGenerationActive(sessionGeneration))
+                    return (false, $"{beverageName} 已送达，取酒后夜间经营会话已结束；后续结算已停止。",
+                        OrderPreparationStepCodes.BeverageDeliveryCommitUncertain);
+                if (costStorage != null)
+                    ApplyYuumaBeverageCostPolicy(costStorage, beverageId, free, totalCost);
             }
         }
+        catch (Exception ex)
+        {
+            return (false, $"{beverageName} 已确认送达{orderLabel}，但库存结算结果无法确认：{ex.GetBaseException().Message}",
+                OrderPreparationStepCodes.BeverageDeliveryCommitUncertain);
+        }
 
-        var quantityText = currentQuantity < 0 ? "无限库存" : $"剩余 {Math.Max(0, currentQuantity - 1)}";
+        var quantityText = currentQuantity < 0 ? "无限库存" : $"剩余 {currentQuantity - (free ? 0 : totalCost)}";
         return (true, $"{beverageName} 已送达{orderLabel}（{quantityText}）。", "");
     }
 

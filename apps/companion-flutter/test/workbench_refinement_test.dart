@@ -14,6 +14,7 @@ import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/menu_item_content.dart';
 
 import '../tool/preview/rich_preview_workbench_model.dart';
+import 'support/select_option.dart';
 
 /// 使用丰富的合成事实检查真实页面组合，不连接 HTTP、原生存储或游戏。
 void main() {
@@ -177,10 +178,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
       }
-      final customMode = find.descendant(
-        of: find.byKey(const ValueKey('recommendation-sort-mode')),
-        matching: find.text('自定义'),
-      );
+      final customMode = find.byKey(const ValueKey('recommendation-sort-mode'));
       await tester.scrollUntilVisible(
         customMode,
         220,
@@ -195,8 +193,7 @@ void main() {
       );
       await tester.ensureVisible(customMode);
       await tester.pumpAndSettle();
-      await tester.tap(customMode);
-      await tester.pumpAndSettle();
+      await chooseSelectOption(tester, 'recommendation-sort-mode', '自定义');
       final parameters = find.text('自定义评分参数');
       // 窄屏表单按需构建，先滚到尚未构建的分组，再检查展开后的真实布局。
       await tester.scrollUntilVisible(

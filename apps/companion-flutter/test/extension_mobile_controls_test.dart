@@ -10,6 +10,7 @@ import 'package:mystia_steward_companion/features/tools.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
+import 'support/select_option.dart';
 import 'support/fixture_model.dart';
 
 /// 使用明确的手机平台事实与合成日间候选，验证控制区不会挤占整张人物卡。
@@ -203,8 +204,9 @@ void main() {
       final refresh = tester.getRect(
         find.byKey(const ValueKey('extension-refresh')),
       );
-      expect(search.center.dy, closeTo(refresh.center.dy, .01));
-      expect(search.right, lessThan(refresh.left));
+      // 窄屏工具栏允许按阅读顺序换行；刷新与搜索始终不重叠，也不会挤掉输入。
+      expect(search.overlaps(refresh), isFalse);
+      expect(refresh.center.dy, greaterThanOrEqualTo(search.center.dy - .1));
       expect(refresh.right, lessThanOrEqualTo(body.right));
       if (sample.$2 == 1) {
         final first = tester.getRect(find.byType(InvitationItemContent).first);
@@ -226,7 +228,7 @@ void main() {
         tester.getRect(find.byKey(const ValueKey('invitation-items'))),
         list,
       );
-      await tap(tester, find.text('全部地图'));
+      await chooseSelectValue(tester, 'invitation-scope-select', 'all');
       await tap(tester, find.text('邀请筛选范围'));
       await tap(tester, find.text('确认'));
       expect(model.writes.single.$1, '/rare-guests/invite-all');

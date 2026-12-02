@@ -28,6 +28,21 @@ import 'support/steward_test_fonts.dart';
 class _ServiceModel extends FixtureModel {
   @override
   int connectionVersion = 0;
+
+  @override
+  Future<void> resetOrder(
+    String kind,
+    String key, {
+    required String expectedSessionId,
+    required int expectedGeneration,
+  }) async {
+    writes.add((
+      'reset',
+      {'kind': kind, 'key': key},
+      {'session': expectedSessionId, 'generation': expectedGeneration},
+    ));
+  }
+
   // 媒体依赖在生产中来自已验证的当前代次清单。编号特意与同名菜和厨具实例编号分离。
   @override
   final Map<String, DataMap> gameMediaRecipes = {
@@ -78,6 +93,8 @@ class _ServiceModel extends FixtureModel {
         'rareDiagnostics': [
           {
             'orderKey': 'rare:7|991|1|2',
+            'kind': 'rare',
+            'colorOrderIdentity': order(7),
             'title': '雾雨魔理沙 · 桌 8',
             'stepLabel': '等待重试',
             'paused': true,
@@ -86,6 +103,8 @@ class _ServiceModel extends FixtureModel {
         'normalDiagnostics': [
           {
             'orderKey': 'normal:0|100|200',
+            'kind': 'normal',
+            'colorOrderIdentity': order(0, rareGuest: false),
             'title': '桌 1 · 海鲜味噌汤',
             'stepLabel': '等待重试',
             'paused': true,
@@ -137,6 +156,7 @@ class _ServiceModel extends FixtureModel {
         : (desk == 0 ? '人类村民' : '妖精'),
     'traceId': '${rareGuest ? 'rare' : 'normal'}-$desk',
     'orderLifecycleSequence': 1,
+    if (!rareGuest) 'orderKey': 'ptr:${desk + 1}',
     'runtimeGuestId': 991,
     'foodTagId': 1,
     'beverageTagId': 2,
@@ -180,6 +200,27 @@ class _ServiceModel extends FixtureModel {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WidgetController.hitTestWarningShouldBeFatal = true;
+  test('续单加成按百分点显示，未知、零与没有待制作的锅可区分', () {
+    String? amount(Object? value) => serviceReorderContribution({
+      'cookerModelId': 0,
+      'reorderChanceContribution': value,
+    });
+    expect(amount(.30), '首选厨具续单加成 · +30 个百分点');
+    expect(amount(-.125), '首选厨具续单加成 · −12.5 个百分点');
+    expect(amount(0), '首选厨具续单加成 · 0 个百分点');
+    expect(amount(null), '首选厨具续单加成 · 未知');
+    expect(amount(double.nan), '首选厨具续单加成 · 未知');
+    expect(serviceReorderContribution({}), isNull);
+    for (final source in ['stored', 'served']) {
+      expect(
+        serviceReorderContribution({
+          'supplySource': source,
+          'cookerModelId': 0,
+        }),
+        isNull,
+      );
+    }
+  });
   setUpAll(() async {
     if (Platform.environment['MYSTIA_GROUP_REPLAY'] != null) {
       await loadPreferredStewardTestFont();
@@ -286,6 +327,20 @@ void main() {
       rare['displayPlans'] = servicePlanFixture();
       rare['budget'] = {'remainingBudget': 120, 'policy': 'block'};
       normal['displayPlans'] = servicePlanFixture();
+      // 模拟同一方案的首选实物和原因。两种窗口均应采用 Worker 给出的实例名和评价，
+      // 取图仍验证下文配方双键对应的类型，不能把实物编号混成媒体编号。
+      for (final item in [rare, normal]) {
+        final first = records(records(item['displayPlans']).first['variants'])
+            .first;
+        first['cookerDisplayName'] = '夜雀煮锅';
+        first['cookerEvaluationReason'] = '夜雀按当前客人喜恶评价';
+        first['predictedEvaluation'] = 4;
+        final second = records(
+          records(item['displayPlans']).first['variants'],
+        )[1];
+        second['cookerModelId'] = 25;
+        second['reorderChanceContribution'] = .30;
+      }
       for (final scope in [PlanDisplayScope.rare, PlanDisplayScope.normal]) {
         for (final level in serviceGroupLevels) {
           model.localPreferences[scope.preferenceKey(level)] = 2;
@@ -306,8 +361,8 @@ void main() {
         expect(within(row, '方案3'), findsNothing);
         expect(within(row, '主料理1'), findsOneWidget);
         expect(within(row, '配酒1'), findsOneWidget);
-        expect(within(row, '基础1|未知'), findsNWidgets(2));
-        expect(within(row, '加料1-2|3'), findsNWidgets(2));
+        expect(within(row, '基础1 | 未知'), findsNWidgets(2));
+        expect(within(row, '加料1-2 | 3'), findsNWidgets(2));
         expect(within(row, '配方1'), findsNWidgets(2));
         expect(within(row, '配方2'), findsNWidgets(2));
         expect(within(row, '合计 99'), findsOneWidget);
@@ -328,11 +383,11 @@ void main() {
           lessThan(tester.getRect(within(row, '配方1').first).top),
         );
         final secondMethod = find.ancestor(
-          of: within(row, '加料1-2|3').first,
+          of: within(row, '加料1-2 | 3').first,
           matching: find.byType(MenuRecipeRow),
         );
         expect(within(secondMethod, '+'), findsOneWidget);
-        expect(within(secondMethod, '基础配料1|3'), findsOneWidget);
+        expect(within(secondMethod, '基础配料1 | 3'), findsOneWidget);
         expect(within(secondMethod, '配酒1'), findsNothing);
         // 厨具图片只采纳确切的菜品与配方双键。缺目录的那道菜保留一般图标。
         final cookers = tester
@@ -351,13 +406,28 @@ void main() {
         final detail = find.byKey(const ValueKey('dense-detail-surface'));
         final notes = within(detail, '搭配理由与预算');
         await tester.ensureVisible(notes);
-        expect(within(detail, '基础配料1|3'), findsNothing);
+        expect(within(detail, '配方2 · 首选厨具续单加成 · +30 个百分点'), findsOneWidget);
+        expect(within(detail, '基础配料1 | 3'), findsNothing);
         if (width < 740) {
           final production = within(detail, '制作配方');
           await tester.ensureVisible(production);
           await tester.tap(production);
         }
         await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.textContaining('预计评价 · 完美'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.textContaining('夜雀按当前客人喜恶评价'),
+          ),
+          findsOneWidget,
+        );
         expect(
           find.descendant(of: detail, matching: find.textContaining('理由2-2')),
           findsOneWidget,
@@ -447,7 +517,7 @@ void main() {
     expect(text('配方8'), findsNWidgets(8));
     expect(text('方案9'), findsNothing);
     expect(text('配方9'), findsNothing);
-    expect(text('空库存材料|0'), findsNWidgets(64));
+    expect(text('空库存材料 | 0'), findsNWidgets(64));
     // 列表减少为一套一做法，即使偏好仍是 8，也必须以实际可见条数决定编号。
     item['displayPlans'] = [
       {
@@ -462,8 +532,8 @@ void main() {
     expect(text('方案'), findsOneWidget);
     expect(text('配方'), findsOneWidget);
     expect(text('方案1'), findsNothing);
-    expect(text('基础配料1|未知'), findsOneWidget);
-    expect(text('基础配料1|99'), findsNothing);
+    expect(text('基础配料1 | 未知'), findsOneWidget);
+    expect(text('基础配料1 | 99'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -597,7 +667,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: blocks.last, matching: find.text('基础1|未知')),
+      find.descendant(of: blocks.last, matching: find.text('基础1 | 未知')),
       findsOneWidget,
     );
     Iterable<int?> cookerIds() => tester
@@ -612,6 +682,38 @@ void main() {
     model.publish();
     await tester.pumpAndSettle();
     expect(cookerIds(), [null]);
+    // 实物型号来自求解器，与基底配方是否在媒体索引中无关。0 也是有效型号；
+    // 保温箱方案即使夹带旧型号也不能再画锅，与同数值的类型图不能混用。
+    prepared['cookerModelId'] = 0;
+    prepared['estimatedBaseCookSeconds'] = .01;
+    stored['cookerModelId'] = 5001;
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(cookerIds(), isEmpty);
+    expect(
+      find.descendant(of: blocks.last, matching: find.text('基底厨具 | 约0.01秒')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widgetList<EntityImage>(
+            find.descendant(of: card, matching: find.byType(EntityImage)),
+          )
+          .where((image) => image.kind == EntityImageKind.cookerModel)
+          .map((image) => image.id),
+      [0],
+    );
+    stored['supplySource'] = 'served';
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: blocks.first, matching: find.text('已上桌')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: blocks.first, matching: find.byType(MenuRecipeRow)),
+      findsNothing,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -896,9 +998,9 @@ void main() {
             '酒水：无酒精',
             '海鲜味噌汤',
             '煮锅',
-            '豆腐|未知',
-            '海苔|未知',
-            '蘑菇|3',
+            '豆腐 | 未知',
+            '海苔 | 未知',
+            '蘑菇 | 3',
             '冰山毛玉冻柠',
           ]) {
             final line = find.descendant(of: row, matching: find.text(text));
@@ -954,7 +1056,7 @@ void main() {
     }
   }
 
-  testWidgets('稀客普客与诊断都按显示桌号筛选，诊断不重复加一', (tester) async {
+  testWidgets('按显示桌号筛选订单，同单内展开诊断并用独立动作键重试', (tester) async {
     final model = _ServiceModel();
     addTearDown(model.dispose);
     await open(tester, model);
@@ -972,32 +1074,83 @@ void main() {
       await tester.pumpAndSettle();
       expect(orderRow(kind == '稀客' ? 'rare' : 'normal', 0), findsOneWidget);
     }
-    await tester.tap(serviceText('自动化状态'));
-    await tester.pumpAndSettle();
     expect(
       find.descendant(
-        of: find.byKey(const ValueKey('normal:0|100|200')),
-        matching: find.text('桌 1 · 海鲜味噌汤'),
+        of: orderRow('normal', 0),
+        matching: find.text('自动化 · 已暂停 · 等待重试'),
       ),
-      findsOneWidget,
+      findsNothing,
     );
     await tester.enterText(filter(), '8');
     await tester.tap(serviceText('稀客'));
     await tester.pumpAndSettle();
     expect(
       find.descendant(
-        of: find.byKey(const ValueKey('rare:7|991|1|2')),
-        matching: find.text('雾雨魔理沙 · 桌 8'),
+        of: orderRow('rare', 7),
+        matching: find.text('自动化 · 已暂停 · 等待重试'),
       ),
-      findsOneWidget,
+      findsNothing,
     );
-    expect(serviceText('雾雨魔理沙 · 桌 9'), findsNothing);
+    await tester.tap(serviceText('自动化状态'));
+    await tester.pumpAndSettle();
+    expect(serviceText('当前阶段'), findsOneWidget);
+    expect(serviceText('等待重试'), findsOneWidget);
+    expect(find.textContaining('自动化 · '), findsNothing);
+    await tester.ensureVisible(serviceText('重试暂停订单'));
     await tester.tap(serviceText('重试暂停订单'));
     await tester.pumpAndSettle();
     final retry = model.writes.single;
     expect(retry.$1, 'retry');
     expect(retry.$2, {'kind': 'rare', 'key': 'rare:7|991|1|2'});
     expect(retry.$3, isNull);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('订单内重置重验同场生命周期，旧确认和上次回执都不能修改换客后的订单', (tester) async {
+    final model = _ServiceModel();
+    addTearDown(model.dispose);
+    model.snapshot['automationSessionId'] = '本场测试';
+    model.snapshot['nightBusinessGeneration'] = 7;
+    final diagnostic = records(model.automation['normalDiagnostics']).single;
+    diagnostic['canReset'] = true;
+    await open(tester, model);
+    await tester.tap(serviceText('普客'));
+    await tester.pumpAndSettle();
+    Future<void> openReset() async {
+      await tester.tap(serviceText('自动化状态'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(serviceText('重置规划状态'));
+      await tester.tap(serviceText('重置规划状态'));
+      await tester.pumpAndSettle();
+      expect(find.text('重置此订单的规划状态'), findsOneWidget);
+    }
+
+    await openReset();
+    // 同桌、同名、同动作键；只改变生命周期，即使原地更新夹具 JSON 旧确认也应立即失效。
+    final row = records(model.recommendations['normalOrderDetailPlans']).first;
+    object(row['order'])['orderLifecycleSequence'] = 2;
+    object(diagnostic['colorOrderIdentity'])['orderLifecycleSequence'] = 2;
+    model.publish();
+    await tester.pump();
+    await tester.tap(find.text('确认'));
+    await tester.pumpAndSettle();
+    expect(model.writes, isEmpty);
+
+    await openReset();
+    await tester.tap(find.text('确认'));
+    await tester.pumpAndSettle();
+    final write = model.writes.single;
+    expect(write.$1, 'reset');
+    expect(write.$2, {'kind': 'normal', 'key': 'normal:0|100|200'});
+    expect(write.$3, {'session': '本场测试', 'generation': 7});
+    diagnostic['presentationDiagnosticReference'] = true;
+    model.publish();
+    await tester.pumpAndSettle();
+    final reset = tester.widget<StewardButton>(
+      find.widgetWithText(StewardButton, '重置规划状态'),
+    );
+    expect(reset.onPressed, isNull);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -1055,8 +1208,8 @@ void main() {
     await open(tester, model);
     final rareRow = orderRow('rare', 0);
     for (final entry in {
-      '豆腐|未知': OrderTagKind.ingredient,
-      '蘑菇|3': OrderTagKind.extra,
+      '豆腐 | 未知': OrderTagKind.ingredient,
+      '蘑菇 | 3': OrderTagKind.extra,
       '煮锅': OrderTagKind.cooker,
       '料理：清淡': OrderTagKind.request,
     }.entries) {
@@ -1202,7 +1355,7 @@ void main() {
         <String, Object?>{};
     await open(tester, model);
     final detail = orderRow('rare', 0);
-    for (final text in ['豆腐|未知', '海苔|0', '蘑菇|无限', '库存 未知']) {
+    for (final text in ['豆腐 | 未知', '海苔 | 0', '蘑菇 | 无限', '库存 未知']) {
       expect(
         find.descendant(of: detail, matching: find.text(text)),
         findsOneWidget,
@@ -1220,7 +1373,7 @@ void main() {
     model.publish();
     await tester.pumpAndSettle();
     expect(
-      find.descendant(of: detail, matching: find.text('蘑菇|未知')),
+      find.descendant(of: detail, matching: find.text('蘑菇 | 未知')),
       findsOneWidget,
     );
     expect(
@@ -1306,7 +1459,18 @@ void main() {
         findsOneWidget,
       );
     }
-    expect(find.textContaining('9999'), findsNothing);
+    // 标题随现场显示当前余额；下面方案的预算提示仍须逐项采用服务端判定的金额。
+    expect(
+      find.descendant(of: orderRow('rare', 0), matching: find.text('预算 9999')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(ServiceBudget),
+        matching: find.textContaining('9999'),
+      ),
+      findsNothing,
+    );
   });
 
   testWidgets('异常桌号保留负数哨兵或未知标记，不伪造成第一桌', (tester) async {

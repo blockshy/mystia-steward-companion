@@ -33,6 +33,8 @@ MenuItemView serviceFoodView(
   WorkbenchModel model,
   DataMap food, {
   bool normal = false,
+  DataMap? plan,
+  bool showCookTime = true,
 }) {
   final entity = object(food['recipe']);
   final specialProduct = food['productKind'] == 'dark-cuisine';
@@ -56,8 +58,13 @@ MenuItemView serviceFoodView(
     productionRecipeId: specialProduct ? entityImageId(production['id']) : null,
     entityId: entityImageId(normal ? food['foodId'] : entity['id']),
     cookerId: menuRecipeCookerImage(model, recipeKey),
+    cookerModelId: entityImageId((plan ?? food)['cookerModelId']),
     name: label(recipe['name'], '待确认料理'),
-    cooker: label(recipe[normal ? 'cookerName' : 'cooker'], '厨具未知'),
+    cooker: serviceCookerLabel(
+      plan ?? food,
+      label(recipe[normal ? 'cookerName' : 'cooker'], '厨具未知'),
+      showCookTime: showCookTime,
+    ),
     ingredients: menuRecipeIngredientImages(
       model,
       ingredientsKnown ? _ingredients(model, names, stock) : null,

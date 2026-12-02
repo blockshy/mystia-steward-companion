@@ -6,7 +6,7 @@ import 'package:forui/forui.dart';
 import 'steward_controls.dart';
 import 'steward_style.dart';
 
-/// 五个扩展模块共用的单行总开关。页签已经标明模块名称，因此正文只显示“启用”、
+/// 扩展模块共用的单行总开关。页签已经标明模块名称，因此正文只显示“启用”、
 /// 保存范围与操作权限，不重复绘制总开关卡片或模块标题。长说明保留在提示和读屏中。
 /// 开关值始终取调用方已保存的事实；本组件不保存、不乐观切换，也不判断业务权限。
 class ModuleSwitchRow extends StatelessWidget {

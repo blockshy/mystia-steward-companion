@@ -5,6 +5,12 @@ import 'package:forui/forui.dart';
 
 import 'steward_opacity.dart';
 
+/// 手柄确认键打开当前聚焦的下拉。使用独立意图，避免只读输入框先消费通用确认，
+/// 展开后的菜单项则继续使用 Forui 的原生 ActivateIntent。
+class OpenGamepadSelectIntent extends Intent {
+  const OpenGamepadSelectIntent();
+}
+
 /// 工作台的手柄导航协调器，只管理输入方式和当前可操作的横向栏，不保存业务状态。
 /// LB/RB 仍由壳层切换主页面；LT/RT 在这里恰好分派给一个栏，避免多层页签同时跳转。
 class GamepadNavigationController extends ChangeNotifier {
@@ -13,7 +19,7 @@ class GamepadNavigationController extends ChangeNotifier {
   }
 
   final _regions = <_GamepadTabRegionState>[];
-  final _navigationBlockers = <Object>{};
+  final _navigationBlockers = <Object, VoidCallback>{};
   bool _active = false;
   bool _closed = false;
   bool _refreshQueued = false;
@@ -22,12 +28,15 @@ class GamepadNavigationController extends ChangeNotifier {
 
   /// 不抢焦点的下拉也具有自己的操作上下文。由弹层实际开关登记，而非猜测
   /// 当前焦点是否已进入搜索框；多个弹层各自持有 owner，不能互相提前解除阻断。
-  void setNavigationBlocked(Object owner, bool blocked) {
+  void registerSelectDismiss(Object owner, VoidCallback? dismiss) {
     if (_closed) return;
-    final changed = blocked
-        ? _navigationBlockers.add(owner)
-        : _navigationBlockers.remove(owner);
-    if (changed) _refreshLater();
+    final wasOpen = _navigationBlockers.containsKey(owner);
+    if (dismiss == null) {
+      _navigationBlockers.remove(owner);
+    } else {
+      _navigationBlockers[owner] = dismiss;
+    }
+    if (wasOpen != (dismiss != null)) _refreshLater();
   }
 
   /// 返回 true 表示事件已由横向栏消费或明确忽略，壳层不再把它解释成滚动。
@@ -55,6 +64,20 @@ class GamepadNavigationController extends ChangeNotifier {
       _active = true;
       _refreshLater();
     }
+    if (action == 'back' && navigationBlocked) {
+      // 下拉是 Overlay 而不一定是 Navigator 路由。先还原最上层选择框和焦点，
+      // 避免在对话框里按 B 时把整个对话框或其后的页面退出。
+      _navigationBlockers.values.last();
+      return true;
+    }
+    if (action == 'activate' && !navigationBlocked) {
+      final target = FocusManager.instance.primaryFocus?.context;
+      if (target != null &&
+          Actions.maybeInvoke(target, const OpenGamepadSelectIntent()) ==
+              true) {
+        return true;
+      }
+    }
     if (navigationBlocked &&
         const {
           'previousTab',
@@ -78,14 +101,10 @@ class GamepadNavigationController extends ChangeNotifier {
 
   _GamepadTabRegionState? get _target {
     if (navigationBlocked) return null;
-    final available = _regions.where((region) => region._eligible).toList();
-    for (final region in available) {
-      if (region._focus.hasFocus) return region;
-    }
-    // 注册顺序对应页面结构顺序。优先最外层主导航；搜索工具栏的料理/酒水
-    // 等次级栏只在获得焦点时接管，或者页面确实没有主栏时作为备用。
-    return available.where((region) => region.widget.primary).firstOrNull ??
-        available.firstOrNull;
+    // 扳机始终属于当前工作区栏。焦点移到筛选、订单或库存动作后含义保持一致。
+    return _regions
+        .where((region) => region.widget.primary && region._eligible)
+        .firstOrNull;
   }
 
   void _register(_GamepadTabRegionState region) {

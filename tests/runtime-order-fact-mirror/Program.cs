@@ -27,6 +27,66 @@ if (args.Length == 2 && args[1] is "--measure-current-single" or "--measure-base
     return;
 }
 checks += SingleOrderTests.Verify();
+var callbackOwner = new NightScene.GuestManagementUtility.GuestGroupController();
+Check(RuntimeGuestReorderFacts.HasOverride(callbackOwner) == false && RuntimeGuestReorderFacts.HasOverride(new object()) == null,
+    "客组无续单覆盖与读取形状未知应可区分");
+callbackOwner.ContinueOrderProbabilityCallback = (_, _) => throw new InvalidOperationException("续单观察禁止执行回调");
+Check(RuntimeGuestReorderFacts.HasOverride(callbackOwner) == true, "只观察续单回调存在性，不试行任何结算");
+var extraOrders = callbackOwner.ExtraOrderVariableSource!;
+Check(RuntimeGuestReorderFacts.NextQueuedFreeOrder(callbackOwner) == false && extraOrders.Peeks == 0,
+    "空队列应确认无排头免单且绝不调用 Peek");
+extraOrders.Items.Enqueue(new(false));
+extraOrders.Items.Enqueue(new(true));
+Check(RuntimeGuestReorderFacts.NextQueuedFreeOrder(callbackOwner) == false && extraOrders.Count == 2,
+    "排在普通单后面的奖励免单不应套到眼前这一笔");
+extraOrders.Items.Dequeue(); // 只由测试驱动模拟游戏正式接受一单后的状态。
+Check(RuntimeGuestReorderFacts.NextQueuedFreeOrder(callbackOwner) == true && extraOrders.Count == 1
+    && RuntimeGuestReorderFacts.NextQueuedFreeOrder(callbackOwner) == true && extraOrders.Count == 1,
+    "奖励排头强制续单，反复预览不得消耗该项");
+callbackOwner.ExtraOrderVariableSource = null;
+Check(RuntimeGuestReorderFacts.NextQueuedFreeOrder(callbackOwner) == null
+    && RuntimeGuestReorderFacts.NextQueuedFreeOrder(new object()) == null, "缺失队列、所有者或形状时保留未知");
+// 在当前稀客完整投影入口验证：空中也应停掉二次配送，但只有真正落桌后才能承诺菜酒评价。
+var servedOrder = CreateRare(catalog.RareCustomers[0], int.Parse(catalog.FoodTagIdMap.Keys.First()),
+    int.Parse(catalog.BeverageTagIdMap.Keys.First()), 98);
+var servedProbe = new CurrentRareProjectionProbe(repository);
+NightBusinessOrder SnapshotServed() => servedProbe.Read(new[] { servedOrder.Capture }, Array.Empty<NightBusinessGuest>()).Single();
+var drink = new GameData.Core.Collections.Sellable(0, GameData.Core.Collections.Sellable.SellableType.Beverage, new[] { 1 });
+var dish = new GameData.Core.Collections.Sellable(-1, GameData.Core.Collections.Sellable.SellableType.Food, new[] { 25, -30, 25 });
+servedOrder.Order.Set("ServedBeverageInAir", drink).Set("ServedFoodInAir", dish);
+var flying = SnapshotServed();
+Check(flying.HasServedBeverage && flying.HasServedFood && flying.ServedBeverageId == null && flying.ServedFoodId == null,
+    "飞行中不可推断已上桌的实际菜酒");
+servedOrder.Order.Set("ServBeverage", drink).Set("ServFood", dish);
+RuntimeCookerReflection.Manager = new() { Source = new(7) };
+var landed = SnapshotServed();
+Check(landed.ServedBeverageId == 0 && landed.ServedBeverageTagIds!.SequenceEqual(new[] { 1 })
+    && landed.ServedFoodId == -1 && landed.ServedFoodTagIds!.SequenceEqual(new[] { -30, 25 }) && landed.ServedFoodCookerId == 7,
+    "真实菜酒零号、特殊标签或原生来源锅在完整订单投影中丢失");
+Check(flying.ServedFoodHasReorderPoison == null && landed.ServedFoodHasReorderPoison == false,
+    "未落桌时未知，已落桌且原始附加字段为 null 时等价于空列表");
+servedOrder.Order.Set("ServFood", dish with { Tags = new[] { 4000 }, RawAdditive = new() });
+Check(SnapshotServed().ServedFoodHasReorderPoison == false, "逻辑 Tags 含 4000 而附加标签没有时不应阻断续单");
+var poisoned = dish with { RawAdditive = new(5, 4000) };
+servedOrder.Order.Set("ServFood", poisoned);
+Check(SnapshotServed().ServedFoodHasReorderPoison == true, "真实附加毒性不能被虚 Tags 缺失掩盖");
+servedOrder.Order.Set("ServFood", dish with { FailAdditiveRead = true });
+Check(SnapshotServed().ServedFoodHasReorderPoison == null, "原始字段读取失败不能当作无毒");
+var normalPoison = CreateNormal(catalog.Recipes[0].Id, catalog.Beverages[0].Id, catalog.NormalCustomers[0].Id, false, 99);
+normalPoison.Order.Set("ServFood", poisoned).Set("ServBeverage", drink with { Id = 24 });
+NormalOrderRuntimeCapture.Orders = new() { normalPoison.Capture };
+NormalOrderRuntimeCapture.ChangeVersion++;
+var actualNormal = ReadCurrent(repository, true).Orders.Single();
+Check(actualNormal.ServedFoodHasReorderPoison == true && actualNormal.ServedBeverageId == 24,
+    "普客必须用桌上菜的附加标签和实际解毒酒，而非原单");
+RuntimeCookerReflection.Manager.Source = null;
+Check(SnapshotServed().ServedFoodCookerId == -1, "原生 GetCooker 明确未登记没有与读失败区分");
+RuntimeCookerReflection.Manager = null;
+servedOrder.Order.Set("ServFood", dish with { Tags = null }).Set("ServBeverage", dish);
+var unavailableServed = SnapshotServed();
+Check(unavailableServed.ServedFoodId == -1 && unavailableServed.ServedFoodTagIds == null
+    && unavailableServed.ServedFoodCookerId == null && unavailableServed.ServedBeverageId == null,
+    "标签未知、来源不明或商品种类错误时不得猜测身份");
 VerifyMirrorBoundaries();
 foreach(var recipe in catalog.Recipes)
 foreach(var beverage in catalog.Beverages)

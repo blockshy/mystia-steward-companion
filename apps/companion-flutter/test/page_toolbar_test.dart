@@ -9,6 +9,7 @@ import 'package:mystia_steward_companion/features/recommendations.dart';
 import 'package:mystia_steward_companion/features/service.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/page_toolbar.dart';
+import 'package:mystia_steward_companion/ui/steward_select.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
@@ -63,30 +64,47 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  void expectToolbar(WidgetTester tester, Finder toolbar) {
+  void expectToolbar(
+    WidgetTester tester,
+    Finder toolbar, {
+    required bool hasCategory,
+  }) {
     final field = find.descendant(
       of: toolbar,
       matching: find.byType(StewardField),
     );
     final navigation = find.descendant(
       of: toolbar,
-      matching: find.byWidgetPredicate((widget) => widget is WorkspaceTabs),
+      matching: find.byWidgetPredicate((widget) => widget is StewardSelect),
     );
-    final fieldRect = tester.getRect(field),
-        navigationRect = tester.getRect(navigation);
+    final fieldRect = tester.getRect(field);
+    if (fieldRect.width < 110) {
+      // 窄框的可见提示应完整，读屏仍能辨认当前搜索对象。
+      final search = tester.widget<StewardField>(field);
+      expect(search.hint, '搜索');
+      expect(search.title.length, greaterThan(2));
+    }
     final bounds = tester.getRect(toolbar);
-    expect(fieldRect.center.dy, closeTo(navigationRect.center.dy, .1));
-    expect(fieldRect.width, lessThanOrEqualTo(152));
-    expect(fieldRect.width, greaterThanOrEqualTo(104));
-    expect(navigationRect.width, greaterThan(0));
-    expect(fieldRect.left, greaterThanOrEqualTo(navigationRect.right));
+    expect(navigation, hasCategory ? findsOneWidget : findsNothing);
+    if (hasCategory) {
+      final navigationRect = tester.getRect(navigation);
+      expect(fieldRect.center.dy, closeTo(navigationRect.center.dy, .1));
+      expect(
+        fieldRect.left,
+        closeTo(navigationRect.right + pageToolbarGap, .1),
+      );
+    } else {
+      expect(fieldRect.left, closeTo(bounds.left, .1));
+    }
+    expect(fieldRect.width, lessThanOrEqualTo(stewardSelectWidth));
+    expect(fieldRect.width, greaterThanOrEqualTo(72));
     expect(fieldRect.right, lessThanOrEqualTo(bounds.right));
     expect(tester.takeException(), isNull);
   }
 
-  for (final width in [360.0, 390.0, 624.0, 640.0, 1280.0]) {
+  for (final width in [360.0, 390.0, 423.5, 624.0, 640.0, 1280.0]) {
     for (final scale in [1.0, 1.5]) {
-      testWidgets('推荐和经营 $width/$scale 搜索与相关页签同排且有界', (tester) async {
+      testWidgets('推荐和经营 $width/$scale 紧凑筛选与搜索有界', (tester) async {
         addTearDown(tester.view.resetDevicePixelRatio);
         addTearDown(tester.view.resetPhysicalSize);
         final desktop = width >= 624;
@@ -102,6 +120,7 @@ void main() {
         expectToolbar(
           tester,
           find.byKey(const ValueKey('recommendation-results-toolbar')),
+          hasCategory: true,
         );
         await open(
           tester,
@@ -113,13 +132,14 @@ void main() {
         expectToolbar(
           tester,
           find.byKey(const ValueKey('service-results-toolbar')),
+          hasCategory: false,
         );
         await tester.pumpWidget(const SizedBox());
       });
     }
   }
 
-  testWidgets('连续缩放与页签横滚保持编辑实例、焦点、selection和composing', (tester) async {
+  testWidgets('连续缩放与工具栏换行保持编辑实例、焦点、selection和composing', (tester) async {
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
     final controller = TextEditingController();
@@ -128,9 +148,9 @@ void main() {
       controller: controller,
       searchLabel: '合成搜索',
       onSearchChanged: (_) {},
-      navigation: WorkspaceTabs<String>(
-        horizontalScroll: true,
-        inToolbar: true,
+      navigation: StewardSelect<String>(
+        label: '浏览类别',
+        showLabel: false,
         items: const {'a': '订单方案', 'b': '自动化状态', 'c': '完整合成诊断'},
         value: 'a',
         onChanged: (_) {},
@@ -138,7 +158,9 @@ void main() {
     );
     Widget content() => Align(alignment: Alignment.topLeft, child: toolbar);
     await open(tester, content(), width: 1280, scale: 1.5);
-    final field = find.byType(EditableText);
+    final field = find.byWidgetPredicate(
+      (widget) => widget is EditableText && !widget.readOnly,
+    );
     await tester.tap(field);
     await tester.pump();
     const value = TextEditingValue(
@@ -162,11 +184,8 @@ void main() {
       expect(tester.takeException(), isNull);
     }
     await open(tester, content(), width: 360, scale: 1.5);
-    final navigation = find.byKey(
-      const ValueKey('workspace-tabs-horizontal-scroll'),
-    );
-    await tester.drag(navigation, const Offset(-150, 0));
-    await tester.pumpAndSettle();
+    // 输入法组词中继续缩小正文，强制分类与搜索分行，原焦点仍在同一编辑器上。
+    await open(tester, content(), width: 288, scale: 1.5);
     expect(controller.value, value);
     expect(focus.hasFocus, isTrue);
     expect(tester.takeException(), isNull);

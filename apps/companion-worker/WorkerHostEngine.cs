@@ -20,6 +20,9 @@ public sealed class WorkerHostEngine
     private readonly JsonObject?[] _components = new JsonObject?[WorkerWireProtocol.ComponentNames.Length];
     private readonly long[] _versions = new long[WorkerWireProtocol.ComponentNames.Length];
     private string? _lastOrderInput;
+    // 仅存相邻有效订单请求的实物布局与忙闲位；页面查询不覆盖订单基线。
+    private string? _observedCookerLayout, _observedAvailability;
+    private Dictionary<string, Range>? _previousRanges;
     private byte[] _lastSummary = Array.Empty<byte>();
     private long _resultRevision;
 
@@ -60,8 +63,21 @@ public sealed class WorkerHostEngine
                 var rejected = JsonNode.Parse(frame.Sections[sectionMap["rejected"]]) as JsonArray
                     ?? throw new WorkerProtocolException("worker-rejected-array-invalid");
                 var payload = BusinessQueries.BuildOrderInput(snapshot, _components[0]!, _components[1]!, _components[2]!, rejected);
-                var signature = payload.ToJsonString();
+                var ranges = header.DiagnosticsEnabled ? new Dictionary<string, Range>(StringComparer.Ordinal) : null;
+                var signature = payload.ToOrderCacheKey(header.DiagnosticsEnabled, out var layout, out var availability, ranges);
+                diagnostics.SameLayoutAvailabilityChanged = layout != null && layout == _observedCookerLayout &&
+                    availability != _observedAvailability;
                 reused = _lastOrderInput == signature;
+                // 只在同布局忙闲改变且整批失配时比较实际键。单帧可同时有多项变化，
+                // 每个字段各记一次；无法定位时保留未归类，不把它计作厨具占用引起。
+                if (!reused && diagnostics.SameLayoutAvailabilityChanged && _lastOrderInput != null &&
+                    ranges is { Count: > 0 } && _previousRanges is { Count: > 0 } previous)
+                {
+                    foreach (var field in ranges.Keys.Union(previous.Keys, StringComparer.Ordinal))
+                        if (!ranges.TryGetValue(field, out var now) || !previous.TryGetValue(field, out var before)
+                            || !signature.AsSpan()[now].SequenceEqual(_lastOrderInput.AsSpan()[before]))
+                            diagnostics.ChangedInputs.Add(field);
+                }
                 var calculation = Stopwatch.StartNew();
                 if (!reused)
                 {
@@ -76,6 +92,10 @@ public sealed class WorkerHostEngine
                     _resultRevision = checked(_resultRevision + 1);
                 }
                 else { calculationMs = 0; display = Array.Empty<byte>(); }
+                // 仅在请求成功后同时换代。求解或编码抛错时，下次的字段区间仍须对应旧签名。
+                _observedCookerLayout = layout;
+                _observedAvailability = availability;
+                _previousRanges = ranges;
                 summary = _lastSummary;
             }
             else

@@ -8,9 +8,12 @@
     <Compile Include="../../mods/bepinex/src/Core/DataRepository.cs" Link="Production/DataRepository.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeOrderFactMirror.cs" Link="Production/RuntimeOrderFactMirror.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeNormalOrderSnapshotService.cs" Link="Production/RuntimeNormalOrderSnapshotService.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeGuestReorderFacts.cs" Link="Production/RuntimeGuestReorderFacts.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeNormalOrderProjection.cs" Link="Production/RuntimeNormalOrderProjection.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeSnapshotReadCache.cs" Link="Production/RuntimeSnapshotReadCache.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeGuestImageIdentity.cs" Link="Production/RuntimeGuestImageIdentity.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeServedOrderItem.cs" Link="Production/RuntimeServedOrderItem.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeConcreteCollectionReader.cs" Link="Production/RuntimeConcreteCollectionReader.cs" />
   </ItemGroup>
   <!-- 普客链接完整生产服务；稀客只提取完整订单投影及身份方法，隔离无关Unity名单诊断。
        基线由环境变量明确指向本轮冻结源码；未提供时只运行当前实现功能专项，不冒称旧新差分。 -->

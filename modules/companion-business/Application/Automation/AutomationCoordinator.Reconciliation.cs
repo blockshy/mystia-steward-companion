@@ -263,6 +263,9 @@ public sealed partial class AutomationCoordinator
         if (!J.Bool(special["active"]) || J.Str(special["challengeType"]) != SpecialBusinessRules.WackyChallenge
             || J.Str(e["code"]) != "cooking-mismatch-stored" || J.Arr(e["targetFoodTags"]).Count == 0 || J.Arr(e["actualFoodTags"]).Count == 0
             || SpecialBusinessRules.MatchesTags(e["actualFoodTags"], e["targetFoodTags"], "any")) return;
+        // 核能随机替换了整道菜、或原生在完工前改变挑战目标，都不能证明原配方的标签不成立。
+        // 只有实际做出了目标料理、且真实输在标签核验的锅次才封锁该配方；误产入箱仍沿用同一回退预算。
+        if (J.Str(e["reasonCode"]) != "cooking-tags-mismatch-stored" || J.NullableNumber(e["actualFoodId"]) != J.NullableNumber(e["foodId"])) return;
         var key = SpecialBusinessRules.RejectedRecipeKey(e["targetFoodTags"], J.Num(e["foodId"], -1), J.Num(e["recipeId"], -1), J.Numbers(e["extraIngredientIds"]));
         if (key.Length == 0 || _rejectedRecipes.Contains(key, StringComparer.Ordinal)) return;
         _rejectedRecipes.Add(key);

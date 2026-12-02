@@ -28,6 +28,9 @@ internal sealed class LocalApiSnapshot
     public bool RuntimeLoaded { get; init; }
     public long RuntimeDaySceneGeneration { get; init; }
     public bool RuntimeDaySceneReady { get; init; }
+    /// <summary>仅准备面板本次有效校验可发布。空集合为当前菜单锅类齐全，缺字段为未读到或面板已关闭。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<PrepMenuMissingCooker>? PrepMenuMissingCookers { get; init; }
     public long MissionGeneration { get; init; }
     public string Status { get; init; } = "";
     public string RuntimeSource { get; init; } = "";
@@ -141,6 +144,9 @@ internal sealed class AutomationCookingJobSnapshot
 
 internal sealed class RecommendationStateSnapshot
 {
+    /// <summary>供 Worker 与本地 API 使用的权威制作规则；不可变快照可直接发布。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NightCookingRules? NightCookingRules { get; init; }
     /// <summary>
     /// 当前数量来自已完成的真实库存读取。经营候选的 AllAvailable 兜底也可包含
     /// 数量99，因此 RuntimeLoaded 或字典非空均不能替代这个独立来源事实。
@@ -180,6 +186,7 @@ internal sealed class RecommendationStateSnapshot
     {
         return new RecommendationStateSnapshot
         {
+            NightCookingRules = state.NightCookingRules,
             InventoryReadReady = inventoryReadReady,
             BeverageUnlockReadReady = inventoryReadReady && state.BeverageUnlockReadReady,
             UnlockedBeverageIds = inventoryReadReady && state.BeverageUnlockReadReady
@@ -212,6 +219,7 @@ internal sealed class RecommendationStateSnapshot
                     TypeNames = cooker.TypeNames.ToList(),
                     Name = cooker.Name,
                     CookerId = cooker.CookerId,
+                    NativeEffect = cooker.NativeEffect,
                     DisplayName = cooker.DisplayName,
                     Effect = cooker.Effect,
                     MetadataStatus = cooker.MetadataStatus,

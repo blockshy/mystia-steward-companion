@@ -96,6 +96,8 @@ internal sealed class RuntimeNormalOrderProjection
         double? patience = null;
         string imageKind = "";
         int? imageId = null, guestId = null, fund = null, baseFund = null, maxFund = null, extraFund = null, remaining = null;
+        bool freeCountConflict = false, reorderOverrideConflict = false, queuedFreeConflict = false;
+        bool servedPoisonConflict = false, servedBeverageConflict = false;
         bool? willPay = null, freeOrder = null;
         var freeOrderConflict = false;
         bool food = false, beverage = false, ready = false, evaluated = false, controller = false, automate = false;
@@ -142,6 +144,12 @@ internal sealed class RuntimeNormalOrderProjection
             extraFund ??= order.ExtraFundByBuff;
             willPay ??= order.WillPayMoney;
             remaining ??= order.RemainingOrderCount;
+            // 实时续单状态需同批观测一致；明确失败的 null 不能被较早的“没有覆盖”所掩盖。
+            freeCountConflict |= order.FreeOrderCount != first.FreeOrderCount;
+            reorderOverrideConflict |= order.HasReorderOverride != first.HasReorderOverride;
+            queuedFreeConflict |= order.NextQueuedFreeOrder != first.NextQueuedFreeOrder;
+            servedPoisonConflict |= order.ServedFoodHasReorderPoison != first.ServedFoodHasReorderPoison;
+            servedBeverageConflict |= order.ServedBeverageId != first.ServedBeverageId;
             food |= order.HasServedFood;
             beverage |= order.HasServedBeverage;
             ready |= order.ReadyToEvaluate;
@@ -177,6 +185,11 @@ internal sealed class RuntimeNormalOrderProjection
             ExtraFundByBuff = extraFund,
             WillPayMoney = willPay,
             RemainingOrderCount = remaining,
+            FreeOrderCount = freeCountConflict ? null : first.FreeOrderCount,
+            HasReorderOverride = reorderOverrideConflict ? null : first.HasReorderOverride,
+            NextQueuedFreeOrder = queuedFreeConflict ? null : first.NextQueuedFreeOrder,
+            ServedFoodHasReorderPoison = servedPoisonConflict ? null : first.ServedFoodHasReorderPoison,
+            ServedBeverageId = servedBeverageConflict ? null : first.ServedBeverageId,
             FoodId = first.FoodId,
             FoodName = first.FoodName,
             BeverageId = first.BeverageId,

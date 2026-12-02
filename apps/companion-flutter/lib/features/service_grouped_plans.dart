@@ -50,6 +50,27 @@ String servicePairPrice(Object? raw) {
   return '合计 ${raw == raw.truncate() ? raw.truncate() : raw}';
 }
 
+/// 将首选实物在当前做法上的增量换算为百分点。没有待制作的锅便无此指标；
+/// 只知道型号时显示未知，已核实的零值单列，保留正负方向，不从菜名或预设推算整桌续单率。
+String? serviceReorderContribution(DataMap method) {
+  if (method['supplySource'] == 'served' ||
+      method['supplySource'] == 'stored' ||
+      entityImageId(method['cookerModelId']) == null) {
+    return null;
+  }
+  const title = '首选厨具续单加成';
+  final value = method['reorderChanceContribution'];
+  if (value is! num || !value.isFinite || value.abs() > 1) return '$title · 未知';
+  if (value == 0) return '$title · 0 个百分点';
+  final points = value.abs() * 100;
+  final sign = value > 0 ? '+' : '−';
+  if (points < .01) {
+    return '$title · ${value > 0 ? '增加' : '减少'}不足 0.01 个百分点';
+  }
+  final amount = points.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  return '$title · $sign$amount 个百分点';
+}
+
 /// 每项保留材料槽位与数量。null 指宿主未报告；已知空集合在配方中不添占位。
 typedef ServiceRecipeIngredients = ({
   List<MenuIngredientView>? base,
@@ -64,6 +85,7 @@ class ServicePlanBlock extends StatelessWidget {
     required this.food,
     required this.drink,
     required this.recipes,
+    this.foodAlreadyServed = false,
     this.estimatedPrice,
     this.overBudget,
     this.showField,
@@ -74,6 +96,9 @@ class ServicePlanBlock extends StatelessWidget {
   final int? number;
   final MenuItemView? food, drink;
   final List<ServiceRecipeIngredients> recipes;
+
+  /// 已上桌成品只参与和剩余酒水的配对，不再提示开锅或用料。
+  final bool foodAlreadyServed;
   final Object? estimatedPrice, overBudget;
   final bool Function(String)? showField;
   bool _show(String k) => showField?.call(k) ?? true;
@@ -85,7 +110,7 @@ class ServicePlanBlock extends StatelessWidget {
     final showDrink = _show('serviceFocusShowBeverage');
     final showBase = _show('serviceFocusShowIngredients'),
         showExtras = _show('serviceFocusShowExtras');
-    final prepared = food?.preparedSupply == true;
+    final prepared = food?.preparedSupply == true || foodAlreadyServed;
     final left = [
       if (food != null && showFood)
         _tag(
@@ -102,12 +127,15 @@ class ServicePlanBlock extends StatelessWidget {
           OrderTagKind.recipe,
         ),
       if (prepared && showFood)
-        const OrderTag('保温箱成品', kind: OrderTagKind.success),
+        OrderTag(
+          foodAlreadyServed ? '已上桌' : '保温箱成品',
+          kind: OrderTagKind.success,
+        ),
       if (food != null && !prepared && showCooker)
         _tag(
           food!.cooker ?? '厨具未知',
-          food!.cookerId,
-          EntityImageKind.cooker,
+          food!.cookerImageId,
+          food!.cookerImageKind,
           OrderTagKind.cooker,
         ),
     ];
@@ -119,13 +147,12 @@ class ServicePlanBlock extends StatelessWidget {
             OrderTagKind.beverage,
           )
         : null;
-    // 先按实际开启的字段剔除空行，再连续编号。隐藏加料后只剩一份可见做法时显示「配方」。
+    // 只看加料时，明确的空数组表示此做法不加料；仍要保留真实首选及其顺序。
+    // 成品、已上桌或隐藏全部材料时不生成制作行。
     final visibleRecipes = [
       if (!prepared)
         for (final recipe in recipes)
-          if (showBase && recipe.base?.isEmpty != true ||
-              showExtras && recipe.extras?.isEmpty != true)
-            recipe,
+          if (showBase || showExtras) recipe,
     ];
     final materialRows = [
       for (final (i, recipe) in visibleRecipes.indexed)
@@ -263,7 +290,8 @@ Widget _tag(String name, int? id, EntityImageKind entity, OrderTagKind kind) =>
         kind: entity,
         id: id,
         fallback: switch (entity) {
-          EntityImageKind.cooker => FLucideIcons.cookingPot,
+          EntityImageKind.cooker ||
+          EntityImageKind.cookerModel => FLucideIcons.cookingPot,
           EntityImageKind.beverage => FLucideIcons.glassWater,
           _ => FLucideIcons.utensils,
         },
@@ -304,17 +332,13 @@ class ServiceGroupedPlans extends StatelessWidget {
           showField!('serviceFocusShowBeverage'))
         return true;
       final variants = records(plan['variants']).take(variantLimit);
-      if (variants.first['supplySource'] == 'stored') return false;
+      if (variants.first['supplySource'] == 'stored' ||
+          variants.first['supplySource'] == 'served')
+        return false;
       if (showField!('serviceFocusShowCooker')) return true;
-      // 用户仅保留材料时，成品或空配方可能整套消失。未知槽位仍有实际可读的占位说明。
-      bool hasSlots(Object? raw) => raw is! List || raw.isNotEmpty;
-      return variants.any(
-        (v) =>
-            showField!('serviceFocusShowIngredients') &&
-                hasSlots(v['baseIngredients']) ||
-            showField!('serviceFocusShowExtras') &&
-                hasSlots(v['extraIngredients']),
-      );
+      // 与游戏内专注窗一致，已知空材料也有可显示的内容，不能把下一组提前为首选。
+      return showField!('serviceFocusShowIngredients') ||
+          showField!('serviceFocusShowExtras');
     }
 
     final plans = _publishedPlans(item)
@@ -351,11 +375,12 @@ class ServiceGroupedPlans extends StatelessWidget {
       if (showPlans) {
         final source = variants.first;
         final stored = source['supplySource'] == 'stored';
+        final served = source['supplySource'] == 'served';
         final product =
             source['productionId'] != null ||
             source['productKind'] == 'dark-cuisine';
         // 成品与制作基底使用各自的 Food.id / Recipe.id 双键。缺少真实媒体身份只影响图标。
-        final cooker = stored
+        final cooker = stored || served
             ? null
             : menuRecipeCookerImage(
                 model,
@@ -370,8 +395,16 @@ class ServiceGroupedPlans extends StatelessWidget {
           kind: MenuItemKind.food,
           name: label(plan['name'], '料理未知'),
           entityId: entityImageId(plan['foodId']),
-          cooker: label(source['cooker'], '厨具未知'),
+          // 同一次评价提供实物名称和型号；目录中的配方类型只供无型号的历史方案显示。
+          cooker: serviceCookerLabel(
+            source,
+            label(source['cooker'], '厨具未知'),
+            showCookTime: showField?.call('serviceFocusShowCookTime') ?? true,
+          ),
           cookerId: cooker,
+          cookerModelId: stored || served
+              ? null
+              : entityImageId(source['cookerModelId']),
           preparedSupply: stored,
           productionRecipeName: !stored && source['productionName'] is String
               ? source['productionName'] as String
@@ -383,6 +416,7 @@ class ServiceGroupedPlans extends StatelessWidget {
           ServicePlanBlock(
             number: planNumber,
             food: foodView,
+            foodAlreadyServed: served,
             drink: MenuItemView(
               kind: MenuItemKind.beverage,
               name: label(beverage['name'], '酒水未知'),
@@ -412,8 +446,24 @@ class ServiceGroupedPlans extends StatelessWidget {
         // 同一套方案下相同说明只写一次，仅在部分做法有此说明时指明配方号。
         final reasons = <String, List<int>>{};
         for (final (method, variant) in variants.indexed) {
-          final reason = label(variant['reason'], '').trim();
-          if (reason.isNotEmpty) (reasons[reason] ??= []).add(method + 1);
+          // 每套菜酒按这条具体做法列示预计档位；同档或同理由合并，避免重复显示。
+          final evaluation = switch (variant['predictedEvaluation']) {
+            0 => '极差',
+            1 => '差',
+            2 => '普通',
+            3 => '满意',
+            4 => '完美',
+            _ => '',
+          };
+          for (final reason in {
+            if (evaluation.isNotEmpty) '预计评价 · $evaluation',
+            if (serviceReorderContribution(variant) case final String value)
+              value,
+            label(variant['reason'], '').trim(),
+            label(variant['cookerEvaluationReason'], '').trim(),
+          }) {
+            if (reason.isNotEmpty) (reasons[reason] ??= []).add(method + 1);
+          }
         }
         if (rank.isNotEmpty || reasons.isNotEmpty)
           notes.add(

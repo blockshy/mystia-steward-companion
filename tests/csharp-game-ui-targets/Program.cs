@@ -311,6 +311,41 @@ var committedAssignments = new OrderHighlightAssignmentService();
 var stagedRawOrders = J.Array(J.Objects(rareOrders).Take(4));
 var stagedFirstPair = J.Objects(stagedRawOrders).Take(2).ToArray();
 var stagedNextPair = J.Objects(stagedRawOrders).Skip(2).ToArray();
+// 实测库存写入和读回之间会发布短暂的无候选帧。先通过生产分配入口给两类订单着色，再模拟同桌
+// 撤候选、替代候选到达和实际查明无解；每一步都观察公开配色，防止把短时空结果误作永久撤色。
+var inventoryWaitColors = new OrderHighlightAssignmentService();
+var refreshPalette = J.Object(("rareOrderHighlightPalette", new JsonArray("#112233", "#445566")),
+    ("normalOrderHighlightPalette", new JsonArray("#778899", "#AABBCC")));
+var rawNormal = J.Objects(manyNormal).Take(2).ToArray();
+var noTargets = Array.Empty<JsonObject>();
+var pendingColorFrame = J.Object(("nightBusinessGeneration", 808), ("orderActionFactsReady", true),
+    ("recommendationState", J.Object(("inventoryReadReady", true))),
+    ("nightBusiness", J.Object(("ordersReadComplete", true), ("orders", stagedRawOrders))),
+    ("normalBusiness", J.Object(("ordersReadComplete", true), ("orders", J.Array(rawNormal)))));
+var confirmedColors = inventoryWaitColors.ProjectBusinessFrame(pendingColorFrame, refreshPalette, stagedFirstPair, rawNormal);
+pendingColorFrame["orderActionFactsReady"] = false;
+pendingColorFrame["recommendationState"]!["inventoryReadReady"] = false;
+var waitingColors = inventoryWaitColors.ProjectBusinessFrame(pendingColorFrame, refreshPalette, noTargets, noTargets);
+Check(confirmedColors.Count == 4 && waitingColors.ToJsonString() == confirmedColors.ToJsonString(),
+    $"库存回执等待的一帧使仍在现场的四笔订单失去配色。原分配={confirmedColors.ToJsonString()}，等待={waitingColors.ToJsonString()}");
+var competingColors = inventoryWaitColors.ProjectBusinessFrame(pendingColorFrame, refreshPalette, stagedNextPair, noTargets);
+Check(J.Objects(competingColors).Where(row => J.Str(row["kind"]) == "rare").Select(row => J.Str(row["traceId"]))
+    .SequenceEqual(stagedNextPair.Select(order => J.Str(order["traceId"]))), "暂存的颜色阻挡了本轮明确可用的新候选。");
+var ended = pendingColorFrame["normalBusiness"]!["orders"]![0]!;
+ended["hasServedFood"] = true;
+ended["hasServedBeverage"] = true;
+Check(J.Objects(inventoryWaitColors.ProjectBusinessFrame(pendingColorFrame, refreshPalette, noTargets, noTargets))
+    .All(row => J.Str(row["traceId"]) != J.Str(ended["traceId"])), "已送齐的订单在等待读回期间继续占用颜色。");
+// 同样的桌号与原生订单键可以在续单时复用，替换强身份后旧颜色不能附到尚无候选的新单。
+var nextOrder = pendingColorFrame["normalBusiness"]!["orders"]![1]!;
+nextOrder["traceId"] = "N-1000";
+nextOrder["orderLifecycleSequence"] = 501;
+Check(J.Objects(inventoryWaitColors.ProjectBusinessFrame(pendingColorFrame, refreshPalette, noTargets, noTargets))
+    .All(row => J.Str(row["kind"]) != "normal"), "等待中的新生命周期借用了原桌颜色。");
+pendingColorFrame["orderActionFactsReady"] = true;
+pendingColorFrame["recommendationState"]!["inventoryReadReady"] = true;
+Check(inventoryWaitColors.ProjectBusinessFrame(pendingColorFrame, refreshPalette, noTargets, noTargets).Count == 0,
+    "已确认无候选仍沿用等待中的颜色。");
 committedAssignments.Project(800, stagedRawOrders, new JsonArray(), twoPalettes, true, true,
     rareCandidates: stagedFirstPair);
 var committedBeforeStage = committedAssignments.ReadKnown(800, stagedRawOrders, new JsonArray(), twoPalettes).ToJsonString();

@@ -138,6 +138,7 @@ internal static class RuntimeCookerSnapshotService
                 TypeIds = typeIds,
                 TypeNames = typeNames,
                 CookerId = display.CookerId,
+                NativeEffect = RuntimeCookerNativeEffectReader.Read(controllerState.Cooker),
                 // Name是既有能力校验字段，必须继续保持规范类型组合；真实实例名独立显示。
                 Name = string.Join("/", typeNames),
                 DisplayName = display.Name,

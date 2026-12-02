@@ -25,7 +25,14 @@ try {
     assert.equal(profile.objectives.length, 9, '冻结评分配置必须仍有九个目标。');
     assert.equal(profile.objectives.filter(item => item.key === 'cookerAvailable').length, 1,
       '冻结评分配置应恰好包含一个已移除目标。');
-    return { ...profile, objectives: profile.objectives.filter(item => item.key !== 'cookerAvailable') };
+    // 这组历史差分没有经营计时输入，八项原有排序仍严格对照冻结结果。新版配置
+    // 在其末尾追加有独立预期的时间和续单权重。这些旧场景没有对应的现场数据。
+    const weights = { balanced: 55, resources: 20, profit: 25, simple: 70 };
+    return { ...profile, objectives: [
+      ...profile.objectives.filter(item => item.key !== 'cookerAvailable'),
+      { key: 'cookTime', enabled: true, weight: weights[profile.preset] ?? 55, direction: 'asc' },
+      { key: 'reorderChance', enabled: true, weight: 0, direction: 'desc' },
+    ] };
   };
   // 候选排序也必须采用八目标语义：仅在传给旧 oracle 的参数中关闭已删除目标。
   // 旧实现仍执行完整排序，其余权重/候选/硬条件不变；C# 收到的原始测试输入不改。

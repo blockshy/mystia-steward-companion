@@ -5,6 +5,7 @@ import '../ui/components.dart';
 import '../ui/menu_item_content.dart';
 import '../ui/page_activity.dart';
 import '../ui/page_toolbar.dart';
+import '../ui/steward_select.dart';
 import 'catalog_item_content.dart';
 import 'resource_management.dart';
 
@@ -74,7 +75,10 @@ class _DataPageState extends State<DataPage> {
                     child: !_visited.contains(tab)
                         ? const SizedBox.expand()
                         : tab == 'resources'
-                        ? ResourceManagementPage(widget.model)
+                        ? ResourceManagementPage(
+                            widget.model,
+                            active: widget.active && _tab == tab,
+                          )
                         : _CatalogBrowser(
                             widget.model,
                             food: tab == 'food',
@@ -200,19 +204,21 @@ class _CatalogBrowserState extends State<_CatalogBrowser> {
                   controller: _search,
                   searchKey: ValueKey('catalog-search-$_kind'),
                   searchLabel: '搜索$_name名称或编号',
-                  searchHint: '搜索名称或编号',
+                  searchHint: '名称或编号',
                   onSearchChanged: (_) => setState(() {}),
-                  navigation: WorkspaceTabs<String>(
+                  navigation: StewardSelect<String>(
                     key: ValueKey('catalog-filter-$_kind'),
+                    label: '$_name解锁状态',
+                    showLabel: false,
                     items: const {
                       'unlocked': '已解锁',
                       'locked': '未解锁',
                       'all': '全部',
                     },
                     value: _filter,
-                    inToolbar: true,
-                    horizontalScroll: true,
                     enabled: widget.active,
+                    // 两个图鉴的搜索和筛选分别保存在各自页面；隐藏或换连接随即关闭旧弹层。
+                    boundary: (model.connectionVersion, widget.active, _kind),
                     onChanged: (value) => setState(() => _filter = value),
                   ),
                 ),

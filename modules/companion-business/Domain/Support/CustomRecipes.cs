@@ -76,15 +76,17 @@ public static class CustomRecipes
             if (!recipes.TryGetValue(Int(entry["foodId"]).ToString(CultureInfo.InvariantCulture), out var recipe)) continue;
             var extraIds = NormalizeIdList(entry["extraIngredientIds"]);
             var extras = extraIds.Where(id => ingredientsById.ContainsKey(id.ToString(CultureInfo.InvariantCulture))).Select(id => ingredientsById[id.ToString(CultureInfo.InvariantCulture)]).ToArray();
-            if (extras.Length != extraIds.Length || !recipeIds.Contains(Int(recipe["id"]))) continue;
+            if (extras.Length != extraIds.Length || !recipeIds.Contains(Int(recipe["id"])) || !NightCookingRules.AllowsRecipe(recipe, context)) continue;
             var baseNames = Items(recipe["ingredients"]).Select(v => Text(v)).ToArray();
             if (baseNames.Length + extras.Length > 5) continue;
-            if (baseNames.Any(name => !ingredientsByName.TryGetValue(name, out var ingredient) || !ingredientIds.Contains(Int(ingredient["id"])) || excluded.Contains(Int(ingredient["id"])))) continue;
+            var freeBase = NightCookingRules.FreeMenuBase(recipe, context);
+            if (baseNames.Any(name => !ingredientsByName.TryGetValue(name, out var ingredient)
+                || !freeBase && !ingredientIds.Contains(Int(ingredient["id"])) || excluded.Contains(Int(ingredient["id"])))) continue;
             var cookerAvailable = !Bool(context["hasCookerSnapshot"]) || StringSet(context["placedCookerNames"]).Contains(Text(recipe["cooker"]));
             if (Bool(context["filterMissingCookers"]) && !cookerAvailable) continue;
             var baseIds = baseNames.Select(name => Int(ingredientsByName[name]["id"])).ToHashSet();
             if (extras.Any(ingredient => !ingredientIds.Contains(Int(ingredient["id"])) || excluded.Contains(Int(ingredient["id"]))
-                || baseIds.Contains(Int(ingredient["id"])) || RecommendationEngine.HasForbiddenIngredientTag(ingredient, recipe))) continue;
+                || baseIds.Contains(Int(ingredient["id"])) || NightCookingRules.ForbidsExtra(ingredient, recipe, context))) continue;
             if (!required.IsSubsetOf(extraIds) || forbidden.Overlaps(extraIds)) continue;
             var candidate = BuildCandidate(recipe, extras, entry, options, context, ingredientsByName, cookerAvailable);
             if (seen.Add(CandidateKey(candidate))) candidates.Add(candidate);
@@ -117,6 +119,7 @@ public static class CustomRecipes
         var resolved = RecommendationEngine.ResolveFoodTags(RecommendationEngine.CopyPopularityContext(context, new JsonObject
         {
             ["recipe"] = Clone(recipe), ["extraIngredients"] = Array(extras),
+            ["nightExtraTags"] = Clone(context["nightExtraTags"]),
             ["popularFoodTag"] = Clone(context["popularFoodTag"]), ["popularHateFoodTag"] = Clone(context["popularHateFoodTag"]),
             ["famousShopEnabled"] = Bool(context["famousShopEnabled"]), ["tagPriorityRules"] = Clone(context["tagPriorityRules"]),
         }));

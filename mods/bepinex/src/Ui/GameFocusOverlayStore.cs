@@ -52,11 +52,11 @@ internal sealed class GameFocusOverlayStore
             var settings = version switch
             {
                 1 => ReadVersionOne(root.GetProperty("settings")),
-                2 or 3 or 4 or 5 => ReadSettings(root.GetProperty("settings"), version),
+                2 or 3 or 4 or 5 or 6 => ReadSettings(root.GetProperty("settings"), version),
                 _ => throw new ArgumentException("不支持的显示设置版本。"),
             };
             Validate(settings);
-            if (version < 5)
+            if (version < 6)
             {
                 BackupOlderVersion(path, original, version);
                 // 同目录的其它工具若已经改写配置，拒绝覆盖其新版本。恢复后下次启动再重新读取，
@@ -175,7 +175,7 @@ internal sealed class GameFocusOverlayStore
 
     private void Persist(GameFocusOverlaySettings settings)
     {
-        if (_path != null) AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(new { version = 5, settings }, JsonOptions));
+        if (_path != null) AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(new { version = 6, settings }, JsonOptions));
     }
 
     /// <summary>
@@ -219,16 +219,18 @@ internal sealed class GameFocusOverlayStore
         Layout = ReadLayout(settings.GetProperty("layout")),
     };
 
-    private static GameFocusOverlayContent ReadContent(JsonElement content, int version = 5, GameFocusOverlayContent? previous = null)
+    private static GameFocusOverlayContent ReadContent(JsonElement content, int version = 6, GameFocusOverlayContent? previous = null)
     {
         var fields = new[] { "showRare", "showNormal", "rareFirst", "showOrderTags", "showFood",
             "showIngredients", "showExtras", "showCooker", "showBeverage" };
         // 旧主设备的 v3/v4 数量是跨页面共用的偏好。验证其完整结构，仍接受它发送的原有开关，
         // 但不能用共用数量或缺失的库存开关覆盖新版专注页自己的值。旧磁盘首次升级则采用各 1。
-        if (previous != null && content.ValueKind == JsonValueKind.Object && !content.TryGetProperty("showStock", out _))
-            version = content.TryGetProperty("beverageLimit", out _) ? 3 : 4;
+        // 在线旧客户端按它实际支持的完整字段验证。以前版本不认识的新开关沿用服务端已保存值。
+        if (previous != null && content.ValueKind == JsonValueKind.Object && !content.TryGetProperty("showCookTime", out _))
+            version = content.TryGetProperty("showStock", out _) ? 5 : content.TryGetProperty("beverageLimit", out _) ? 3 : 4;
         var limits = version switch { 2 => Array.Empty<string>(), 3 => new[] { "dishLimit", "variantLimit", "beverageLimit" },
-            4 => new[] { "dishLimit", "variantLimit" }, _ => new[] { "dishLimit", "variantLimit", "showStock" } };
+            4 => new[] { "dishLimit", "variantLimit" }, 5 => new[] { "dishLimit", "variantLimit", "showStock" },
+            _ => new[] { "dishLimit", "variantLimit", "showStock", "showCookTime" } };
         RequireProperties(content, fields.Concat(limits).ToArray());
         // v3 的酒水上限曾是可写整数。迁移前仍按旧规则验证，避免把坏文件静默升级成有效配置；
         // 每个新方案固定一款酒，升级后的持久化文件和客户端响应均只含方案、配方两级数量。
@@ -239,9 +241,10 @@ internal sealed class GameFocusOverlayStore
             throw new ArgumentException("旧版方案或配方数量超出范围。");
         return new()
         {
-            DishLimit = version == 5 ? Integer(content.GetProperty("dishLimit"), "dishLimit") : previous?.DishLimit ?? 1,
-            VariantLimit = version == 5 ? Integer(content.GetProperty("variantLimit"), "variantLimit") : previous?.VariantLimit ?? 1,
-            ShowStock = version == 5 ? Boolean(content.GetProperty("showStock"), "showStock") : previous?.ShowStock ?? true,
+            DishLimit = version >= 5 ? Integer(content.GetProperty("dishLimit"), "dishLimit") : previous?.DishLimit ?? 1,
+            VariantLimit = version >= 5 ? Integer(content.GetProperty("variantLimit"), "variantLimit") : previous?.VariantLimit ?? 1,
+            ShowStock = version >= 5 ? Boolean(content.GetProperty("showStock"), "showStock") : previous?.ShowStock ?? true,
+            ShowCookTime = version >= 6 ? Boolean(content.GetProperty("showCookTime"), "showCookTime") : previous?.ShowCookTime ?? true,
             ShowRare = Boolean(content.GetProperty("showRare"), "showRare"),
             ShowNormal = Boolean(content.GetProperty("showNormal"), "showNormal"),
             RareFirst = Boolean(content.GetProperty("rareFirst"), "rareFirst"),

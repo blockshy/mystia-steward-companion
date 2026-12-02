@@ -39,11 +39,20 @@ public static partial class RecommendationEngine
         internal readonly string Popular;
         internal readonly string Hate;
         internal readonly string[]? FullLikes, FullHates;
+        internal readonly string[] NightExtraTags;
+        internal readonly bool CultureFloor, NightRanking;
+        internal readonly string CultureTag;
+        internal readonly JsonObject? FoodFloors;
+        internal readonly JsonObject Context;
+        internal readonly double ReorderDirection;
         // 该投影仅在一次同步搜索调用内顺序使用。候选状态只接收 CopyResult 的独立数组；
         // 后续状态或双目标可达性查询清空工作区，均不会修改已有候选。
         internal readonly FoodTagWorkspace TagWorkspace = new();
         internal SearchDemand(JsonObject demand, JsonObject context)
         {
+            Context = context;
+            FoodFloors = context["nightFoodFloors"] as JsonObject;
+            ReorderDirection = Bool(context["nightNoReorder"]) || Bool(context["nightReorderOverride"]) || Num(context["nightOrderCycleRate"]) == 0 ? 0 : Math.Sign(Num(context["nightReorderWeight"]));
             var customer = Obj(demand["customer"]); var special = SpecialFoodTarget(demand);
             Positive = Strings(customer["positiveTags"]).ToHashSet(); Negative = Strings(customer["negativeTags"]).ToHashSet();
             Required = Str(demand["requiredFoodTag"]); SpecialTags = Strings(special["tags"]);
@@ -51,6 +60,10 @@ public static partial class RecommendationEngine
             Rules = EffectiveRules(Arr(context["tagPriorityRules"])).ToArray(); Famous = Bool(context["famousShopEnabled"]);
             Popular = Str(context["popularFoodTag"]); Hate = Str(context["popularHateFoodTag"]);
             FullLikes = PopularityTags(context, "popularFoodTags"); FullHates = PopularityTags(context, "popularHateFoodTags");
+            NightExtraTags = Strings(context["nightExtraTags"]);
+            NightRanking = Bool(context["nightEvaluationOrder"]);
+            CultureFloor = NightRanking && Numbers(context["nightEffectIds"]).Contains(24);
+            CultureTag = Str(context["nightCultureTag"]);
         }
     }
 
@@ -61,9 +74,38 @@ public static partial class RecommendationEngine
         internal readonly int BaseCount;
         internal readonly double Price;
         internal readonly string[][] PreparedTags;
-        internal SearchRecipe(JsonObject recipe)
+        internal readonly (string Tag, double Weight)[] ReorderTags;
+        internal readonly double ExtraReorder;
+
+        internal SearchRecipe(JsonObject recipe, SearchDemand demand)
         {
             Tags = Strings(recipe["positiveTags"]); BaseCount = Arr(recipe["ingredients"]).Count; Price = Num(recipe["price"]);
+            // 加料的收益在 64/16 窗口之前就要有搜索代表。这里只决定保留哪些路径，
+            // 真实配对仍按每台合法来源锅的完整标签、额外倍率及评价单独求解。
+            var interests = new Dictionary<string, double>(StringComparer.Ordinal);
+            var context = demand.Context;
+            var type = Str(recipe["cooker"]);
+            if (demand.ReorderDirection != 0 && context["nightCookerModels"]?[type] is JsonArray ids)
+            {
+                var supported = new HashSet<double>();
+                foreach (var id in Numbers(ids))
+                {
+                    var asset = NightCookingRules.Profile(context, (int)id);
+                    if (!asset.Known) continue;
+                    supported.UnionWith(Numbers(context["nightCookerProfiles"]?[Key(id)]?["types"]));
+                    if (asset.Behavior == "PeerlessWindGodSteamer" && !Numbers(context["nightEffectIds"]).Contains(141))
+                        ExtraReorder = Math.Max(ExtraReorder, asset.ExtraBonus);
+                }
+                foreach (var rule in Objects(context["nightReorderModifiers"]))
+                {
+                    var target = Num(rule["type"]); var tag = Str(rule["tag"]);
+                    if (tag.Length == 0 || Bool(rule["conditional"]) || target != 0 && !supported.Contains(target)) continue;
+                    interests[tag] = interests.GetValueOrDefault(tag) + Num(rule["bonus"]);
+                }
+                if (ExtraReorder > 0) interests["流行喜爱"] = interests.GetValueOrDefault("流行喜爱") + ExtraReorder;
+            }
+            ReorderTags = interests.Select(pair => (pair.Key, pair.Value * demand.ReorderDirection)).ToArray();
+            ExtraReorder *= demand.ReorderDirection;
             PreparedTags = Enumerable.Range(0, 6).Select(count => Tags.Concat(DynamicFoodTagValues(Tags, Price, BaseCount, count)).ToArray()).ToArray();
         }
     }
@@ -91,6 +133,8 @@ public static partial class RecommendationEngine
         internal readonly int MatchedSpecialCount;
         internal readonly bool MeetsRequired;
         internal readonly bool MeetsSpecial;
+        internal readonly int EvaluationFloor;
+        internal readonly double ReorderInterest;
         internal readonly double Cost;
         internal readonly double Pressure;
         internal IngredientSearchState(SearchRecipe recipe, SearchIngredient[] ingredients, SearchDemand demand, string? key = null)
@@ -104,6 +148,13 @@ public static partial class RecommendationEngine
             }
             foreach (var tag in demand.SpecialTags) if (workspace.Contains(tag)) MatchedSpecialCount++;
             MeetsRequired = workspace.Contains(demand.Required);
+            EvaluationFloor = demand.CultureFloor && workspace.Contains(demand.CultureTag) ? 4 : 0;
+            if (demand.FoodFloors != null)
+                foreach (var floor in demand.FoodFloors)
+                    if (floor.Key.Length == 0 || workspace.Contains(floor.Key)) EvaluationFloor = Math.Max(EvaluationFloor, (int)Num(floor.Value));
+            foreach (var (tag, weight) in recipe.ReorderTags)
+                if (workspace.Contains(tag)) ReorderInterest += weight;
+            if (ingredients.Length != 0 && !workspace.Contains("流行喜爱")) ReorderInterest += recipe.ExtraReorder;
             MeetsSpecial = demand.SpecialNone || demand.SpecialTags.Length > 0 && (demand.SpecialAll ? MatchedSpecialCount == demand.SpecialTags.Length : MatchedSpecialCount > 0);
             // 保留材料原顺序的逐项求和；不得排序后累加而改变浮点舍入或最终标签顺序。
             foreach (var ingredient in ingredients) { Cost += ingredient.Price; Pressure += ingredient.Pressure; }
@@ -116,6 +167,7 @@ public static partial class RecommendationEngine
             foreach (var tag in _recipe.PreparedTags[Ingredients.Length]) workspace.AddRaw(tag);
             foreach (var ingredient in Ingredients)
                 foreach (var tag in ingredient.Tags) workspace.AddRaw(tag);
+            foreach (var tag in _demand.NightExtraTags) workspace.AddRaw(tag);
             workspace.ApplyRules(_demand.Rules);
             workspace.PrepareResult(_demand.Famous, _demand.Popular, _demand.Hate, _demand.FullLikes, _demand.FullHates);
             return workspace;
@@ -207,12 +259,45 @@ public static partial class RecommendationEngine
             Comparer<(IngredientSearchState State, int Index)>.Create((left, right) => comparer.Compare(right, left)));
         var numericRepresentatives = new Dictionary<int, (IngredientSearchState State, int Index)>();
         var genericRepresentatives = new Dictionary<string, (IngredientSearchState State, int Index)>();
+        // 第二个有界堆复用已经计算出的状态。上游是延迟构造的展开序列，重新枚举既会重算标签，
+        // 也会把同一材料组合构造成另一个对象，导致两路候选无法按引用合并。
+        var nightOrder = Comparer<(IngredientSearchState State, int Index)>.Create((a, b) =>
+        {
+            var diff = b.State.EvaluationFloor.CompareTo(a.State.EvaluationFloor);
+            if (diff != 0) return diff;
+            diff = (b.State.PositiveCount - b.State.NegativeCount).CompareTo(a.State.PositiveCount - a.State.NegativeCount);
+            return diff != 0 ? diff : comparer.Compare(a, b);
+        });
+        var nightLimit = Math.Max(1, limit / 2);
+        var nightHeap = demand.NightRanking
+            ? new PriorityQueue<(IngredientSearchState State, int Index), (IngredientSearchState State, int Index)>(
+                Comparer<(IngredientSearchState State, int Index)>.Create((left, right) => nightOrder.Compare(right, left))) : null;
+        var reorderOrder = Comparer<(IngredientSearchState State, int Index)>.Create((a, b) =>
+        {
+            var diff = b.State.ReorderInterest.CompareTo(a.State.ReorderInterest);
+            return diff != 0 ? diff : comparer.Compare(a, b);
+        });
+        var reorderHeap = demand.ReorderDirection == 0 ? null :
+            new PriorityQueue<(IngredientSearchState State, int Index), (IngredientSearchState State, int Index)>(
+                Comparer<(IngredientSearchState State, int Index)>.Create((a, b) => reorderOrder.Compare(b, a)));
         var index = 0;
         foreach (var state in states)
         {
             var entry = (State: state, Index: index++);
             if (heap.Count < limit) heap.Enqueue(entry, entry);
             else if (comparer.Compare(entry, heap.Peek()) < 0) { heap.Dequeue(); heap.Enqueue(entry, entry); }
+            if (nightHeap != null)
+            {
+                if (nightHeap.Count < nightLimit) nightHeap.Enqueue(entry, entry);
+                else if (nightOrder.Compare(entry, nightHeap.Peek()) < 0)
+                { nightHeap.Dequeue(); nightHeap.Enqueue(entry, entry); }
+            }
+            if (reorderHeap != null && state.ReorderInterest != 0)
+            {
+                if (reorderHeap.Count < nightLimit) reorderHeap.Enqueue(entry, entry);
+                else if (reorderOrder.Compare(entry, reorderHeap.Peek()) < 0)
+                { reorderHeap.Dequeue(); reorderHeap.Enqueue(entry, entry); }
+            }
             if (!preserve) continue;
             if (demand.SpecialTags.Length == 2)
             {
@@ -231,7 +316,18 @@ public static partial class RecommendationEngine
             }
         }
         var best = heap.UnorderedItems.Select(item => item.Element).OrderBy(item => item, comparer).ToArray();
-        if (!preserve) return best.Select(item => item.State).ToArray();
+        IEnumerable<IngredientSearchState> WithReorder(IEnumerable<IngredientSearchState> baseStates) =>
+            reorderHeap is { Count: > 0 } ? baseStates.Concat(reorderHeap.UnorderedItems.OrderBy(item => item.Element, reorderOrder)
+                .Select(item => item.Element.State)).Distinct() : baseStates;
+        if (!preserve && !demand.NightRanking) return WithReorder(best.Select(item => item.State)).ToArray();
+        if (demand.NightRanking)
+        {
+            // 常规束保留原点单路径，再以同一宽度的一半保留喜恶最优/文化保底状态。加料池仍是有界的；
+            // 缺点单标签的夜雀变体和需要两步构造的高评价配方不会被原排序全部挤走。
+            var extra = nightHeap!.UnorderedItems.Select(item => item.Element)
+                .OrderBy(entry => entry, nightOrder).Select(entry => entry.State);
+            return WithReorder(best.Select(item => item.State).Concat(extra).Distinct()).ToArray();
+        }
         IEnumerable<(IngredientSearchState State, int Index)> representatives = demand.SpecialTags.Length == 2
             ? numericRepresentatives.Values : genericRepresentatives.Values;
         var selected = representatives.OrderBy(item => item, comparer).Take(limit).Select(item => item.State).ToList();
@@ -239,7 +335,7 @@ public static partial class RecommendationEngine
         // 已保留 R 个代表时，只需从全局前 K 项补 K-R 个。前 K 项最多与代表重叠 R 项，
         // 因而不可能需要第 K 项之后的状态；该界保证与完整稳定排序后补齐的结果完全一致。
         foreach (var item in best) { if (selected.Count >= limit) break; if (keys.Add(item.State.Key)) selected.Add(item.State); }
-        return selected.ToArray();
+        return WithReorder(selected).ToArray();
     }
 
     private static readonly IComparer<IngredientSearchState> SearchStateComparer = Comparer<IngredientSearchState>.Create(CompareSearchStates);

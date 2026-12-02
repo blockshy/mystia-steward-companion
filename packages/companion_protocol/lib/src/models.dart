@@ -96,6 +96,116 @@ class BusinessSourceContext {
   }
   final JsonMap json;
   String get key => canonicalJson(json);
+
+  /// 订单卡的颜色和已测版面属于当前经营中的精确订单。更换锅具或制作效果只撤回
+  /// 未重新验证的配方。流行标签完整性、阶段内挑战进度同理。场景、挑战/阶段、权威
+  /// 配置、目录以及未来新增的未知上下文仍按严格边界处理。
+  /// 这个键只供显示使用，不能替代 [key] 核实推荐、动作或租约。
+  String get orderAppearanceKey => canonicalJson({
+    ...json,
+    'snapshot': {
+      for (final entry in (json['snapshot']! as JsonMap).entries)
+        if (entry.key != 'nightCooking' &&
+            entry.key != 'popularity' &&
+            entry.key != 'specialBusiness')
+          entry.key: entry.value,
+      'specialBusiness': switch ((json['snapshot']!
+          as JsonMap)['specialBusiness']) {
+        final JsonMap special => {
+          for (final key in [
+            'active',
+            'challengeTypeAvailable',
+            'challengeType',
+            'phase',
+          ])
+            key: special[key],
+        },
+        final value => value,
+      },
+    },
+  });
+
+  /// 与 C# GetPlacedCookerModels 和 GetPlacedCookerProfiles 使用相同的可选实物。
+  /// 同型号且行为一致时合并，多部同型号的数据冲突则标为未知。坐标和忙闲仅服务预约。
+  static JsonMap _nightCookingContext(JsonMap state, JsonMap rules) {
+    final models = <String, Set<int>>{};
+    final profiles = <String, JsonMap>{};
+    var hasNativeEffects = false;
+    final placed = state['placedCookers'];
+    if (placed is List) {
+      for (final cooker in placed.whereType<JsonMap>()) {
+        if (cooker.containsKey('nativeEffect')) hasNativeEffects = true;
+        final id = cooker['cookerId'];
+        final names = cooker['typeNames'];
+        if (cooker['couldOpen'] != true ||
+            cooker['challengeLocked'] == true ||
+            id is! num ||
+            !id.isFinite ||
+            id != id.truncate()) {
+          continue;
+        }
+        if (names is List) {
+          for (final name in names.whereType<String>()) {
+            (models[name] ??= <int>{}).add(id.toInt());
+          }
+        }
+        final key = id.toInt().toString();
+        final effect = cooker['nativeEffect'];
+        final types = cooker['typeIds'];
+        final profile = {
+          if (effect is JsonMap)
+            for (final field in _nativeCookerFields)
+              if (effect.containsKey(field)) field: _effectValue(effect[field]),
+          'types': types is List
+              ? (types
+                    .map(_effectValue)
+                    .whereType<int>()
+                    .where((id) => id >= 1 && id <= 5)
+                    .toSet()
+                    .toList()
+                  ..sort())
+              : const <int>[],
+        };
+        final previous = profiles[key];
+        if (previous == null) {
+          profiles[key] = profile;
+        } else if (previous.isNotEmpty &&
+            canonicalJson(previous) != canonicalJson(profile)) {
+          profiles[key] = const {};
+        }
+      }
+    }
+    return {
+      'rules': rules['signature'],
+      'complete': state['placedCookerSnapshotComplete'],
+      'models': {
+        for (final entry in models.entries)
+          entry.key: entry.value.toList()..sort(),
+      },
+      if (hasNativeEffects) 'profiles': profiles,
+    };
+  }
+
+  /// 锅类另按集合传递。这些字段来自当前游戏资产，未知附加文字不应使已有展示失效。
+  static const _nativeCookerFields = [
+    'behavior',
+    'baseTimeMultiplier',
+    'baseReorderBonus',
+    'extraTimeMultiplier',
+    'meatTimeMultiplier',
+    'extraReorderBonus',
+    'meatTagId',
+    // 与宿主使用相同的行为字段生成显示上下文，避免核能锅的概率变化后沿用旧方案。
+    'fullQteFailureProbability',
+  ];
+
+  /// 原生 float 的 1 和 1.0 表示同一倍率。C# 在展示作用域中将整数值编码成整数，
+  /// 这里消除 JSON 数字写法的差异，避免客户端把同一组倍率当成新的效果。
+  static Object? _effectValue(Object? value) =>
+      value is double && value.isFinite && value == value.truncate()
+      ? value.toInt()
+      : value;
+
   static BusinessSourceContext fromSnapshot(
     GameSnapshot snapshot,
     DeviceAuthorityState authority,
@@ -157,6 +267,9 @@ class BusinessSourceContext {
       'snapshot': {
         for (final field in fields) field: snapshot.json[field],
         'popularity': popularity,
+        // 旧版宿主不会发送此字段，保留其原有 canonicalJson 形状以继续匹配旧结果。
+        if (state?['nightCookingRules'] case final JsonMap rules)
+          'nightCooking': _nightCookingContext(state!, rules),
         'specialBusiness': special == null
             ? null
             : {

@@ -110,65 +110,76 @@ public static class BusinessQueries
         // 不能把整份运行时快照作为键，否则每次观察都会新建一个最终投影并挤占经营订单的缓存。
         // 这里完整保留两类页面实际消费的派生集合/上下文；库存、锁定类型、流行标签和预算策略等仍会失效。
         // 实际求解继续接收原始输入，宿主也仍逐次验证输入版本、来源和权限，不由缓存命中取得当前资格。
-        var input = Object(("query", query), ("runtime", BuildPageCacheRuntimeInput(snapshot["recommendationState"], data, preferences)), ("data", data),
-            ("preferences", preferences), ("customRecipes", customRecipes));
-        return cache.Page(input, () => EvaluatePageCore(query, snapshot["recommendationState"], data,
-            preferences, customRecipes, cache));
+        var runtime = snapshot["recommendationState"];
+        var sets = Cookers.BuildRuntimeSets(runtime, data);
+        if (sets == null || Str(data["source"]) != "runtime")
+            return cache.Page(Object(("query", query)), () => Empty(query));
+        var normal = Str(query["kind"]) == "normal";
+        var context = normal ? RegionContext(Obj(runtime), sets, preferences, data)
+            : RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(Obj(runtime), sets, preferences, data);
+        // 手动页没有正在消费的桌位和桌资。此页的库存与实际生效的资源排除仍进键，
+        // 自动化步骤、并发、游戏辅助、经营权重开关等配置不能引发相同页面重新求解。
+        if (!normal) context.Remove("budgetPolicy");
+        var input = Object(("query", query), ("context", context), ("data", data));
+        if (!normal)
+        {
+            input["sortProfile"] = Clone(preferences["recommendationSortProfile"]);
+            input["customRecipes"] = Clone(customRecipes);
+        }
+        var page = cache.Page(input, () => EvaluatePageCore(query, context, data,
+            preferences["recommendationSortProfile"], customRecipes, cache));
+        if (!normal) OrderRecommendationService.LimitRecipeChoices(Arr(page["recipes"]), 8,
+            Num(preferences["recipeVariantLimitPerBase"], double.PositiveInfinity));
+        return page;
     }
 
     /// <summary>
-    /// 将运行时快照投影到页面规则的完整读取闭包。稀客使用统一推荐上下文，普客额外保留其直接读取的
-    /// 原始流行/厌恶/名店值，避免把两类入口的默认值或类型转换语义混为一谈。集合中的数量不做压力
-    /// 归一化，真实库存变化仍产生新页面键；缺失运行时与有效但为空的运行时也保持区分。
-    /// 返回节点仅供本次私有键拥有，不修改调用方的快照、目录或配置。
+    /// 地区榜按可供给的基础菜、酒水和标签覆盖生成。只纳入实际消费的资源及厨具过滤，
+    /// 同一份上下文同时驱动地区计算与缓存，使排除项修改立即可见。
     /// </summary>
-    private static JsonNode? BuildPageCacheRuntimeInput(JsonNode? runtime, JsonObject data, JsonObject preferences)
+    private static JsonObject RegionContext(JsonObject runtime, JsonObject sets, JsonObject preferences, JsonObject data)
     {
-        var sets = Cookers.BuildRuntimeSets(runtime, data);
-        if (sets == null) return null;
-        return Object(("sets", sets),
-            ("rareContext", RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(Obj(runtime), sets, preferences, data)),
-            ("normalContext", RecommendationEngine.CopyPopularityContext(Obj(runtime), Object(("popularFoodTag", runtime?["popularFoodTag"]),
-                ("popularHateFoodTag", runtime?["popularHateFoodTag"]), ("famousShopEnabled", runtime?["famousShopEnabled"])))));
+        var filter = Bool(preferences["filterMissingCookers"]);
+        var exclude = preferences["recommendationExclusions"];
+        var blocked = Numbers(sets["unavailableIngredientIds"]).Concat(Numbers(exclude?["excludedIngredientIds"]));
+        var drinks = Numbers(sets["beverageIds"]).Except(Numbers(exclude?["excludedBeverageIds"]));
+        var context = Object(("availableRecipeIds", sets["recipeIds"]), ("availableBeverageIds", Array(drinks)),
+            ("disabledIngredientIds", Array(blocked.Distinct().OrderBy(id => id))), ("popularFoodTag", runtime["popularFoodTag"]),
+            ("popularHateFoodTag", runtime["popularHateFoodTag"]), ("famousShopEnabled", runtime["famousShopEnabled"]),
+            ("tagPriorityRules", data["tagPriorityRules"]));
+        // 已确认的经营锁定沿用推荐统一语义。途中的未知摆放不能被解释成“全部厨具缺失”。
+        if (Bool(sets["hasCookerSnapshot"]) && (filter || Arr(sets["runtimeUnavailableCookerNames"]).Count != 0))
+            context["regionCookerNames"] = Cookers.BuildRecommendationCookerNameSet(sets, filter);
+        return RecommendationEngine.CopyPopularityContext(runtime, context);
     }
 
     /// <summary>生成页面纯展示投影；所有高成本配对和排序都位于完整输入缓存内。</summary>
-    private static JsonObject EvaluatePageCore(JsonObject query, JsonNode? runtime, JsonObject data,
-        JsonObject preferences, JsonObject customRecipes, OrderCandidateCache cache)
+    private static JsonObject EvaluatePageCore(JsonObject query, JsonObject candidateContext, JsonObject data,
+        JsonNode? sortProfile, JsonObject customRecipes, OrderCandidateCache cache)
     {
         var kind = Str(query["kind"]);
-        var sets = Cookers.BuildRuntimeSets(runtime, data);
-        if (sets == null || Str(data["source"]) != "runtime") return Empty(query);
         if (kind == "normal")
         {
-            var context = Object(("availableRecipeIds", sets["recipeIds"]), ("availableBeverageIds", sets["beverageIds"]),
-                ("disabledIngredientIds", sets["unavailableIngredientIds"]), ("popularFoodTag", runtime?["popularFoodTag"]),
-                ("popularHateFoodTag", runtime?["popularHateFoodTag"]), ("famousShopEnabled", runtime?["famousShopEnabled"]),
-                ("tagPriorityRules", data["tagPriorityRules"]));
-            RecommendationEngine.CopyPopularityContext(Obj(runtime), context);
-            var options = Object(("data", data), ("place", query["selectedPlace"]), ("context", context));
+            var options = Object(("data", data), ("place", query["selectedPlace"]), ("context", candidateContext));
             return Object(("kind", kind), ("recipes", Array(RecommendationEngine.BuildNormalFoodRecommendations(options).Take(8))),
                 ("beverages", Array(RecommendationEngine.BuildNormalBeverageRecommendations(options).Take(8))));
         }
         var customer = Objects(data["rareCustomers"]).SingleOrDefault(item => Num(item["id"]) == Num(query["customerId"], -1));
         var foodTag = Str(query["foodTag"]); var beverageTag = Str(query["beverageTag"]);
         if (customer == null || foodTag.Length == 0 || beverageTag.Length == 0) return Empty(query);
-        var candidateContext = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(Obj(runtime), sets, preferences, data);
         var demand = Object(("type", "rare-tag-order"), ("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag));
         var foods = cache.Food(data, demand, candidateContext);
         var custom = CustomRecipes.BuildCustomFoodCandidates(Object(("customRecipes", customRecipes), ("data", data),
             ("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag), ("context", candidateContext)));
         foods = CustomRecipes.MergeCustomFoodCandidates(foods, custom);
         var beverages = cache.Beverage(data, demand, candidateContext);
-        var rowOptions = Object(("variantLimitPerBase", preferences["recipeVariantLimitPerBase"]), ("limit", 8),
-            ("budget", candidateContext["budget"]), ("budgetPolicy", candidateContext["budgetPolicy"]),
-            ("sortProfile", preferences["recommendationSortProfile"]));
-        var result = Object(("kind", kind), ("recipes", OrderRecommendationService.DeriveRecipeRowsFromCandidates(foods, beverages, rowOptions)),
+        var rowOptions = Object(("limit", 8), ("sortProfile", sortProfile));
+        var result = Object(("kind", kind), ("recipes", OrderRecommendationService.ManualRecipeChoices(foods, beverages, sortProfile)),
             ("beverages", OrderRecommendationService.DeriveBeverageRowsFromCandidates(beverages, foods, rowOptions)));
         // 查询不指向任何现场桌位。共用同一轮生成的候选，不能从独立排行拼接、读取别桌资金或授予执行资格。
         if (Bool(query["includeDisplayPlans"]))
             result["displayPlans"] = OrderRecommendationService.BuildManualRarePlans(customer, demand, candidateContext,
-                foods, beverages, preferences["recommendationSortProfile"]);
+                foods, beverages, sortProfile);
         return result;
     }
     /// <summary>无完整输入时也返回请求的只读结果形状，供界面区分空方案与尚未返回的结果。</summary>

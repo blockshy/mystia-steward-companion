@@ -10,6 +10,8 @@ import '../ui/steward_opacity.dart';
 import '../ui/steward_style.dart';
 import 'service_context_content.dart';
 import 'current_cooker_row.dart';
+import 'extension_modules.dart';
+import 'night_effect_statistics.dart';
 
 /// 经营统计集中展示现场数量、自动化状态及待确认事项，不参与预约、推荐和执行准入。
 /// 订单数取实时现场投影而非可能滞后的方案数组；厨具拟分配与现场状态分区展示，
@@ -45,6 +47,23 @@ class ServiceStatisticsPage extends StatelessWidget {
     final cookers = records(runtime['placedCookers']);
     final allocations = records(overview['cookers']);
     final blocked = records(overview['normalBlocked']);
+    // 只合并已经与当前订单身份匹配的求解结果。按桌位排重，同桌后续订单
+    // 或刷新过程中的旧原因均不能使经营概况多算一桌。
+    final blockedDesks = <String, Set<int>>{};
+    if (current) {
+      for (final row in records(orders['normalOrderDetailPlans'])) {
+        final reason = row['blockReason'];
+        final desk = object(row['order'])['deskCode'];
+        if (row['presentationPending'] != true &&
+            row['presentationStale'] != true &&
+            reason is String &&
+            reason.isNotEmpty &&
+            desk is int &&
+            desk >= 0) {
+          (blockedDesks[reason] ??= <int>{}).add(desk);
+        }
+      }
+    }
     String orderCount(String key, String availability) =>
         model.connected && orders[availability] != false && orders[key] is List
         ? '${records(orders[key]).length}'
@@ -112,6 +131,14 @@ class ServiceStatisticsPage extends StatelessWidget {
             ),
             if (pauseReason != null)
               _SummaryLine('暂停原因', pauseReason, emphasis: true),
+            if (blockedDesks.isNotEmpty)
+              _SummaryLine(
+                '制作受阻',
+                blockedDesks.entries
+                    .map((e) => '${e.value.length} 桌${e.key}')
+                    .join('、'),
+                emphasis: true,
+              ),
             const _SummaryDivider(),
             // 空待办只占一条摘要，不为“暂无”单独保留整张卡；真实事项仍逐条显示
             // 完整原因并提供原人工确认入口。未知、空列表和确有事项不能合并成一种状态。
@@ -150,18 +177,29 @@ class ServiceStatisticsPage extends StatelessWidget {
                   },
                 ),
               ]),
+            NightBuffStatistics(model),
           ]),
           Section('当前厨具', [
             _SummaryLine('读取状态', cookerReadState),
+            if (model.connected)
+              _SummaryLine(
+                '厨具效果推荐',
+                NightEffectModule.cookers.enabled(model.profile)
+                    ? '已启用'
+                    : '已停用',
+              ),
             // 已确认空集合才显示“暂无”。读取失败/非经营场景已经由上方中文状态说明，
             // 不再叠加另一句空态，避免将未知误读为当前真的没有厨具。
             if (cookers.isEmpty &&
                 runtime['placedCookerSnapshotComplete'] == true)
               const Text('暂无当前厨具记录。', style: StewardText.body),
-            if (cookers.isNotEmpty) ...[
-              const SizedBox(height: StewardDensity.supportingGap),
-              CurrentCookerList(cookers),
-            ],
+            if (cookers.isNotEmpty)
+              CollapsibleSection(
+                // 每个元素均为一个实物；多锅类能力不会重复计数，未知状态不归入可用。
+                '厨具明细 · ${cookers.length} 台，${cookers.where((c) => c['automationAvailability'] == 'StrictIdle' || c['automationAvailability'] == 'ExtractedResidual').length} 台可用',
+                [CurrentCookerList(cookers)],
+                key: const ValueKey('service-cooker-details'),
+              ),
             _CookerReadDiagnostics(runtime: runtime, cookers: cookers),
           ]),
           ServiceContextContent(model),
@@ -179,7 +217,13 @@ class ServiceStatisticsPage extends StatelessWidget {
                       : '本轮暂无厨具分配',
                 ),
               ),
-            for (final allocation in allocations) _AllocationCard(allocation),
+            if (allocations.length > 1)
+              CollapsibleSection('查看 ${allocations.length} 类厨具分配', [
+                for (final allocation in allocations)
+                  _AllocationCard(allocation),
+              ])
+            else if (allocations.isNotEmpty)
+              _AllocationCard(allocations.first),
             if (blocked.isNotEmpty) ...[
               const SizedBox(height: StewardDensity.detailGroupGap),
               const Text('暂不能开始制作', style: StewardText.value),

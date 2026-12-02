@@ -46,6 +46,19 @@ public static class BusinessDisplayContext
                     : J.Clone(state[field]);
         }
         context["popularity"] = popularity;
+        // 历史协议未声明此能力时保持旧作用域形状；同一波厨具忙闲或槽位移动也能继续展示有效方案。
+        if (snapshot["recommendationState"] is JsonObject nightState && nightState["nightCookingRules"] is JsonObject rules)
+        {
+            var cooking = new JsonObject {
+                ["rules"] = J.Clone(rules["signature"]),
+                ["complete"] = J.Clone(nightState["placedCookerSnapshotComplete"]),
+                ["models"] = Domain.Recommendation.NightCookingRules.GetPlacedCookerModels(nightState),
+            };
+            // 只要同型号仍提供相同的原生参数，调度占用与释放不改变可见方案的来源。
+            if (Domain.Recommendation.NightCookingRules.GetPlacedCookerProfiles(nightState) is JsonObject profiles)
+                cooking["profiles"] = profiles;
+            context["nightCooking"] = cooking;
+        }
         JsonObject? special = null;
         if (snapshot["specialBusiness"] is JsonObject source)
         {

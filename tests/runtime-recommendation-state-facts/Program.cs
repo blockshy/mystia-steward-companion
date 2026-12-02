@@ -15,8 +15,8 @@ void Coverage(Type type, string names)
         type.Name + "字段目录改变：必须同时补齐复制、填充和隔离验证。");
     Check(type.GetFields(BindingFlags.Instance | BindingFlags.Public).Length == 0, type.Name + "新增公开字段未进入复制契约。");
 }
-Coverage(typeof(RecommendationState), "StoredDarkCuisineCount AvailableRecipeIds AvailableBeverageIds BeverageUnlockReadReady UnlockedBeverageIds AvailableIngredientIds OwnedIngredientQty OwnedBeverageQty PlacedCookerTypeIds PlacedCookers PlacedCookerSnapshotComplete PlacedCookerControllerCount PlacedCookerEmptyControllerCount PlacedCookerLockedControllerCount PlacedCookerReadFailureCount PlacedCookerStatus PopularFoodTag PopularHateFoodTag PopularityTagsAvailable PopularFoodTags PopularHateFoodTags PopularBeverageTags PopularHateBeverageTags FamousShopEnabled");
-Coverage(typeof(PlacedCookerInfo), "ControllerIndex GridPosition ControllerIdentity TypeIds TypeNames Name CookerId DisplayName Effect MetadataStatus ChallengeLocked CouldOpen AutomationAvailable AutomationAvailability UnavailableReason AutomationAvailabilityDiagnostic Source");
+Coverage(typeof(RecommendationState), "NightCookingRules StoredDarkCuisineCount AvailableRecipeIds AvailableBeverageIds BeverageUnlockReadReady UnlockedBeverageIds AvailableIngredientIds OwnedIngredientQty OwnedBeverageQty PlacedCookerTypeIds PlacedCookers PlacedCookerSnapshotComplete PlacedCookerControllerCount PlacedCookerEmptyControllerCount PlacedCookerLockedControllerCount PlacedCookerReadFailureCount PlacedCookerStatus PopularFoodTag PopularHateFoodTag PopularityTagsAvailable PopularFoodTags PopularHateFoodTags PopularBeverageTags PopularHateBeverageTags FamousShopEnabled");
+Coverage(typeof(PlacedCookerInfo), "ControllerIndex GridPosition ControllerIdentity TypeIds TypeNames Name CookerId NativeEffect DisplayName Effect MetadataStatus ChallengeLocked CouldOpen AutomationAvailable AutomationAvailability UnavailableReason AutomationAvailabilityDiagnostic Source");
 Coverage(typeof(CookerGridPosition), "X Y Z");
 
 // 每个字段赋非默认值，避免“没复制且恰好默认值相同”的假阳性。反射仅在测试夹具使用。
@@ -36,6 +36,10 @@ object Populated(Type type)
         else if (valueType == typeof(List<string>)) ((List<string>)property.GetValue(result)!).AddRange(new[] { property.Name, "值" });
         else if (valueType == typeof(List<PlacedCookerInfo>)) ((List<PlacedCookerInfo>)property.GetValue(result)!).Add((PlacedCookerInfo)Populated(typeof(PlacedCookerInfo)));
         else if (valueType == typeof(CookerGridPosition)) property.SetValue(result, Populated(valueType));
+        else if (valueType == typeof(NativeCookerEffect)) property.SetValue(result, new NativeCookerEffect("SuspiciousSeries", 1.1f, .3f));
+        else if (valueType == typeof(NightCookingRules)) property.SetValue(result,
+            new NightCookingRules("ready", new[] { 141, 24 }, new[] { 2 }, new[] { 3 }, new[] { 4 },
+                new[] { 5 }, new[] { -1, 6 }, true, 2, true, 3));
         else throw new InvalidOperationException("未覆盖的字段类型：" + property);
     }
     return result;
@@ -43,7 +47,7 @@ object Populated(Type type)
 
 void Separate(object left, object right)
 {
-    if (left is string || left.GetType().IsValueType) return;
+    if (left is string or NightCookingRules or NativeCookerEffect || left.GetType().IsValueType) return;
     Check(!ReferenceEquals(left, right), "可变引用共享：" + left.GetType().Name);
     if (left is IEnumerable leftValues && right is IEnumerable rightValues)
     {
@@ -127,4 +131,17 @@ foreach (var invalid in new[] { new Dictionary<int, int> { [0] = -2 }, new Dicti
     catch (InvalidOperationException) { rejected = true; }
     Check(rejected && Json(target) == before, "第二域无效时留下第一域部分更新");
 }
-Console.WriteLine($"Runtime recommendation state facts: PASS ({checks} assertions; properties=24+17+3; inventoryScenarios=64; bidirectionalIsolation=true; no native execution)");
+// 签名只编码规则语义。输入顺序、重复项或源集合后续被修改均不能影响已交给 Worker 的事实。
+var mutable = new List<int> { 141, 24, 24 };
+var observed = new NightCookingRules("ready", mutable, extraCookTagIds: new[] { -1, 1 });
+mutable.Clear();
+Check(observed.ActiveTimedBuffIds.SequenceEqual(new[] { 24, 141 }), "规则快照与源共享集合");
+Check(observed.Signature == new NightCookingRules("ready", new[] { 24, 141 }, extraCookTagIds: new[] { 1, -1 }).Signature,
+    "等价规则因顺序或重复项而变化");
+Check(observed.Signature != new NightCookingRules("ready", new[] { 24, 141 }, extraCookTagIds: new[] { 1 }).Signature,
+    "签名吞掉了有符号的成品标签");
+Check(NightCookingRules.Inactive.Signature != NightCookingRules.Unavailable.Signature, "读失败被混同为停业");
+NightRuleReaderFixtures.Verify(Check);
+var propertyCounts = new[] { typeof(RecommendationState), typeof(PlacedCookerInfo), typeof(CookerGridPosition) }
+    .Select(type => type.GetProperties(BindingFlags.Instance | BindingFlags.Public).Length);
+Console.WriteLine($"Runtime recommendation state facts: PASS ({checks} assertions; properties={string.Join("+", propertyCounts)}; inventoryScenarios=64; bidirectionalIsolation=true; no native execution)");

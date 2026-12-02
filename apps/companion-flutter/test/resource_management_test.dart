@@ -229,7 +229,7 @@ void main() {
             .every((item) => item.size == 64),
         isTrue,
       );
-      await tester.tap(find.widgetWithText(StewardButton, '重新读取'));
+      await tester.tap(find.byKey(const ValueKey('resource-gallery-reload')));
       await tester.pump(const Duration(milliseconds: 250));
       await tester.pumpAndSettle();
       expect(model.reloads, 1);

@@ -109,6 +109,8 @@ namespace UnityEngine
         public T Get<T>() where T : Component => (T)_components[typeof(T)];
         public T? Maybe<T>() where T : Component => _components.TryGetValue(typeof(T), out var component) ? (T)component : null;
         public bool Active => activeSelf && !Destroyed && (transform.Parent == null || transform.Parent.gameObject.Active);
+        // 与 Unity 的 activeInHierarchy 一致；未激活的祖先会让自己的色条退出可见节点统计。
+        public bool activeInHierarchy => Active;
         public bool Exists => !Destroyed && (transform.Parent == null || transform.Parent.gameObject.Exists);
     }
     public readonly record struct Vector2(float x, float y);
@@ -153,7 +155,7 @@ namespace UnityEngine
     }
     public static class Screen { public static int width = 1280, height = 720; }
     public static class Application { public static bool isFocused { get; set; } = true; }
-    public static class Time { public static float timeScale = 1, unscaledTime = 100; }
+    public static class Time { public static float timeScale = 1, unscaledTime = 100, realtimeSinceStartup = 100; }
     public static class Input
     {
         public static Vector3 Mouse;

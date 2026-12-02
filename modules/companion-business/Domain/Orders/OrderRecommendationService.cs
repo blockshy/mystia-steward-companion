@@ -58,7 +58,11 @@ public static partial class OrderRecommendationService
         if (!RecommendationEngine.IsPopularityContextAvailable(runtime))
         { foreach (var o in orders) issues.Add(Object(("order", o), ("message", RecommendationEngine.PopularityUnavailableMessage))); return result; }
         var sets = RuntimeRecommendationSupport.BuildRuntimeSets(runtime, data); if (sets == null) return result;
-        var candidateContext = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, preferences, data);
+        var sharedContext = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, preferences, data);
+        NightCookingRules.Apply(sharedContext, runtime, data, !Bool(special?["active"]), NightRecommendationModules.Read(preferences));
+        RecommendationEngine.ApplyCookerPreferences(sharedContext, preferences["recommendationSortProfile"]);
+        if (Bool(sharedContext["nightRulesUnavailable"]))
+        { foreach (var order in orders) issues.Add(Object(("order", order), ("message", NightCookingRules.Unavailable))); return result; }
         var rejected = Bool(Obj(special)["active"]) && Bool(Obj(special)["challengeTypeAvailable"]) && Str(Obj(special)["challengeType"]) == SpecialBusinessRules.WackyChallenge ? Strings(payload["specialBusinessRejectedRecipeKeys"]).ToHashSet(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal);
         var automation = Str(payload["usage"]) == "automation"; var rowLimit = automation ? 4 : 20; var planLimit = automation ? 32 : 80;
         var custom = Obj(payload["customRecipes"]);
@@ -68,13 +72,12 @@ public static partial class OrderRecommendationService
         // candidateContext 已完整投影目录可用性、库存、流行标签、排除、厨具限制和预算策略；
         // 每单的 customer/demand/rule/sort/planning 与精确预算仍在下方单独加入缓存键。
         // 无方案诊断另读取真实摆放/可用/锁定厨具名称，不能只保留 context 中的筛选名称集合。
-        var signatureContext = Obj(Clone(candidateContext));
+        var signatureContext = Obj(Clone(sharedContext));
         NormalizeProjectionIngredientPressure(signatureContext);
         string sharedSignature;
         using (RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.CandidateKey))
             sharedSignature = OrderRecommendationInput.EncodeClonedFields(("data", data), ("candidateContext", signatureContext),
                 ("customRecipes", custom), ("sortProfile", preferences["recommendationSortProfile"]),
-                ("variantLimitPerBase", preferences["recipeVariantLimitPerBase"]),
                 ("rowLimit", JsonValue.Create(rowLimit)), ("planLimit", JsonValue.Create(planLimit)),
                 ("rejectedRecipeKeys", Array(rejected.OrderBy(value => value, StringComparer.Ordinal))),
                 ("diagnosticCookers", Object(("placedCookerNames", sets["placedCookerNames"]),
@@ -92,6 +95,58 @@ public static partial class OrderRecommendationService
             // 当前订单排序、下面任务身份验证、最终order投影及主线程写入门禁，绝不复用执行许可。
             var budget = BudgetContext(order, activeGuests);
             var rule = SpecialBusinessRules.BuildOrderRule(special, Str(order["specialBusinessRole"])); var target = Str(Obj(rule["foodTarget"])["enforcement"]) == "none" ? null : rule["foodTarget"];
+            var candidateContext = sharedContext;
+            var servedDrink = sharedContext["nightCookerModels"] != null && Bool(order["hasServedBeverage"]);
+            var servedFood = sharedContext["nightCookerModels"] != null && Bool(order["hasServedFood"]);
+            JsonArray foodTags = new(), drinkTags = new();
+            if (servedDrink && !TryReadServedItem(order, data, false, out drinkTags)
+                || servedFood && !TryReadServedItem(order, data, true, out foodTags))
+            {
+                recommendations.Add(PendingServedItem(order, customer, "已送菜酒的实际编号或成品标签尚未完整读取，等待确认后再推荐。"));
+                continue;
+            }
+            if (servedFood && (Count(rule, "requiredExtraIngredientIds") > 0 || Count(rule, "forbiddenExtraIngredientIds") > 0))
+            {
+                recommendations.Add(PendingServedItem(order, customer, "当前挑战需要核验加料明细，无法仅凭已上桌成品的标签产生新的执行搭配。"));
+                continue;
+            }
+            var independent = Str(rule["yuyukoProgressEvaluationMode"]) == "story-level-sum" || Bool(rule["preferKoishiDamage"]);
+            var hasSparrowMark = servedFood && Numbers(order["servedFoodTagIds"]).Contains(-30)
+                && !Numbers(sharedContext["nightEffectIds"]).Contains(141);
+            var servedModel = NullableNumber(order["servedFoodCookerId"]);
+            var possibleSong = servedModel == null || servedModel >= 0 && NightCookingRules.Profile(sharedContext, (int)servedModel.Value).Behavior is "SparrowSeries" or "unknown";
+            if (hasSparrowMark && !Bool(sharedContext["nightStandardEvaluation"]) && !independent && possibleSong)
+            {
+                recommendations.Add(PendingServedItem(order, customer, "已上桌料理带夜雀标记，当前挑战阶段无法确认其对评价的影响。"));
+                continue;
+            }
+            var (noReorder, overrideReorder) = sharedContext["nightReorderModifiers"] == null
+                ? (false, false) : NightCookerEvaluation.ReorderGate(order);
+            if (sharedContext["nightCookerModels"] != null && (independent || servedDrink || servedFood || noReorder || overrideReorder))
+            {
+                // 剧情幽幽子按等级和推进，恋恋破防本体按等级伤害表推进。原点单及阶段门禁仍然适用，
+                // 雀之歌改变普通评价却不会改变这两条推进公式，同型号独锅应能接单。
+                candidateContext = Obj(Clone(candidateContext));
+                if (overrideReorder) candidateContext["nightReorderOverride"] = true;
+                if (noReorder) candidateContext["nightNoReorder"] = true;
+                if (noReorder && NightCookerEvaluation.ForcedNextOrder(order)) candidateContext["nightForcedNextOrder"] = true;
+                if (independent) candidateContext["nightIndependentChallengeScore"] = true;
+                if (servedDrink)
+                {
+                    candidateContext["nightServedBeverageId"] = Clone(order["servedBeverageId"]);
+                    candidateContext["nightServedBeverageTags"] = drinkTags;
+                }
+                if (servedFood)
+                {
+                    if (Bool(order["servedFoodHasReorderPoison"])) candidateContext["nightServedReorderPoison"] = true;
+                    candidateContext["nightServedFoodId"] = Clone(order["servedFoodId"]);
+                    candidateContext["nightServedFoodTags"] = foodTags;
+                    candidateContext["nightServedFoodHasSparrowMark"] = hasSparrowMark;
+                    candidateContext["nightServedFoodCookerId"] = Clone(order["servedFoodCookerId"]);
+                    if (Bool(candidateContext["nightStandardEvaluation"]) && hasSparrowMark && possibleSong)
+                        candidateContext["nightEvaluationOrder"] = true;
+                }
+            }
             var demand = NormalTargetSelector.Demand(customer, foodTag, beverageTag, target);
             var sort = BuildSortContext(special, rule, order, foodTag, beverageTag, Bool(preferences["missionRecipePriorityEnabled"]));
             var planning = Bool(rule["preferKoishiDamage"])
@@ -100,6 +155,14 @@ public static partial class OrderRecommendationService
                 : null;
             var semanticInput = Object(("customer", customer), ("demand", demand), ("rule", rule),
                 ("sort", sort), ("planning", planning));
+            if (overrideReorder) semanticInput["nightReorderOverride"] = true;
+            if (noReorder) semanticInput["nightNoReorder"] = true;
+            if (Bool(candidateContext["nightForcedNextOrder"])) semanticInput["nightForcedNextOrder"] = true;
+            if (Bool(candidateContext["nightServedReorderPoison"])) semanticInput["nightServedReorderPoison"] = true;
+            if (servedDrink || servedFood)
+                foreach (var field in new[] { "nightServedBeverageId", "nightServedBeverageTags", "nightServedFoodId",
+                    "nightServedFoodTags", "nightServedFoodHasSparrowMark", "nightServedFoodCookerId" })
+                    if (candidateContext.ContainsKey(field)) semanticInput[field] = Clone(candidateContext[field]);
             var projection = cache.Recommendation(sharedSignature, semanticInput, budget, () =>
             {
             // 已确认的特殊任务目标必须保留其成品语义，不能因没有普通配方而默默改送其他料理。
@@ -107,21 +170,77 @@ public static partial class OrderRecommendationService
             var darkCuisine = Str(sort["missionProductKind"]) == "dark-cuisine";
             // 标准候选命中后只解码不可变值图，内部筛选读取轻量视图；完整目录/条件仅在
             // 方案和展示行的物化边界恢复。特殊成品和自定义来源仍走原有完整JSON语义。
-            var foodViews = darkCuisine ? null : cache.FoodValues(data, demand, candidateContext,
+            var foodViews = darkCuisine || servedFood ? null : cache.FoodValues(data, demand, candidateContext,
                 Object(("requiredExtraIngredientIds", rule["requiredExtraIngredientIds"]), ("forbiddenExtraIngredientIds", rule["forbiddenExtraIngredientIds"]))).CreateSearchViews();
             Func<JsonObject, JsonObject>? materializeFood = foodViews == null ? null : foodViews.Materialize;
-            var generated = darkCuisine ? RecommendationEngine.BuildDarkCuisineCandidates(data, demand, candidateContext)
+            var generated = servedFood ? RecommendationEngine.ServedFoodCandidates(data, demand, candidateContext)
+                : darkCuisine ? RecommendationEngine.BuildDarkCuisineCandidates(data, demand, candidateContext)
                 : foodViews!.Rows;
             var beverages = Objects(cache.Beverage(data, NormalTargetSelector.Demand(customer, foodTag, beverageTag), candidateContext)).ToArray();
-            var customs = CustomRecipes.BuildCustomFoodCandidates(Object(("customRecipes", custom), ("data", data), ("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag), ("specialFoodTarget", target), ("requiredExtraIngredientIds", rule["requiredExtraIngredientIds"]), ("forbiddenExtraIngredientIds", rule["forbiddenExtraIngredientIds"]), ("context", candidateContext)));
-            var merged = darkCuisine ? Objects(generated).ToArray() : CustomRecipes.MergeCustomFoodCandidateReferences(generated, customs).ToArray();
-            var foods = merged.Where(f => FoodAllowed(f, rule, rejected, foodTag)).ToArray();
+            var customs = darkCuisine || servedFood ? new JsonArray() : CustomRecipes.BuildCustomFoodCandidates(Object(("customRecipes", custom), ("data", data), ("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag), ("specialFoodTarget", target), ("requiredExtraIngredientIds", rule["requiredExtraIngredientIds"]), ("forbiddenExtraIngredientIds", rule["forbiddenExtraIngredientIds"]), ("context", candidateContext)));
+            var merged = darkCuisine || servedFood ? Objects(generated).ToArray() : CustomRecipes.MergeCustomFoodCandidateReferences(generated, customs).ToArray();
+            var foods = merged.Where(f => FoodAllowed(f, rule, rejected, foodTag) && NightCookingRules.CanServeFood(f, candidateContext)).ToArray();
+            if (candidateContext["nightCookerModels"] != null)
+                beverages = beverages.Where(b => OrderDisplayStock.HasBeverage(candidateContext, Num(b["beverage"]?["id"]))).ToArray();
             beverages = beverages.Where(b => Str(rule["blockingReason"]).Length == 0 && ((!Bool(rule["requiresBaseOrderMatch"]) && !Bool(rule["requiresHighEvaluation"])) || Bool(b["meetsRequiredBeverage"]))).ToArray();
-            var context = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, preferences, data, Object(("budget", budget)));
+            var context = Obj(Clone(candidateContext)); context["budget"] = Clone(budget);
             var planContext = Obj(Clone(context)); if (Bool(rule["preferKoishiDamage"])) planContext["budgetPolicy"] = "warn";
             var mission = MissionPair(foods, beverages, planContext["budget"], Str(planContext["budgetPolicy"]), sort);
             var executionFoods = ExecutionCandidates(foods, beverages, true, planContext["budget"], Str(planContext["budgetPolicy"]), sort, mission?.Food);
             var executionBeverages = ExecutionCandidates(beverages, foods, false, planContext["budget"], Str(planContext["budgetPolicy"]), sort, mission?.Beverage);
+            var timeWeight = Num(planContext["nightCookTimeWeight"]);
+            var reorderWeight = Num(planContext["nightReorderWeight"]);
+            Dictionary<JsonObject, double?>? foodTimes = null, foodChances = null;
+            if (timeWeight != 0 || reorderWeight != 0)
+            {
+                var evaluations = foods.ToDictionary(f => f, f => new NightCookerEvaluation(planContext, f, rare: true));
+                var times = evaluations.Values.SelectMany(value => value.ReachableTimes()).ToArray();
+                var span = times.Length > 0 ? (times.Min(), times.Max()) : (0d, 0d);
+                foreach (var value in evaluations.Values) value.Rank(span);
+                foodTimes = evaluations.ToDictionary(p => p.Key, p => p.Value.PreferredTime(true));
+                foodChances = evaluations.ToDictionary(p => p.Key, p => p.Value.PreferredChance(true));
+                if (evaluations.Values.Any(value => value.Poisoned))
+                {
+                    var allowedDrinks = beverages.Where(b => NormalTargetSelector.NoHardFailures(b)).ToArray();
+                    var milk = allowedDrinks.Where(b => Num(b["beverage"]?["id"]) == 24).ToArray();
+                    var others = allowedDrinks.Except(milk).ToArray();
+                    var milkBudget = PairEligibility(milk, true, planContext["budget"], Str(planContext["budgetPolicy"]));
+                    var otherBudget = PairEligibility(others, true, planContext["budget"], Str(planContext["budgetPolicy"]));
+                    double Metric(double? seconds, double? chance) =>
+                        (seconds.HasValue && span.Item1 != span.Item2 ? RecommendationEngine.CookTimeScore(seconds.Value,
+                            span, timeWeight > 0, Math.Abs(timeWeight)) : 0) + reorderWeight * (chance ?? 0);
+                    foreach (var (food, evaluation) in evaluations.Where(p => p.Value.Poisoned))
+                    {
+                        // 料理行和预选要使用同一可承担搭配的一口锅，不能把牛奶的续单收益
+                        // 与必离桌搭配下较快的锅合算成一个实际无法取得的方案。
+                        var exitTime = evaluation.PreferredTime(false);
+                        var exitChance = evaluation.PreferredChance(false);
+                        if (milk.Length == 0 || !milkBudget(food) || others.Length > 0 && otherBudget(food) &&
+                            Metric(exitTime, exitChance) > Metric(foodTimes[food], foodChances[food]))
+                        { foodTimes[food] = exitTime; foodChances[food] = exitChance; }
+                    }
+                    // 牛奶可能在旧的 16 杯执行窗口外，仍要经过完整配对的标签、预算与挑战检查。
+                    if (reorderWeight != 0) executionBeverages = executionBeverages.Concat(milk).Distinct().ToArray();
+                }
+                var canPair = PairEligibility(beverages, true, planContext["budget"], Str(planContext["budgetPolicy"]));
+                var eligible = foods.Where(f => NormalTargetSelector.NoHardFailures(f) && canPair(f)).ToArray();
+                // 原预算与硬门禁始终优先。为厨时和续单各保留窗口代表，避免偏好生效之前就按旧分淘汰。
+                foreach (var metric in new[] { (timeWeight, foodTimes), (reorderWeight, foodChances) })
+                {
+                    if (metric.Item1 == 0) continue;
+                    var ranked = eligible.Where(f => metric.Item2[f].HasValue)
+                        .OrderByDescending(f => metric.Item1 * metric.Item2[f]!.Value);
+                    executionFoods = executionFoods.Concat(ranked.DistinctBy(f => Num((f["productionRecipe"] ?? f["recipe"])?["recipeId"]))
+                        .Take(24)).Distinct().ToArray();
+                }
+            }
+            if (Bool(planContext["nightEvaluationOrder"]))
+            {
+                // 传统 24/16 窗口偏向原点单。补入按当晚评价优势排列的少量代表，使窗口外的保底酒、保底菜
+                // 和夜雀喜好组合也能进入同一配对器；不能为每种型号复制菜酒矩阵。
+                executionFoods = AddNightCandidates(executionFoods, foods, demand, planContext, true);
+                executionBeverages = AddNightCandidates(executionBeverages, beverages, demand, planContext, false);
+            }
             // 输入候选直接借用，不再为了参数袋复制一次两侧目录。轻量搜索保留完整范围、
             // 特殊规则及任务首项查找，只给最终展示的 32/80 项建立完整 JSON。
             var planOptions = Object(("customer", customer), ("requiredFoodTag", foodTag), ("requiredBeverageTag", beverageTag),
@@ -149,10 +268,8 @@ public static partial class OrderRecommendationService
             }
             cache.RecordPlanSearch(selected.Work.Total, selected.Work.Visited, selected.Work.Pruned, selected.Work.Materialized);
             var primary = execution.FirstOrDefault();
-            var variantLimit = Num(preferences["recipeVariantLimitPerBase"]);
-            var recipeRows = DeriveRows(foods, beverages, true, budget, Str(context["budgetPolicy"]), sort, preferences["recommendationSortProfile"], rowLimit, variantLimit, materializeFood);
+            var recipeRows = DeriveRows(foods, beverages, true, budget, Str(context["budgetPolicy"]), sort, preferences["recommendationSortProfile"], rowLimit, rowLimit, materializeFood, foodTimes, foodChances, retainVariantChoices: true);
             var beverageRows = DeriveRows(beverages, foods, false, budget, Str(context["budgetPolicy"]), sort, preferences["recommendationSortProfile"], rowLimit, double.PositiveInfinity);
-            ProjectPrimary(ref recipeRows, ref beverageRows, primary, rowLimit, variantLimit, sort);
             var diagnostic = execution.Length == 0 ? BlockedDiagnostic(data, demand, context, sets, generated, merged, foods, beverages, raw, safe, execution, rule) : null;
             var messages = execution.Length > 0 ? System.Array.Empty<string>()
                 : (darkCuisine ? new[] { "黑暗料理任务等待可用基底配方、禁忌加料与匹配酒水；不会改送普通料理。" } : diagnostic == null ? System.Array.Empty<string>() : new[] { Str(diagnostic["message"]) })
@@ -175,6 +292,8 @@ public static partial class OrderRecommendationService
                 ["beverages"] = new JsonArray(beverageRows.Cast<JsonNode?>().ToArray()),
             };
             });
+            // 旧版调用者仍会读取扁平榜，按其保存的同菜上限裁剪独立返回副本；分组和执行方案共享同一缓存。
+            ProjectPrimary(projection, rowLimit, Num(preferences["recipeVariantLimitPerBase"]), sort);
             // 当前订单始终来自本轮输入，缓存命中不能延长输入版本或改变后续主线程许可检查。
             projection["order"] = Clone(order); recommendations.Add(projection);
         }
@@ -215,10 +334,12 @@ public static partial class OrderRecommendationService
     internal static void NormalizeProjectionIngredientPressure(JsonObject keyContext)
     {
         if (keyContext["ownedIngredientQty"] is not JsonObject quantities) return;
+        // 一锅最多五格，倍耗时凑足五格的阈值随实际倍率增加；低于阈值必须保留精确数量。
+        var sufficient = 5 * Math.Max(1, Num(keyContext["nightIngredientMultiplier"], 1));
         foreach (var key in quantities.Select(pair => pair.Key).ToArray())
         {
             var quantity = NullableNumber(quantities[key]);
-            if (quantity == -1 || quantity >= 5) quantities[key] = 5;
+            if (quantity == -1 || quantity >= sufficient) quantities[key] = sufficient;
         }
     }
     private static JsonObject? FindCustomer(JsonObject order, JsonObject data)

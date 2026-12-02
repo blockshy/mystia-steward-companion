@@ -31,8 +31,26 @@ public static partial class OrderRecommendationService
             var recipe = ResolveRecipe(data, Num(target["foodId"]), NullableNumber(target["recipeId"])); var beverage = Objects(data["beverages"]).LastOrDefault(x => Num(x["id"]) == Num(target["beverageId"]));
             executionFood = FoodDetail(data, runtime, recipe, Num(target["foodId"]), target["recipeId"], SpecialBusinessRules.TextOr(Str(target["recipeName"]), SpecialBusinessRules.TextOr(Str(recipe?["name"]), $"料理 #{Key(Num(target["foodId"]))}")), Arr(target["extraIngredientIds"]), target["foodTags"], target["specialTargetFoodTags"]);
             executionBeverage = BeverageDetail(data, runtime, beverage, Num(target["beverageId"]), SpecialBusinessRules.TextOr(Str(target["beverageName"]), SpecialBusinessRules.TextOr(Str(beverage?["name"]), $"酒水 #{Key(Num(target["beverageId"]))}")), target["beverageTags"]);
+            if (target["eligibleCookerIds"] != null && target["foodTags"] != null) executionFood["activeTags"] = Clone(target["foodTags"]);
+            // 无分组的历史显示入口也消费本次执行目标的首选型号，不能从配方通用类型倒推实物。
+            if (target["cookerModelId"] is JsonNode modelId) executionFood["cookerModelId"] = Clone(modelId);
+            if (target["cookerDisplayName"] is JsonNode modelName) executionFood["cookerDisplayName"] = Clone(modelName);
+            if (target["reorderChanceContribution"] is JsonNode chance) executionFood["reorderChanceContribution"] = Clone(chance);
+            if (target["estimatedBaseCookSeconds"] is JsonNode seconds) executionFood["estimatedBaseCookSeconds"] = Clone(seconds);
         }
-        var detail = Object(("order", order), ("originalFood", originalFood), ("originalBeverage", originalDrink), ("executionFood", executionFood), ("executionBeverage", executionBeverage), ("executionReason", Str(target?["reason"])), ("selectionMessage", selection["message"]), ("usesSpecialExecution", target != null), ("hasExecutionOverride", target != null && (Num(executionFood["foodId"]) != Num(order["foodId"]) || Num(executionBeverage["beverageId"]) != Num(order["beverageId"]) || Count(target, "extraIngredientIds") > 0)));
+        var specialTarget = Bool(payload["specialBusiness"]?["active"]) && (target?["eligibleCookerIds"] == null
+            || SpecialBusinessRules.RequiresNormalTarget(payload["specialBusiness"], Str(order["specialBusinessRole"])));
+        var detail = Object(("order", order), ("originalFood", originalFood), ("originalBeverage", originalDrink), ("executionFood", executionFood), ("executionBeverage", executionBeverage), ("executionReason", Str(target?["reason"])), ("selectionMessage", selection["message"]), ("usesSpecialExecution", target != null && specialTarget), ("hasExecutionOverride", target != null && (Num(executionFood["foodId"]) != Num(order["foodId"]) || Num(executionBeverage["beverageId"]) != Num(order["beverageId"]) || Count(target, "extraIngredientIds") > 0)));
+        if (target == null && Str(selection["message"]) is { Length: > 0 } reason)
+        {
+            // 仍保留顾客点的菜酒和标价，供手动核对。显式空数组是本次求解的结论，
+            // 可与老版本缺少展示方案字段区分；专注面板不得把原点单回退为可开锅套餐。
+            detail["displayPlans"] = new JsonArray();
+            detail["blockedMessages"] = new JsonArray(reason);
+            if (selection["blockReason"] is JsonValue category)
+                detail["blockReason"] = Clone(category);
+            return detail;
+        }
         // 特殊经营只发布已在同一次评分中核验的组合；固定点单直接使用原菜酒。
         // 目录残缺、等待阶段线索或阻断时维持已有提示，不依据菜名伪造另一份套餐。
         OrderDisplayResult? display = null;
@@ -42,13 +60,19 @@ public static partial class OrderRecommendationService
             selection.Remove("displayPlans");
             display = new(groups, plans);
         }
-        else if (target == null && !Bool(payload["specialBusiness"]?["active"]) && Str(selection["message"]).Length == 0
-            && originalRecipe != null && originalBeverage != null && OrderDisplayStock.HasFood(originalFood, runtime)
-            && OrderDisplayStock.HasBeverage(runtime, Num(originalBeverage["id"])))
+        else if ((!Bool(payload["specialBusiness"]?["active"]) || target?["eligibleCookerIds"] != null && !specialTarget) && Str(selection["message"]).Length == 0
+            && originalRecipe != null && originalBeverage != null && (target?["eligibleCookerIds"] is JsonArray ||
+                target == null && OrderDisplayStock.HasFood(originalFood, runtime) && OrderDisplayStock.HasBeverage(runtime, Num(originalBeverage["id"]))))
         {
             var fixedOrder = new OrderDisplayGroups<int>(Comparer<int>.Default);
             display = fixedOrder.Build(0, _ => originalFood, _ => originalBeverage, _ => originalFood,
-                _ => Num(originalRecipe["price"]) + Num(originalBeverage["price"]), _ => "complete", _ => "按原订单提供料理与酒水。");
+                _ => Num(originalRecipe["price"]) + Num(originalBeverage["price"]), _ => "complete", _ => "按原订单提供料理与酒水。",
+                (_, method) =>
+                {
+                    if (target == null) return;
+                    foreach (var field in new[] { "eligibleCookerIds", "predictedEvaluation", "cookerModelId", "cookerDisplayName", "estimatedBaseCookSeconds", "reorderChanceContribution", "cookerEvaluationReason" })
+                        if (target.ContainsKey(field)) method[field] = Clone(target[field]);
+                });
         }
         // 特殊经营的候选可在相同规则下复用。用当前这桌的付款事实标注其展示副本，
         // 避免上一桌或上轮候选的额度进入本单；固定点单同样显示合价，保留原指定菜酒。

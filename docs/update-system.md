@@ -6,7 +6,7 @@
 
 | 设备 | 程序 | 替换时保留的数据 |
 | --- | --- | --- |
-| 游戏电脑 | `BepInEx/plugins/mystia-steward-companion/` 整个目录 | `BepInEx/config/`、游戏存档、旧插件目录中自存的日志和导出，内置客户端在本机 AppData 的资料 |
+| 游戏电脑 | `BepInEx/plugins/mystia-steward-companion/` 整个目录 | `BepInEx/config/`、游戏存档、迁出旧插件目录后保管的个人日志和导出、内置客户端的每用户 AppData 资料 |
 | 独立 Windows | 完整独立客户端 ZIP | 原程序旁 `client-data/` 中的偏好、设备身份及加密凭据 |
 | Android | 同包名、同签名的更高版本 APK | 覆盖安装保留应用私有资料及 Keystore |
 

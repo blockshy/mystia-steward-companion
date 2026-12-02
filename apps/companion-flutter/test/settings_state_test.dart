@@ -773,7 +773,7 @@ void main() {
 
   testWidgets('推荐偏好保留窗口缩放及切回设置后返回的滚动位置', (tester) async {
     final model = _RecordingPreviewModel();
-    // 固定模式没有九项参数，可能无需滚动；用真实自定义长表单验证滚动保留。
+    // 固定模式收起自定义参数，可能无需滚动；用真实自定义长表单验证滚动保留。
     model.profile = {
       ...model.profile,
       'recommendationSortProfile': {

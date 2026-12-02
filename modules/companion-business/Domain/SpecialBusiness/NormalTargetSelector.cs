@@ -33,19 +33,121 @@ public static partial class NormalTargetSelector
         using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.Selection);
         cache ??= new OrderCandidateCache(); var special = args["specialBusiness"]; var s = Obj(special);
         if (special != null && !Bool(s["challengeTypeAvailable"])) return Empty(SpecialBusinessRules.TextOr(Str(s["error"]).Trim(), "特殊经营类型暂时无法读取，自动化目标已暂停。"));
-        if (!Bool(s["active"])) return Empty();
+        if (args["runtime"] is JsonObject live && live.ContainsKey("nightCookingRules") && Str((live["nightCookingRules"] as JsonObject)?["status"]) != "ready")
+            return Empty(NightCookingRules.Unavailable);
+        if (!Bool(s["active"])) return args["runtime"] is JsonObject normalRuntime && normalRuntime.ContainsKey("nightCookingRules")
+            ? SelectFixedNightOrder(args) : Empty();
         if (args["runtime"] is JsonObject runtime && !RecommendationEngine.IsPopularityContextAvailable(runtime))
             return Empty(RecommendationEngine.PopularityUnavailableMessage);
         var challenge = Str(s["challengeType"]);
         if (!SpecialBusinessRules.IsRegistered(challenge)) return Empty($"{SpecialBusinessRules.TextOr(Str(s["displayName"]).Trim(), SpecialBusinessRules.TextOr(challenge, "当前特殊经营"))}尚未适配普客自动化执行目标，当前订单已暂停。");
+        // 既有挑战只在指定角色/阶段另选食谱。其余普通原单同样需要型号许可，再由调度器预约。
+        if (args["runtime"]?["nightCookingRules"] != null && !SpecialBusinessRules.RequiresNormalTarget(s, Str(args["order"]?["specialBusinessRole"])))
+            return SelectFixedNightOrder(args);
         if (challenge == SpecialBusinessRules.WackyChallenge) return SelectWacky(args, cache);
-        if (SpecialBusinessRules.IsYuyuko(challenge)) return CachedSelection(cache, args.CacheInput(), args, () => SelectYuyuko(args, cache));
+        if (SpecialBusinessRules.IsYuyuko(challenge))
+            return CachedSelection(cache, args.CacheInput(), args, () => SelectYuyuko(args, cache));
         if (challenge == SpecialBusinessRules.YuumaChallenge) return CachedSelection(cache, args.CacheInput(), args, () => SelectYuuma(args, cache));
         return Empty();
     }
     public static JsonObject Empty(string message = "") => Object(("target", null), ("message", message));
+
+    /// <summary>提供可直接聚合的短原因，并保留每道菜的具体阻断详情；仅在已读到完整营业规则时判断实物型号。</summary>
+    private static JsonObject Blocked(string reason, string detail) => Object(("target", null), ("message", detail), ("blockReason", reason));
+
+    private static JsonObject? CookingBlock(JsonObject food, JsonObject context, JsonObject data)
+    {
+        if (context["nightCookerModels"] is not JsonObject models) return null;
+        var type = Str(food["recipe"]?["cooker"]);
+        if (type.Length == 0) return Blocked("厨具类型未读到", "尚未读到这道料理所需的厨具类型。");
+        if (Numbers(models[type]).Length == 0) return Blocked($"缺少{type}", $"当前没有摆放可制作这道料理的{type}。");
+        if (!Strings(context["nightNormalCookerTypes"]).Contains(type))
+            return Blocked($"{type}型号不适用", $"当前摆放的{type}没有能按本单评价规则制作的型号。");
+        var banned = Str(context["nightBannedFoodTag"]);
+        if (banned.Length > 0 && Strings(food["activeTags"]).Contains(banned))
+            return Blocked($"禁止{banned}成品", $"成品带有当前经营禁止的「{banned}」标签。");
+        var shortage = OrderDisplayStock.FoodShortage(food, context, data);
+        return shortage.Length == 0 ? null : Blocked("缺少制作材料", shortage);
+    }
+
+    /// <summary>固定点单保留原始菜酒与零加料，仅验证当晚能否制作，并将同档可用型号交给预约层。</summary>
+    private static JsonObject SelectFixedNightOrder(SelectionInput args)
+    {
+        var context = Context(args);
+        if (context == null || Bool(context["nightRulesUnavailable"])) return Empty(NightCookingRules.Unavailable);
+        var order = Obj(args["order"]); var data = Obj(args["data"]);
+        var recipe = Recipe(order, data); var beverage = Beverage(order, data);
+        var foodServed = Bool(order["hasServedFood"]); var drinkServed = Bool(order["hasServedBeverage"]);
+        if (recipe == null || beverage == null) return Blocked("原单目录缺失", "尚未读到原单指定的配方或酒水。");
+        if (!foodServed && !Numbers(context["availableRecipeIds"]).Contains(Num(recipe["id"])))
+            return Blocked("原单未解锁", "原单料理不在当前已解锁配方中。");
+        if (!foodServed && !NightCookingRules.AllowsRecipe(recipe, context))
+            return Blocked("配方受限", "原单配方已被封锁或不在当晚限定菜单中。");
+        var forbidden = Numbers(context["disabledIngredientIds"]).Concat(Numbers(context["excludedIngredientIds"])).ToHashSet();
+        if (!foodServed && (recipe["ingredientIds"] is not JsonArray ingredientIds || Numbers(ingredientIds).Any(forbidden.Contains)))
+            return Empty("原单所需材料已被封印、排除或尚未完整读取。");
+        var food = Object(("recipe", recipe), ("extraIngredients", new JsonArray()));
+        food["activeTags"] = Clone(RecommendationEngine.ResolveFoodTags(RecommendationEngine.CopyPopularityContext(context,
+            Object(("recipe", recipe), ("extraIngredients", new JsonArray()), ("nightExtraTags", context["nightExtraTags"]),
+                ("popularFoodTag", context["popularFoodTag"]), ("popularHateFoodTag", context["popularHateFoodTag"]),
+                ("famousShopEnabled", context["famousShopEnabled"]), ("tagPriorityRules", context["tagPriorityRules"]))))["activeTags"]);
+        if (!foodServed && CookingBlock(food, context, data) is { } blocked) return blocked;
+        var drink = Object(("beverage", beverage), ("activeTags", RecommendationEngine.ResolveBeverageTags(
+            RecommendationEngine.CopyPopularityContext(context, Object(("beverage", beverage), ("tagPriorityRules", context["tagPriorityRules"]))))["activeTags"]));
+        if (!drinkServed && (!Numbers(context["availableBeverageIds"]).Contains(Num(beverage["id"])) ||
+            !OrderDisplayStock.HasBeverage(context, Num(beverage["id"])) || Numbers(context["excludedBeverageIds"]).Contains(Num(beverage["id"]))))
+            return Empty("原单酒水被排除或库存不足。");
+        var cookers = new NightCookerEvaluation(context, food, rare: false);
+        if (!foodServed && !cookers.HasModels) return Empty(NightCookingRules.NoCooker);
+        var selection = Target(order, food, drink, "按原订单提供料理与酒水。");
+        var prediction = cookers.Predict(2, 2, cookers.IsMediumAlcohol(drink), rare: false,
+            NightCookerEvaluation.MatchedFloor(context["nightDrinkFloors"], Strings(drink["activeTags"])),
+            drinkServed ? NullableNumber(order["servedBeverageId"]) : NullableNumber(beverage["id"]));
+        // 普通原菜原酒以2起算，成品新增喜好标签可升3；只有已证评价保底才发布固定预测档位。
+        // 已送的菜酒没有成品标签/来源证据，仍允许处理余项，不能替其回填预测或虚构原锅。
+        if (foodServed)
+        {
+            var destination = Obj(selection["target"]);
+            destination["eligibleCookerIds"] = new JsonArray();
+            var servedDrinkId = drinkServed ? NullableNumber(order["servedBeverageId"]) : NullableNumber(beverage["id"]);
+            if ((!Bool(context["nightIgnoreBuffBenefits"]) || !Bool(context["nightIgnoreCookerBenefits"]))
+                && Bool(order["servedFoodHasReorderPoison"]) && servedDrinkId.HasValue && servedDrinkId != 24)
+            {
+                destination["reorderChanceContribution"] = 0;
+                destination["cookerEvaluationReason"] = "已上桌的料理带忧郁之毒，未搭配牛奶，本单后客人会离桌。";
+            }
+        }
+        else prediction.Write(Obj(selection["target"]), context, !drinkServed && prediction.Score == 3);
+        return selection;
+    }
     private static JsonObject? Context(SelectionInput args)
-    { if (args["runtime"] is not JsonObject runtime) return null; var data = Obj(args["data"]); var sets = RuntimeRecommendationSupport.BuildRuntimeSets(runtime, data); return sets == null ? null : RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, Obj(args["preferences"]), data); }
+    {
+        if (args["runtime"] is not JsonObject runtime) return null;
+        var data = Obj(args["data"]); var sets = RuntimeRecommendationSupport.BuildRuntimeSets(runtime, data);
+        if (sets == null) return null;
+        var context = RuntimeRecommendationSupport.BuildRecommendationRuntimeContext(runtime, sets, Obj(args["preferences"]), data);
+        NightCookingRules.Apply(context, runtime, data, !Bool(args["specialBusiness"]?["active"]), NightRecommendationModules.Read(args["preferences"]));
+        if (context["nightCookerModels"] != null && args["order"] is JsonObject order)
+        {
+            // 普客挑战亦可能只剩半单。候选中的配酒或新锅不能覆盖已经上桌的实物，
+            // 酒在投递途中或具体编号缺读时继续保留 null，不按原菜单猜测牛奶。
+            if (Bool(order["hasServedBeverage"])) context["nightNormalServedDrink"] = Clone(order["servedBeverageId"]);
+            if (Bool(order["hasServedFood"]))
+            {
+                context["nightNormalFoodServed"] = true;
+                if (Bool(order["servedFoodHasReorderPoison"])) context["nightServedReorderPoison"] = true;
+            }
+        }
+        if (context["nightReorderModifiers"] != null)
+        {
+            var gate = NightCookerEvaluation.ReorderGate(args["order"] as JsonObject);
+            if (gate.NoBenefit) context["nightNoReorder"] = true;
+            if (gate.NoBenefit && NightCookerEvaluation.ForcedNextOrder(args["order"] as JsonObject)) context["nightForcedNextOrder"] = true;
+            if (gate.Unknown) context["nightReorderOverride"] = true;
+        }
+        RecommendationEngine.ApplyCookerPreferences(context, args["preferences"]?["recommendationSortProfile"]);
+        return context;
+    }
     private static JsonObject? Recipe(JsonObject o, JsonObject data) => Objects(data["recipes"]).LastOrDefault(x => Num(x["id"]) == Num(o["foodId"]));
     private static JsonObject? Beverage(JsonObject o, JsonObject data) => Objects(data["beverages"]).FirstOrDefault(x => Num(x["id"]) == Num(o["beverageId"]));
     public static bool NoHardFailures(JsonObject candidate, string? ignored = null) => !Objects(candidate["conditionResults"]).Any(x => Str(x["id"]) != ignored && Str(x["status"]) == "fail" && Str(x["severity"]) == "hard");

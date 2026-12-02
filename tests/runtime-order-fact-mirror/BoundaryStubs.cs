@@ -16,14 +16,19 @@ namespace MystiaStewardCompanion.Save
     }
     internal static class RuntimeReflectionUtility
     {
-        public static object? GetMemberValue(object? target,string name)=>target is FakeNode node?node.Read(name):null;
+        public static object? GetMemberValue(object? target,string name)=>target is FakeNode node?node.Read(name):target?.GetType().GetProperty(name)?.GetValue(target);
         public static object? InvokeMethod(object? target,string name)=>GetMemberValue(target,name.StartsWith("get_")?name[4..]:name);
         public static bool TryReadNativeObjectPointer(object? value,out nint pointer){pointer=(value as FakeNode)?.Pointer??0;return pointer!=0;}
         public static object? TryCastRuntimeObject(object? value,string name)=>value is FakeNode node&&node.Kind==name?value:null;
         public static object? NormalizeKeyValueValue(object? value)=>value;
         public static int ToInt(object? value,int fallback=-1)=>value is int number?number:fallback;
         public static bool ToBool(object? value)=>value is true;
-        public static Type? FindType(string name)=>null;
+        public static Type? FindType(string name)=>name switch
+        {
+            "GameData.Core.Collections.Sellable" => typeof(GameData.Core.Collections.Sellable),
+            "GameData.Core.Collections.Cooker" => typeof(GameData.Core.Collections.Cooker),
+            _ => null,
+        };
         public static object? InvokeStaticMethod(Type type,string name)=>null;
         public static object? GetSingletonInstance(Type type)=>null;
         public static object? FindUnityObject(Type type)=>null;

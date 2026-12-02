@@ -14,6 +14,20 @@ public sealed partial class AutomationCoordinator
     private string NormalIngredientDeferral(JsonObject order, JsonObject? target)
         => IngredientDeferral(target is null ? order["foodId"] : target["foodId"], target);
 
+    /// <summary>固定原单的独立送酒仍遵守库存倍率、免费时选酒所需的一份库存以及用户排除。</summary>
+    private bool CanServeFixedOrderBeverage(JsonObject order)
+    {
+        var runtime = _input.Snapshot["recommendationState"];
+        var rules = runtime?["nightCookingRules"] as JsonObject;
+        var targets = _input.NormalExecutionTargets;
+        if (!targets.IsCurrent || targets.Pending || !string.IsNullOrEmpty(targets.Error) || J.Str(rules?["status"]) != "ready"
+            || !TryIngredientInteger(order["beverageId"], 0, out var id)
+            || J.Numbers(_input.Preferences["recommendationExclusions"]?["excludedBeverageIds"]).Contains(id)
+            || !TryIngredientInteger(rules?["beverageCostMultiplier"], 1, out var multiplier)
+            || !TryIngredientInteger(runtime?["ownedBeverageQty"]?[id.ToString(CultureInfo.InvariantCulture)], -1, out var quantity)) return false;
+        return quantity == -1 || quantity >= (J.Bool(rules?["freeBeverage"]) ? 1 : multiplier);
+    }
+
     /// <summary>
     /// 稀客使用当前唯一主方案的精确配方，而非最初等待厨具时保存的候选。保温箱成品不再次扣料；
     /// 黑暗料理的成品 ID 不是基础配方 ID，实际开锅必须用其明确生产基底检查材料。
@@ -64,16 +78,27 @@ public sealed partial class AutomationCoordinator
         var extraIngredients = target?["extraIngredientIds"] as JsonArray;
         if (ingredients.Count + (extraIngredients?.Count ?? 0) > 5)
             return "料理基础材料与加料总数超过游戏上限，等待有效目标后再开锅。";
-        foreach (var node in ingredients.Concat((IEnumerable<JsonNode?>?)extraIngredients ?? Enumerable.Empty<JsonNode?>()))
+        var runtime = _input.Snapshot["recommendationState"] as JsonObject;
+        var rules = runtime?["nightCookingRules"] as JsonObject;
+        var free = J.Bool(rules?["freeCook"]);
+        var multiplier = 1;
+        if (rules != null && (J.Str(rules["status"]) != "ready" ||
+            !TryIngredientInteger(rules["ingredientCostMultiplier"], 1, out multiplier)))
+            return "等待游戏确认制作限制和食材消耗。";
+        var importBase = free && J.Numbers(rules?["menuRecipeIds"]).Contains(J.Num(recipes[0]["recipeId"]));
+        var slots = (importBase ? Enumerable.Empty<JsonNode?>() : ingredients)
+            .Concat((IEnumerable<JsonNode?>?)extraIngredients ?? Enumerable.Empty<JsonNode?>());
+        foreach (var node in slots)
         {
             if (!TryIngredientInteger(node, 0, out var id))
                 return "料理材料身份无效，等待完整目录与有效目标后再开锅。";
             required.TryGetValue(id, out var count);
-            required[id] = count + 1;
+            // 普通消耗按槽位乘倍率。确定免耗仍需能选中材料；已导入菜单基础料无需背包中有货。
+            if (!free && count > int.MaxValue - multiplier) return "材料消耗数量超出游戏范围，等待刷新。";
+            required[id] = free ? 1 : count + multiplier;
         }
         // 真实空配方无需库存；缺失数组与真实空数组严格分开，不能把未知当作免费料理。
         if (required.Count == 0) return "";
-        var runtime = _input.Snapshot["recommendationState"] as JsonObject;
         foreach (var (id, count) in required)
         {
             if (!TryIngredientQuantity(runtime, id, out var quantity))

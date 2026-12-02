@@ -76,6 +76,7 @@ const gameFocusContentPreferences = <String, String>{
   'showStock': 'serviceFocusShowStock',
   'showExtras': 'serviceFocusShowExtras',
   'showCooker': 'serviceFocusShowCooker',
+  'showCookTime': 'serviceFocusShowCookTime',
   'showBeverage': 'serviceFocusShowBeverage',
 };
 
@@ -87,6 +88,13 @@ DataMap gameFocusContentFromPreferences(DataMap preferences) => {
   for (final key in serviceGroupLevels)
     key: serviceGroupLimit(preferences, key, PlanDisplayScope.focus),
 };
+
+/// 滚动升级期间仅向已确认的 v5 宿主发送其支持的字段。本地仍保存耗时偏好，
+/// 下次连接带该字段的宿主时即可同步，不会因一个新字段阻断其他显示设置。
+DataMap gameFocusContentForHost(DataMap desired, DataMap reported) =>
+    reported.containsKey('showCookTime')
+    ? desired
+    : ({...desired}..remove('showCookTime'));
 
 /// 主题发送实际亮暗值，不能将“跟随系统”交给游戏猜测；数据读取不写入用户偏好。
 String gameFocusTheme(DataMap preferences, Brightness brightness) =>
@@ -112,7 +120,11 @@ bool gameFocusOverlayReadable(DataMap state) {
       (state['revision']! as int) > 0 &&
       settings['enabled'] is bool &&
       {'light', 'dark'}.contains(settings['theme']) &&
-      gameFocusContentPreferences.keys.every((key) => content[key] is bool) &&
+      gameFocusContentPreferences.keys.every(
+        (key) =>
+            content[key] is bool ||
+            key == 'showCookTime' && !content.containsKey(key),
+      ) &&
       serviceGroupLevels.every((key) {
         final value = content[key];
         return value is int && value >= 1 && value <= 8;
@@ -313,7 +325,15 @@ abstract class WorkbenchModel extends ChangeNotifier {
   DataMap get runtime => object(snapshot['recommendationState']);
   DataMap get night => object(snapshot['nightBusiness']);
   DataMap get automation => object(business['automation']);
+
+  /// 诊断列表可以短时展示同单上次回执，业务操作和人工确认仍使用 [automation]。
+  List<DataMap> serviceDiagnostics({required bool rare}) =>
+      records(automation[rare ? 'rareDiagnostics' : 'normalDiagnostics']);
   DataMap get recommendations => object(business['recommendations']);
+
+  /// 订单分配色是只读身份事实，真实会话可在制作规则刷新期间独立保留。
+  List<DataMap> get orderColors =>
+      records(object(business['gameUiTargets'])['orderColors']);
 
   /// 页面只读订单投影；生产由会话补充严格 sourceContext 核验，预览用同一纯值算法。
   DataMap get serviceOrders => !connected
@@ -322,6 +342,7 @@ abstract class WorkbenchModel extends ChangeNotifier {
           snapshot,
           recommendations,
           contextMatches: true,
+          calculationFailed: business['error'] != null,
           current: business['isCurrent'] == true,
         );
   List<DataMap> catalogItems(String key) => records(catalog[key]);
@@ -370,30 +391,46 @@ abstract class WorkbenchModel extends ChangeNotifier {
   });
   Future<void> updateProfile(DataMap changes);
 
-  /// 默认实现供内存预览与测试使用；生产实现应在保存队列执行时读取最新配置，
-  /// 再按目标 key 合并叶字段，避免连续调整不同评分项时相互覆盖。
-  Future<void> updateSortObjective(String key, DataMap changes) {
-    final sort = object(profile['recommendationSortProfile']);
-    if (sort['preset'] != 'custom') {
-      throw StateError('请先切换为自定义评分模式。');
+  /// 经营效果在所有评分模式下均可调整；普通目标仅能在自定义模式编辑。
+  /// 两个入口共用这次合并，只修改指定目标的叶字段，并校验目标身份、保留列表顺序。
+  /// 生产模型将在共享配置请求出队时传入当时的排序配置，避免旧表单覆盖先前的更改。
+  @protected
+  DataMap mergeSortObjective(DataMap sort, String key, DataMap changes) {
+    if (sort['preset'] != 'custom' &&
+        !CompanionProfile.effectObjectiveKeys.contains(key)) {
+      throw StateError('评分模式已经变化，请先切换为自定义再调整参数。');
     }
-    return updateProfile({
-      'recommendationSortProfile': {
-        ...sort,
-        'objectives': [
-          for (final objective in records(sort['objectives']))
-            objective['key'] == key ? {...objective, ...changes} : objective,
-        ],
-      },
-    });
+    final objectives = records(sort['objectives']);
+    if (objectives.where((item) => item['key'] == key).length != 1 ||
+        changes.keys.any(
+          (field) => !{'weight', 'enabled', 'direction'}.contains(field),
+        )) {
+      throw ArgumentError('评分目标或字段无效，请刷新设置后重试。');
+    }
+    return {
+      ...sort,
+      'objectives': [
+        for (final item in objectives)
+          item['key'] == key ? {...item, ...changes} : item,
+      ],
+    };
   }
 
-  /// 模式本身随共享配置保存。自定义保留当前全部参数；固定预设则完整替换，
-  /// 内存夹具和预览也沿用相同语义，生产实现进一步在串行保存队列内读取最新值。
+  Future<void> updateSortObjective(String key, DataMap changes) =>
+      updateProfile({
+        'recommendationSortProfile': mergeSortObjective(
+          object(profile['recommendationSortProfile']),
+          key,
+          changes,
+        ),
+      });
+
+  /// 模式本身随共享配置保存。固定预设只替换常规目标，两项经营效果始终沿用当前值。
   Future<void> updateSortMode(String mode) => updateProfile({
-    'recommendationSortProfile': mode == 'custom'
-        ? {...object(profile['recommendationSortProfile']), 'preset': 'custom'}
-        : CompanionProfile.sortPreset(mode),
+    'recommendationSortProfile': CompanionProfile.selectSortMode(
+      object(profile['recommendationSortProfile']),
+      mode,
+    ),
   });
 
   Future<void> updateLocal(DataMap changes);

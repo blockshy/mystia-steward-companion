@@ -14,6 +14,7 @@ internal static class RuntimeCookerDisplayChecks
         var reads = 0;
         var cooker = new GameData.Core.Collections.Cooker(901)
         {
+            cookerAsset = new { Class = "SuspiciousSeries", cookTimeMultiplier = 1.1f, additiveNextOrderProb = .3f },
             ReadText = () => { reads++; return new("<b>合成特殊煮锅</b>", "<color=#fff>烹饪时间缩短20%</color><br>这是游戏处理后的效果"); },
         };
         var budget = 2;
@@ -103,16 +104,19 @@ internal static class RuntimeCookerDisplayChecks
         Equal("cooking", item.UnavailableReason, "快照必须交付具体原因");
         var dto = RecommendationStateSnapshot.From(snapshot).PlacedCookers.Single();
         Equal(item.CookerId, dto.CookerId, "DTO必须保留实例身份");
+        Equal(new NativeCookerEffect("SuspiciousSeries", 1.1f, .3f), dto.NativeEffect,
+            "实物正忙仍须把资产效果提供给推荐并只从预约中排除");
         Equal(item.DisplayName, dto.DisplayName, "DTO必须保留实际实例名");
         Equal(item.Effect, dto.Effect, "DTO必须保留真实效果");
         Equal(item.MetadataStatus, dto.MetadataStatus, "DTO必须保留读取状态");
         Equal(item.UnavailableReason, dto.UnavailableReason, "DTO必须保留不可用原因");
         var before = RuntimeCookerSnapshotContentSignature.Append(17, snapshot);
-        foreach (var changed in new[] { "id", "name", "effect", "metadata", "reason" })
+        foreach (var changed in new[] { "id", "name", "effect", "metadata", "reason", "native" })
         {
             snapshot.PlacedCookers.Clear();
             snapshot.PlacedCookers.Add(new PlacedCookerInfo {
                 CookerId = changed == "id" ? item.CookerId + 1 : item.CookerId,
+                NativeEffect = changed == "native" ? item.NativeEffect! with { BaseReorderBonus = .4f } : item.NativeEffect,
                 Name = item.Name, DisplayName = item.DisplayName + (changed == "name" ? "变化" : ""),
                 Effect = item.Effect + (changed == "effect" ? "变化" : ""),
                 MetadataStatus = changed == "metadata" ? "unavailable" : item.MetadataStatus,
@@ -149,6 +153,9 @@ namespace GameData.Core.Collections
 {
     public sealed class Cooker : NonTradableObjectBase
     {
+        // 保留原生枚举的完整声明身份，避免宽松的数字转换掩盖读错字典的问题。
+        public enum CookerType { Empty, Pot, Grill, Fryer, Steamer, CuttingBoard }
+        public object? cookerAsset { get; init; }
         public Cooker(int id) : base(id) { }
     }
 }

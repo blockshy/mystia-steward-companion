@@ -172,7 +172,9 @@ void main() {
     await tester.tap(error);
     await tester.pumpAndSettle();
     expect(find.textContaining('合成显示偏好保存失败'), findsWidgets);
-    await tester.tap(find.text('关闭'));
+    // 旧错误详情的操作行已移除，点面板外的页头位置关闭，仍可继续恢复外框。
+    expect(find.text('关闭'), findsNothing);
+    await tester.tapAt(tester.getCenter(error));
     await tester.pumpAndSettle();
     model.failSave = false;
     await tester.tap(uiSwitch());

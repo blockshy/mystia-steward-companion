@@ -22,6 +22,9 @@
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerReservation.cs" Link="RuntimeCookerReservation.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerSnapshotService.cs" Link="RuntimeCookerSnapshotService.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerDisplayReader.cs" Link="RuntimeCookerDisplayReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerNativeEffectReader.cs" Link="RuntimeCookerNativeEffectReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeConcreteCollectionReader.cs" Link="RuntimeConcreteCollectionReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimePrepMenuCookerState.cs" Link="RuntimePrepMenuCookerState.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeCookerStartAvailabilityService.cs" Link="RuntimeCookerStartAvailabilityService.cs" />
   </ItemGroup>
 </Project>

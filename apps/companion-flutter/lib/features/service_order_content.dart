@@ -20,12 +20,16 @@ class OrderHeading extends StatelessWidget {
     this.statuses = const [],
     this.statusDescription = '',
     this.leading,
+    this.budget,
     super.key,
   });
   final String title;
   final List<Widget> statuses;
   final String statusDescription;
   final Widget? leading;
+
+  /// 当前客组的实读余额，与标题共用一行并为长名称和金额分别保留宽度。
+  final String? budget;
 
   @override
   Widget build(BuildContext context) => StewardBaselineRow(
@@ -39,14 +43,47 @@ class OrderHeading extends StatelessWidget {
         const SizedBox(width: 6),
       ],
       Expanded(
-        child: FTooltip(
-          tipBuilder: (_, _) => Text(title),
-          child: Text(
-            title,
-            style: StewardText.value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+        child: LayoutBuilder(
+          builder: (context, space) {
+            // 先给桌号和省略号留出宽度，余下空间足够时显示完整金额；大字号窄窗仍可查看整行提示。
+            final gap = space.maxWidth.clamp(0.0, 4.0).toDouble();
+            final budgetWidth =
+                (space.maxWidth -
+                        gap -
+                        MediaQuery.textScalerOf(context)
+                            .scale(54)
+                            .clamp(0.0, space.maxWidth * .5))
+                    .clamp(0.0, space.maxWidth);
+            return FTooltip(
+              tipBuilder: (_, _) => Text([title, ?budget].join(' · ')),
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      title,
+                      style: StewardText.value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (budget != null) ...[
+                    SizedBox(width: gap),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: budgetWidth.toDouble(),
+                      ),
+                      child: Text(
+                        budget!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: StewardText.caption,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          },
         ),
       ),
       if (statuses.isNotEmpty) ...[
@@ -118,6 +155,7 @@ class ServiceOrderHeading extends StatelessWidget {
   Widget build(BuildContext context) {
     final order = object(item['order']);
     final desk = order['deskCode'];
+    final fund = order['fund'];
     final deskText = desk is int && desk >= 0 ? '${desk + 1}' : label(desk);
     final guestImage = serviceGuestImage(order, rare: rare);
     final progress = orderProgressTags(order).cast<OrderTag>();
@@ -133,6 +171,8 @@ class ServiceOrderHeading extends StatelessWidget {
             constraints.maxWidth < MediaQuery.textScalerOf(context).scale(420);
         return OrderHeading(
           title ?? '$deskText 桌 · ${label(order['guestName'])}',
+          // GetFund 是本桌此刻的余额，免费单也能有余额；不从原始携带额或菜酒合价反推。
+          budget: fund is int && fund >= 0 ? '预算 $fund' : '预算未知',
           // 头像身份与订单通道独立：复制稀客也可能提交普通订单。
           // 精确类型或目录身份缺失时保留通用图标，不按订单类型猜测客群图片。
           leading: EntityImage(
@@ -252,6 +292,27 @@ OrderTag? _orderHeadingProgress(DataMap order) {
   return null;
 }
 
+/// 明确的空方案和阻断事实共同确认不可开锅。旧协议没有这些字段，继续走旧版单项显示。
+bool serviceNormalBlocked(DataMap item) =>
+    item['displayPlans'] is List &&
+    (item['displayPlans'] as List).isEmpty &&
+    (values(item['blockedMessages']).isNotEmpty ||
+        label(item['selectionMessage'], '').trim().isNotEmpty);
+
+/// 原点单保留在卡头，正文只显示宿主给出的具体阻断事实，不将原菜酒包装成执行目标。
+class ServiceBlockedOrder extends StatelessWidget {
+  const ServiceBlockedOrder(this.item, {super.key});
+  final DataMap item;
+
+  @override
+  Widget build(BuildContext context) {
+    final reasons = values(item['blockedMessages']);
+    return MenuInfoGroup('暂不可制作', [
+      Text(reasons.isEmpty ? label(item['selectionMessage']) : words(reasons)),
+    ]);
+  }
+}
+
 /// 订单卡片只格式化服务端已选定的结果。这里的库存查找仅补充展示数量，
 /// 不重新选料理、不拼接酒水候选，也不计算满足点单、预算或特殊经营规则。
 class ServiceOrderSummary extends StatelessWidget {
@@ -304,8 +365,7 @@ class ServiceOrderSummary extends StatelessWidget {
         // 常态 current/pending 信封变化仍只更新页头；这里仅依据逐单精确联结的待加载状态。
         ServicePlanRegion(
           key: ValueKey('summary-plan-${item['presentationKey']}'),
-          pending: item['presentationPending'] == true,
-          placeholder: ServicePlanPlaceholder(budget: rare),
+          item: item,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -313,6 +373,8 @@ class ServiceOrderSummary extends StatelessWidget {
                 const Text('执行方案', style: StewardText.caption),
               if (item['presentationIssue'] is String)
                 Text(label(item['presentationIssue']))
+              else if (!rare && serviceNormalBlocked(item))
+                ServiceBlockedOrder(item)
               else if (hasServiceGroups(item))
                 ServiceGroupedPlans(
                   model,
@@ -449,7 +511,7 @@ class ServicePlanContent extends StatelessWidget {
   Widget build(BuildContext context) {
     final food = object(plan['food']);
     final beverage = object(plan['beverage']);
-    final foodView = serviceFoodView(model, food);
+    final foodView = serviceFoodView(model, food, plan: plan);
     final beverageView = serviceBeverageView(model, beverage);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

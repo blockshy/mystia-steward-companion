@@ -303,7 +303,7 @@ internal sealed class FrozenFoodCandidateBatch
     // 仅标准食品内部过滤/排序/配对读取这些目录字段。完整目录及条件仍在值图中，
     // 不以白名单改写公开候选。幽幽子评分额外读取positiveTags，不能遗漏该规则依赖。
     private static readonly HashSet<string> RecipeFields = new(StringComparer.Ordinal)
-        { "id", "recipeId", "name", "price", "level", "cooker", "positiveTags", "ingredientIds" };
+        { "id", "recipeId", "name", "price", "level", "cooker", "baseCookTime", "positiveTags", "ingredientIds" };
     private static readonly HashSet<string> IngredientFields = new(StringComparer.Ordinal) { "id" };
     private static readonly HashSet<string> ConditionFields = new(StringComparer.Ordinal) { "status", "severity" };
 

@@ -158,6 +158,31 @@ internal static class UiTargetColorTests
                 }
             }
 
+            // 卡片色条是展示设置。逐类关闭后颜色槽、地图与订单 HUD 的原生标记仍沿用当前配置。
+            settings["rareOrderColorBandEnabled"] = false;
+            settings["normalOrderColorBandEnabled"] = false;
+            host.Import(J.Object(("snapshot", snapshot), ("catalog", catalog), ("profile", settings)), client);
+            await Until(() => J.Bool(host.Status()["isCurrent"]), host);
+            Check(RuntimeUiPinningService.Targets.Count == 2 && RuntimeUiPinningService.Targets.All(
+                target => target.OrderHighlightEnabled && target.CookerHighlightEnabled && target.SeatHighlightEnabled)
+                && J.Arr(host.Status()["gameUiTargets"]?["orderColors"]).Count == 2,
+                "隐藏两类卡片顶部线改变了原生世界标记或卡片底色分配。");
+
+            // schema 15 已允许“变体开、同类置顶关”。从真实配置载入后逐项切换置顶，
+            // 确认宿主仍发布高亮目标，且恢复置顶时不需要重写原先保存的子项。
+            foreach (var pinning in new[] { false, true })
+            {
+                settings["rareGameUiPinningEnabled"] = pinning;
+                settings["normalGameUiPinningEnabled"] = pinning;
+                host.Import(J.Object(("snapshot", snapshot), ("catalog", catalog), ("profile", settings)), client);
+                await Until(() => J.Bool(host.Status()["isCurrent"]), host);
+                var targets = RuntimeUiPinningService.Targets;
+                Check(targets.Count == 2 && targets.All(t => t.ListPinningEnabled == pinning
+                    && t.RecipeVariantEnabled == pinning && t.SeatHighlightEnabled), "两类目标应仅撤回依赖置顶的变体。");
+                var saved = host.Authority.ReadBusinessState(DateTime.UtcNow).ActiveProfile;
+                Check(saved.GetProperty("rareRecipeVariantEnabled").GetBoolean()
+                    && saved.GetProperty("normalRecipeVariantEnabled").GetBoolean(), "置顶变化不能覆盖已保存的子偏好。");
+            }
             // 经真实宿主捕获/发布验证完整性，不仅调用分配器：未知空列表暂停显示，恢复不能改色。
             var stableSnapshot = J.Obj(J.Clone(snapshot));
             var rareRows = J.Arr(stableSnapshot["nightBusiness"]?["orders"]);

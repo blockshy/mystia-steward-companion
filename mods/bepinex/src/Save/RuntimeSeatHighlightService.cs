@@ -308,6 +308,7 @@ internal static class RuntimeSeatHighlightService
         var sourceTriangleIndexCount = pending?.SourceTriangleIndexCount ?? 0;
         selectionClone = pending?.SelectionClone;
         fillSprite = pending?.Sprite; fillTexture = pending?.Texture;
+        var stage = "读取桌位管理器";
         try
         {
             var tileManagerType = RuntimeReflectionUtility.FindType(TileManagerTypeName);
@@ -363,6 +364,25 @@ internal static class RuntimeSeatHighlightService
                 return false;
             }
 
+            // GetCustomerDesk 内部直接解引用 allGuestTables；GetCellCenterWorld 直接解引用
+            // interactable。读档拆场时管理器 wrapper 可以仍然有效，但这两个依赖已先释放。
+            // 每次跨帧恢复都先读取当前依赖；遇到这一过渡状态仍由 finally 回收上一帧的资源。
+            stage = "核对桌位集合和交互地图";
+            var tableMap = FindDeclaredInstanceProperty(tileManagerType, "allGuestTables")?.GetValue(tileManager);
+            var interactableProperty = FindDeclaredInstanceProperty(tileManagerType, "interactable");
+            if (interactableProperty?.PropertyType.FullName != TilemapTypeName)
+            {
+                failure = "TileManager.interactable does not match UnityEngine.Tilemaps.Tilemap";
+                return false;
+            }
+            var interactable = interactableProperty.GetValue(tileManager);
+            if (tableMap == null || interactable == null || !IsLiveUnityObject(interactable))
+            {
+                failure = "桌位集合或交互地图尚未就绪，等待本场桌位";
+                return false;
+            }
+
+            stage = "读取桌位及坐标";
             object?[] deskArguments = { target.DeskCode, default(Vector3Int) };
             var tile = getCustomerDesk.Invoke(tileManager, deskArguments);
             if (tile == null
@@ -402,19 +422,6 @@ internal static class RuntimeSeatHighlightService
                 return false;
             }
 
-            var interactableProperty = FindDeclaredInstanceProperty(tileManagerType, "interactable");
-            if (interactableProperty?.PropertyType.FullName != TilemapTypeName)
-            {
-                failure = "TileManager.interactable does not match UnityEngine.Tilemaps.Tilemap";
-                return false;
-            }
-            var interactable = interactableProperty.GetValue(tileManager);
-            if (interactable == null || !IsLiveUnityObject(interactable))
-            {
-                failure = "TileManager.interactable is unavailable";
-                return false;
-            }
-
             var getTransformMatrix = FindDeclaredInstanceMethod(
                 interactableProperty.PropertyType,
                 "GetTransformMatrix",
@@ -433,6 +440,7 @@ internal static class RuntimeSeatHighlightService
                 return false;
             }
 
+            stage = "读取桌位高亮模板";
             var onSelectionProperty = FindDeclaredInstanceProperty(tileManagerType, "onSelection");
             if (onSelectionProperty?.PropertyType.FullName != UiElementClusterTypeName)
             {
@@ -506,6 +514,7 @@ internal static class RuntimeSeatHighlightService
                 fillTexture = null;
                 return true;
             }
+            stage = "创建高亮克隆";
             if (selectionClone == null)
             {
                 using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.clone"))
@@ -532,17 +541,20 @@ internal static class RuntimeSeatHighlightService
             {
                 if (fillTexture == null)
                 {
+                    stage = "创建填色纹理";
                     if (!TryCreateOwnedWhiteTexture(out fillTexture, out failure)) return false;
                     return KeepPending();
                 }
                 if (fillSprite == null)
                 {
+                    stage = "创建填色精灵";
                     using (RuntimePerformanceDiagnostics.MeasureStage("ui.seat.prepareSprite"))
                         if (!TryCreateOwnedWhiteSprite(tileSprite, fillTexture, out fillSprite, out fillTexture,
                             out sourceVertexCount, out sourceTriangleIndexCount, out failure)) return false;
                     return KeepPending();
                 }
             }
+            stage = "绑定桌位渲染器";
             using var bindTiming = RuntimePerformanceDiagnostics.MeasureStage("ui.seat.bind");
             return TryBindOwnedSeatFillLocked(targetSet, target, onSelectionProperty.PropertyType,
                 getSelectionRenderersDefinition, tileSprite, desiredRootPosition, ref selectionClone,
@@ -550,12 +562,12 @@ internal static class RuntimeSeatHighlightService
         }
         catch (TargetInvocationException ex)
         {
-            failure = ex.InnerException?.GetBaseException().Message ?? ex.GetBaseException().Message;
+            failure = $"{stage}：{(ex.InnerException ?? ex).GetBaseException().Message}";
             return false;
         }
         catch (Exception ex)
         {
-            failure = ex.GetBaseException().Message;
+            failure = $"{stage}：{ex.GetBaseException().Message}";
             return false;
         }
         finally
@@ -812,7 +824,11 @@ internal static class RuntimeSeatHighlightService
             {
                 var latestTargetSet = Volatile.Read(ref _desiredTargetSet);
                 var latestClaims = BuildSeatClaims(latestTargetSet);
-                if (latestTargetSet.Generation != targetSet.Generation
+                // 原生对象创建期间可同步触发生命周期回调。即使后台新目标还未送达，
+                // 也不能把已经结束的经营代次重新插回 ActiveVisuals。
+                var lifecycle = RuntimeNightBusinessLifecycle.Snapshot;
+                if (!lifecycle.IsActive || lifecycle.Generation != target.SessionGeneration
+                    || latestTargetSet.Generation != targetSet.Generation
                     || !latestClaims.TryGetValue(target.DeskCode, out var latestTarget)
                     || latestTarget.Claims != target.Claims)
                 {

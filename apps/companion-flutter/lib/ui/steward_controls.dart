@@ -142,33 +142,36 @@ class _ControlButtonStyle implements FButtonStyleDelta {
 /// InputDecorator 的 tight 约束只固定外壳，不会强迫内部填充容器同高；因此必须
 /// 按真实行高分配上下留白，使实际边框恰好填满共同高度。不能清零垂直 padding，
 /// 否则会得到“36px外壳内只画18px输入框”的假对齐。外置说明不参与此计算。
-FTextFieldStyleDelta stewardFieldStyle(BuildContext context) =>
-    FTextFieldStyleDelta.delta(
-      constraints: BoxConstraints.tightFor(
-        height: stewardControlHeight(context),
+FTextFieldStyleDelta stewardFieldStyle(
+  BuildContext context, {
+  bool compact = false,
+}) => FTextFieldStyleDelta.delta(
+  constraints: BoxConstraints.tightFor(height: stewardControlHeight(context)),
+  contentPadding: .value(
+    EdgeInsets.symmetric(
+      horizontal: compact ? 6 : (_touch(context) ? 12 : 10),
+      vertical: math.max(
+        0,
+        (stewardControlHeight(context) -
+                _controlLineHeight(context, input: true)) /
+            2,
       ),
-      contentPadding: .value(
-        EdgeInsets.symmetric(
-          horizontal: _touch(context) ? 12 : 10,
-          vertical: math.max(
-            0,
-            (stewardControlHeight(context) -
-                    _controlLineHeight(context, input: true)) /
-                2,
-          ),
-        ),
-      ),
-    );
+    ),
+  ),
+);
 
 /// Forui 选择器及其搜索弹层各自持有独立字段样式，必须一起接入同一高度规则。
 /// 映射当前主题而非重新生成颜色，保证 Windows 背景/内容透明度分层继续有效。
-FSelectStyle stewardSelectStyle(BuildContext context) {
+FSelectStyle stewardSelectStyle(BuildContext context, {bool compact = false}) {
   final original = context.theme.selectStyle;
-  final field = stewardFieldStyle(context);
-  FTextFieldSizeStyles fields(FTextFieldSizeStyles values) =>
-      FTextFieldSizeStyles(_map(values, field.call));
+  FTextFieldSizeStyles fields(
+    FTextFieldSizeStyles values, {
+    bool narrow = false,
+  }) => FTextFieldSizeStyles(
+    _map(values, stewardFieldStyle(context, compact: narrow).call),
+  );
   return original.copyWith(
-    fieldStyles: fields(original.fieldStyles),
+    fieldStyles: fields(original.fieldStyles, narrow: compact),
     searchStyle: original.searchStyle.copyWith(
       fieldStyles: fields(original.searchStyle.fieldStyles),
     ),

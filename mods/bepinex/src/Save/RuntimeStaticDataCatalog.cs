@@ -363,7 +363,9 @@ internal sealed class RuntimeStaticDataCatalog
                     recipeId,
                     ReadRequiredIntMember(runtime, "foodID"),
                     ReadRequiredIntArrayMember(runtime, "ingredients").ToArray(),
-                    NormalizeCooker(ReadRequiredMember(runtime, "cookerType").ToString() ?? "")));
+                    NormalizeCooker(ReadRequiredMember(runtime, "cookerType").ToString() ?? ""),
+                    RuntimeReflectionUtility.GetMemberValue(runtime, "BaseCookTime") is float seconds
+                        && float.IsFinite(seconds) && seconds > 0 ? seconds : null));
             }
             catch (Exception ex)
             {
@@ -421,6 +423,7 @@ internal sealed class RuntimeStaticDataCatalog
                 PositiveTags = food.PositiveTags,
                 NegativeTags = food.NegativeTags,
                 Cooker = descriptor.Cooker,
+                BaseCookTime = descriptor.BaseCookTime,
                 Level = food.Level,
                 Price = food.Price,
             });

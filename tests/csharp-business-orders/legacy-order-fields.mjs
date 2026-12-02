@@ -5,6 +5,20 @@ import assert from 'node:assert/strict';
 export function legacyOrderFields(result) {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
   const value = structuredClone(result);
+  // 冻结版在普客受阻时只传 selectionMessage。先验证当前契约仍是同一条原因、
+  // 原点单没有被包装成方案，再逐字段与旧结果对照；稀客独立的阻断列表不作转换。
+  for (const detail of [...value.normalOrderDetailPlans ?? [], ...(value.originalFood ? [value] : [])]) {
+    if (typeof detail.selectionMessage !== 'string' || !detail.selectionMessage || !Object.hasOwn(detail, 'blockedMessages')) continue;
+    assert.deepEqual(detail.blockedMessages, [detail.selectionMessage]);
+    assert.deepEqual(detail.displayPlans, []);
+    assert.equal(detail.hasExecutionOverride, false);
+    delete detail.blockedMessages;
+    delete detail.displayPlans;
+    if (Object.hasOwn(detail, 'blockReason')) {
+      assert.ok(typeof detail.blockReason === 'string' && detail.blockReason.length > 0);
+      delete detail.blockReason;
+    }
+  }
   const rows = [...value.recommendations ?? [], ...value.normalOrderDetailPlans ?? []];
   if (Object.hasOwn(value, 'displayGroups')) rows.push(value);
   for (const row of rows) {

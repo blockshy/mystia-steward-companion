@@ -31,6 +31,10 @@ public static partial class RecommendationEngine
         internal readonly bool IsFood;
         internal readonly int Index;
         internal readonly NativeEvaluationResult Native;
+        internal readonly NightCookerEvaluation? NightCookers;
+        internal readonly int TunePreference;
+        internal readonly bool MediumAlcohol;
+        internal readonly int BeverageFloor;
         // 仅启用强制目标窄例外时，负分料理才保存有效厌恶标签；普通/其它模式不额外建集合。
         // 在候选层计算一次，避免配对组/最终轻量筛选为每个组合重复解析顾客偏好。
         internal readonly string[] NativeNegativeTags;
@@ -39,7 +43,7 @@ public static partial class RecommendationEngine
         internal readonly bool MeetsRequired, HardFailure, HasWarning, CustomPinned, Mission;
 
         internal PairCandidate(JsonObject source, bool food, int index, JsonObject demand, JsonObject sort,
-            Func<JsonObject, JsonObject>? materialize = null, bool captureFoodNegatives = false)
+            Func<JsonObject, JsonObject>? materialize = null, bool captureFoodNegatives = false, JsonObject? nightContext = null)
         {
             Source = source; IsFood = food; Index = index; _materialize = materialize;
             var item = Obj(source[food ? "recipe" : "beverage"]);
@@ -55,6 +59,13 @@ public static partial class RecommendationEngine
             HasWarning = conditions.Any(c => Str(c["status"]) == "warn");
             Warnings = conditions.Count(c => Str(c["status"]) is "warn" or "fail");
             Native = NativeEvaluation.EvaluateCandidatePair(food ? source : null, food ? null : source, demand);
+            if (nightContext != null)
+            {
+                if (food) NightCookers = new(nightContext, source, rare: true);
+                TunePreference = NightCookerEvaluation.PreferenceScore(source, Obj(demand["customer"]), food);
+                if (!food) BeverageFloor = NightCookerEvaluation.MatchedFloor(nightContext["nightDrinkFloors"], Strings(source["activeTags"]));
+                MediumAlcohol = !food && Strings(source["activeTags"]).Contains(Str(nightContext["nightAlcoholTag"]));
+            }
             NativeNegativeTags = captureFoodNegatives && food && Native.NegativeCount > 0
                 ? NativeEvaluation.MatchedNegativeTags(source, demand, true) : System.Array.Empty<string>();
             CustomPinned = food && Bool(source["customRecipePinned"]);
@@ -82,10 +93,15 @@ public static partial class RecommendationEngine
         internal readonly string Bucket;
         internal readonly int WarningCount, Pin, Special;
         internal readonly NativeEvaluationResult Evaluation;
+        internal readonly NightPrediction? Night;
         internal readonly bool Mission;
         internal readonly PairSearchWork Work;
         internal readonly JsonObject? Existing;
         internal double Score;
+        // 已生成方案经公共排序入口重排时，继续使用同一组实际可达评价厨具的时间。
+        internal double? CookTime => Night?.CookTime ?? NullableNumber(Existing?["estimatedBaseCookSeconds"]);
+        internal double ReorderMetric => (Night?.ReorderContribution ?? NullableNumber(Existing?["reorderChanceContribution"]) ?? 0)
+            - (Night?.ReorderExitPenalty ?? Num(Existing?["reorderExitPenalty"]));
         internal double SpecialScore;
         internal bool SpecialKnown = true;
         internal bool IsBlocked => Bucket == "blocked";
@@ -100,13 +116,20 @@ public static partial class RecommendationEngine
             var remaining = NullableNonNegativeInt(budget?["remainingBudget"]);
             var budgetFailure = budget != null && policy != "ignore"
                 && (!Bool(budget["willPayMoney"], true) || remaining != null && EstimatedPrice > remaining);
-            var hard = food.HardFailure || beverage.HardFailure || budgetFailure && policy == "block";
+            var hard = food.HardFailure || beverage.HardFailure || budgetFailure && policy == "block"
+                || food.NightCookers is { HasModels: false };
             var warning = food.HasWarning || beverage.HasWarning || budgetFailure && policy != "block";
             Bucket = existing != null ? Str(existing["bucket"]) : hard ? "blocked"
                 : food.MeetsRequired && beverage.MeetsRequired ? warning ? "tradeoff" : "complete" : "preference";
             WarningCount = existing != null ? Arr(existing["warnings"]).Count
                 : food.Warnings + beverage.Warnings + (budgetFailure ? 1 : 0);
             Evaluation = NativeEvaluation.Combine(food.Native, beverage.Native);
+            if (food.NightCookers != null)
+            {
+                Night = food.NightCookers.Predict(Evaluation.EvaluationScore,
+                    Math.Clamp(food.TunePreference + beverage.TunePreference, 0, 4), beverage.MediumAlcohol, rare: true, beverage.BeverageFloor, beverage.Id);
+                if (Bool(context["nightStandardEvaluation"])) Evaluation = Evaluation with { EvaluationScore = Night.Value.Score };
+            }
             Mission = !IsBlocked && food.Mission && !food.HardFailure && !beverage.HardFailure && beverage.MeetsRequired
                 && (existing == null || !HasHardFailures(Arr(existing["conditionResults"])));
             Special = food.Special + beverage.Special;
@@ -123,7 +146,16 @@ public static partial class RecommendationEngine
         {
             using var measurement = RecommendationDiagnostics.Measure(RecommendationDiagnosticStage.PlanProjection);
             Work.Materialized++;
-            return Existing == null ? RarePlan(Demand, FoodValue.MaterializeSource(), Beverage, Context, ownedFood: true) : Obj(Clone(Existing));
+            var plan = Existing == null ? RarePlan(Demand, FoodValue.MaterializeSource(), Beverage, Context, ownedFood: true) : Obj(Clone(Existing));
+            if (Night is { } night)
+            {
+                plan["bucket"] = Bucket;
+                night.Write(plan, Context, Bool(Context["nightStandardEvaluation"]));
+                if (!FoodValue.NightCookers!.HasModels)
+                    Arr(plan["conditionResults"]).Add(Condition("food.night-cooker", "food", "fail", "hard", "厨具", NightCookingRules.NoCooker));
+                else if (night.Reason.Length > 0) Arr(plan["reasons"]).Add(night.Reason);
+            }
+            return plan;
         }
 
         internal double Objective(int index) => index switch
@@ -133,7 +165,7 @@ public static partial class RecommendationEngine
             5 => FoodValue.BaseCost + FoodValue.ExtraCost,
             // 沿用原先逐项相减、最后加酒水的浮点求值顺序，不能改成售价减总成本。
             6 => FoodValue.Price - FoodValue.BaseCost - FoodValue.ExtraCost + BeverageValue.Price,
-            7 => BeverageValue.Stock, _ => 0,
+            7 => BeverageValue.Stock, 8 => CookTime ?? 0, 9 => ReorderMetric, _ => 0,
         };
     }
 
@@ -143,7 +175,7 @@ public static partial class RecommendationEngine
 
     /// <summary>
     /// 在固定的完整候选矩阵上建立归一化范围，然后按等价组与预算下界排除不可能执行的组合。
-    /// 范围始终包含被剪枝及预算阻断项；不能以过滤后的集合重新归一化，否则用户八项目标的权重会改变。
+    /// 范围始终包含被剪枝及预算阻断项；不能以过滤后的集合重新归一化，否则已经配置的相对权重会改变。
     /// </summary>
     internal static RarePlanSelection SelectRareOrderPlanValues(JsonObject options, JsonObject[] foods, JsonObject[] beverages,
         int limit, JsonObject? rule = null, bool promoteMission = false, Func<RarePlanValue, bool>? allowed = null,
@@ -157,11 +189,13 @@ public static partial class RecommendationEngine
             return new(System.Array.Empty<RarePlanValue>(), 0, unavailable);
         }
         var captureFoodNegatives = rule != null && WackyEvaluation.ForcedFoodNegativeTag(rule).Length > 0;
-        var fs = foods.Select((f, i) => new PairCandidate(f, true, i, demand, sort, materializeFood, captureFoodNegatives)).ToArray();
-        var bs = beverages.Select((b, i) => new PairCandidate(b, false, i, demand, sort)).ToArray();
+        var night = context["nightCookerModels"] == null ? null : context;
+        var fs = foods.Select((f, i) => new PairCandidate(f, true, i, demand, sort, materializeFood, captureFoodNegatives, night)).ToArray();
+        var bs = beverages.Select((b, i) => new PairCandidate(b, false, i, demand, sort, nightContext: night)).ToArray();
         var work = new PairSearchWork { Total = (long)fs.Length * bs.Length };
         if (fs.Length == 0 || bs.Length == 0) return new(System.Array.Empty<RarePlanValue>(), 0, work);
         var ranges = PairObjectiveRanges(fs, bs);
+        foreach (var food in fs) food.NightCookers?.Rank(ranges[8]);
         var scoring = new PairScoring(options["sortProfile"] as JsonObject, sort, ranges, rule, planning);
         var comparer = Comparer<RarePlanValue>.Create(scoring.Compare);
         // 仅经营订单消费分组结果。通用页面仍沿用原排名入口，避免额外构造展示数据。
@@ -216,7 +250,8 @@ public static partial class RecommendationEngine
             || !stockedDrinks[selected[0].BeverageValue.Index] ? null : display.Build(selected[0],
             pair => pair.Food, pair => Obj(pair.Beverage["beverage"]), pair => pair.FoodValue.MaterializeSource(),
             pair => pair.EstimatedPrice, pair => pair.Bucket,
-            pair => $"料理喜好命中 {pair.FoodValue.Positive} 项，酒水喜好命中 {pair.BeverageValue.Positive} 项。");
+            pair => $"料理喜好命中 {pair.FoodValue.Positive} 项，酒水喜好命中 {pair.BeverageValue.Positive} 项。",
+            (pair, output) => pair.Night?.Write(output, context, Bool(context["nightStandardEvaluation"])), pair => pair.Night);
         return new(selected, count, work, displayGroups);
     }
 
@@ -236,12 +271,16 @@ public static partial class RecommendationEngine
 
     private static (double Min, double Max)[] PairObjectiveRanges(PairCandidate[] foods, PairCandidate[] drinks)
     {
-        var ranges = new (double Min, double Max)[8];
+        var ranges = new (double Min, double Max)[ObjectiveKeys.Length];
         static (double, double) Range(IEnumerable<double> values) { var a = values.ToArray(); return (a.Min(), a.Max()); }
         ranges[0] = Range(foods.Select(f => (double)f.Positive)); ranges[1] = Range(drinks.Select(b => (double)b.Positive));
         ranges[2] = Range(foods.Select(f => (double)f.Negative)); ranges[3] = Range(foods.Select(f => (double)f.ExtraCount));
         ranges[4] = Range(foods.Select(f => f.Pressure)); ranges[5] = Range(foods.Select(f => f.BaseCost + f.ExtraCost));
         ranges[7] = Range(drinks.Select(b => b.Stock));
+        // 雀歌可能只让普通组或夜雀组达到目标评价。无需展开菜酒矩阵，以两组可达时间定界，
+        // 单份组合的实际分数则只读获选组；未知时间或全体相同不给任何一项额外分数。
+        var times = foods.SelectMany(f => f.NightCookers?.ReachableTimes() ?? Enumerable.Empty<double>()).ToArray();
+        if (times.Length > 0) ranges[8] = (times.Min(), times.Max());
         var foodProfits = foods.Select(f => f.Price - f.BaseCost - f.ExtraCost).ToArray();
         if (foodProfits.All(double.IsFinite))
             ranges[6] = (foodProfits.Min() + drinks.Min(b => b.Price), foodProfits.Max() + drinks.Max(b => b.Price));
@@ -290,7 +329,12 @@ public static partial class RecommendationEngine
             for (var i = 0; i < _rules.Length; i++)
             {
                 var rule = _rules[i]; var range = _ranges[i];
-                if (!rule.Enabled || rule.Weight <= 0 || range.Min == range.Max) continue;
+                if (!rule.Enabled || rule.Weight <= 0) continue;
+                // 续单直接比较实际增量。一个百分点至多贡献本项权重的百分之一，
+                // 同时有利于时间和续单的锅必须在同一个型号上实际可实现。
+                if (i == 9) { score += value.ReorderMetric * rule.Weight * (rule.Descending ? 1 : -1); continue; }
+                if (range.Min == range.Max || i == 8 && value.CookTime == null) continue;
+                if (i == 8) { score += CookTimeScore(value.CookTime!.Value, range, rule.Descending, rule.Weight); continue; }
                 var normalized = (value.Objective(i) - range.Min) / (range.Max - range.Min);
                 score += (rule.Descending ? normalized : 1 - normalized) * rule.Weight;
             }
@@ -358,12 +402,17 @@ public static partial class RecommendationEngine
             result = rightCustom.CompareTo(leftCustom); if (result != 0) return result;
             if (leftCustom && rightCustom)
             { result = left.FoodValue.CustomOrder.CompareTo(right.FoodValue.CustomOrder); if (result != 0) return result; }
+            if (Bool(left.Context["nightEvaluationOrder"]) && !left.IsBlocked && !right.IsBlocked)
+            {
+                // 夜雀或评价保底会使未命中点单的套餐实际升档。必须提前比较原生档位，不能先按旧点单桶淘汰它。
+                result = right.Evaluation.EvaluationScore.CompareTo(left.Evaluation.EvaluationScore); if (result != 0) return result;
+            }
             result = BucketRank(right.Bucket).CompareTo(BucketRank(left.Bucket)); if (result != 0) return result;
             result = left.WarningCount.CompareTo(right.WarningCount); if (result != 0) return result;
             result = right.Special.CompareTo(left.Special); if (result != 0) return result;
             if (_koishi)
             { result = right.SpecialScore.CompareTo(left.SpecialScore); if (result != 0) return result; }
-            // 原生评价先确定服务质量；用户八项目标仍在同一档位内排序。超过 ExGood 的
+            // 原生评价先确定服务质量；用户配置的权重在同一档位内排序。超过 ExGood 的
             // 原始喜好不再被误当更高评价，但仍可由用户 foodPreference/beveragePreference 权重表达。
             if (_standardEvaluation)
             { result = right.Evaluation.EvaluationScore.CompareTo(left.Evaluation.EvaluationScore); if (result != 0) return result; }

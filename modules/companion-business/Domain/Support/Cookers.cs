@@ -145,7 +145,9 @@ public static class Cookers
             && cookers.Length + Int(runtime["placedCookerEmptyControllerCount"]) + Int(runtime["placedCookerLockedControllerCount"]) == count;
         var slots = new Dictionary<int, JsonObject>();
         var duplicated = new HashSet<int>();
-        if (complete)
+        var hasRules = runtime.ContainsKey("nightCookingRules");
+        var rules = runtime["nightCookingRules"] as JsonObject;
+        if (complete && (!hasRules || Text(rules?["status"]) == "ready" && Text(rules?["signature"]).Length > 0))
         foreach (var cooker in cookers)
         {
             if (!Bool(cooker["automationAvailable"]) || !Bool(cooker["couldOpen"]) || Bool(cooker["challengeLocked"], true)
@@ -160,6 +162,11 @@ public static class Cookers
                 ["controllerIndex"] = index, ["controllerIdentity"] = Clone(cooker["controllerIdentity"]),
                 ["gridPosition"] = Clone(cooker["gridPosition"]), ["supportedKeys"] = Strings(keys),
             };
+            // 实物 ID 来自主线程数据库对象；旧版快照仍可按原有类型预约。
+            if (hasRules && Integer(cooker["cookerId"], 0))
+                slots[index]["cookerId"] = Clone(cooker["cookerId"]);
+            if (rules?["signature"] is JsonValue signature)
+                slots[index]["nightCookingRuleSignature"] = Clone(signature);
         }
         return new JsonObject
         {
@@ -168,11 +175,25 @@ public static class Cookers
         };
     }
 
-    /// <summary>优先预约能力最少的可用锅，避免单类型任务过早占用多类型资源。</summary>
-    public static JsonObject? FindAvailableAutomationCookerSlot(JsonObject pool, string cookerKey, ISet<int> unavailableControllerIndexes)
-        => Clone(Items(pool["slots"]).OfType<JsonObject>()
-            .Where(slot => StringSet(slot["supportedKeys"]).Contains(cookerKey) && !unavailableControllerIndexes.Contains(Int(slot["controllerIndex"])))
-            .OrderBy(slot => Items(slot["supportedKeys"]).Count()).ThenBy(slot => Int(slot["controllerIndex"])).FirstOrDefault()) as JsonObject;
+    /// <summary>按该菜酒方案的评价资格和偏好次序预约现有空闲实物。同一型号的多个槽位，
+    /// 或没有提供型号偏好的历史请求，才优先使用能力较少的锅，最后以槽号稳定破同分。</summary>
+    public static JsonObject? FindAvailableAutomationCookerSlot(JsonObject pool, string cookerKey,
+        ISet<int> unavailableControllerIndexes, JsonNode? eligibleCookerIds = null)
+    {
+        // 推荐输出的型号均达到本单承诺的评价。空集合表示没有合格型号；
+        // 只有历史输入缺字段才允许沿用按类型预约的规则。
+        var candidates = Items(pool["slots"]).OfType<JsonObject>().Where(slot =>
+            StringSet(slot["supportedKeys"]).Contains(cookerKey) && !unavailableControllerIndexes.Contains(Int(slot["controllerIndex"])));
+        var rank = new Dictionary<int, int>();
+        if (eligibleCookerIds != null)
+        {
+            if (eligibleCookerIds is not JsonArray ids || ids.Any(id => !Integer(id, 0))) return null;
+            foreach (var id in ids) rank.TryAdd(Int(id), rank.Count);
+            candidates = candidates.Where(slot => Integer(slot["cookerId"], 0) && rank.ContainsKey(Int(slot["cookerId"])));
+        }
+        return Clone(candidates.OrderBy(slot => rank.GetValueOrDefault(Int(slot["cookerId"])))
+            .ThenBy(slot => Items(slot["supportedKeys"]).Count()).ThenBy(slot => Int(slot["controllerIndex"])).FirstOrDefault()) as JsonObject;
+    }
 
     /// <summary>只有完整的整数三维坐标可作为物理槽位身份的一部分。</summary>
     private static bool IsGridPosition(JsonNode? node) => node is JsonObject obj && new[] { "x", "y", "z" }.All(key => Integer(obj[key]));

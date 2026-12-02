@@ -10,11 +10,16 @@ public static class PlaceNames
     };
 }
 
+/// <summary>准备面板原生校验指出缺锅的一个菜单配方；保留两种编号，同名菜和不同做法可分别核对。</summary>
+public sealed record PrepMenuMissingCooker(int CookerTypeId, string CookerType, int RecipeId, int FoodId);
+
 /// <summary>料理目录项及其制作配方；Id 表示料理身份，RecipeId 表示配方身份，两者不可假定相同。</summary>
 public sealed class Recipe
 {
     public int Id { get; set; }
     public int RecipeId { get; set; }
+    /// <summary>配方配置自身的制作秒数，不含等级、锅具和当晚事件倍率。未知时不参与速度估算。</summary>
+    public float? BaseCookTime { get; set; }
     public string Name { get; set; } = "";
     public List<string> Ingredients { get; set; } = new();
     /// <summary>
@@ -95,6 +100,19 @@ public sealed class TagPriorityRule
     public List<string> Tags { get; init; } = new();
 }
 
+/// <summary>
+/// 从厨具绑定的原生行为资产复制的只读值。行为来自 IL2CPP 实际类，基础与条件参数来自该对象，
+/// 因此复用同一行为的不同型号可以使用自己的配置。概率增量 0.30 表示增加 30 个百分点。
+/// Unknown 表示此次未核实行为或字段，区别于历史快照完全没有提供此属性。
+/// </summary>
+public sealed record NativeCookerEffect(string Behavior, float BaseTimeMultiplier, float BaseReorderBonus,
+    float ExtraTimeMultiplier = 1, float MeatTimeMultiplier = 1, float ExtraReorderBonus = 0, int MeatTagId = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    float? FullQteFailureProbability = null)
+{
+    public static NativeCookerEffect Unknown { get; } = new("unknown", 1, 0);
+}
+
 /// <summary>同次采集得到的厨具位置、能力与可用性；显示名称用于展示，执行定位使用控制器身份及格位。</summary>
 public sealed class PlacedCookerInfo
 {
@@ -106,6 +124,7 @@ public sealed class PlacedCookerInfo
     public string Name { get; init; } = "";
     // 实例编号与标准厨具类型分开；真实游戏说明只供显示，不能参与能力推断。
     public int? CookerId { get; init; }
+    public NativeCookerEffect? NativeEffect { get; init; }
     public string DisplayName { get; init; } = "";
     public string Effect { get; init; } = "";
     public string MetadataStatus { get; init; } = "";
@@ -188,8 +207,28 @@ public sealed class NightBusinessOrder
     public int? ExtraFundByBuff { get; init; }
     public bool? WillPayMoney { get; init; }
     public int? RemainingOrderCount { get; init; }
+    /// <summary>客组原生免费余单数。下一笔免费单会覆盖概率抽取，本单是否免单另由 IsFreeOrder 表示。</summary>
+    public int? FreeOrderCount { get; init; }
+    /// <summary>该桌是否有会改写续单增量的原生客组回调。仅检查是否存在，读取失败时为未知。</summary>
+    public bool? HasReorderOverride { get; init; }
+    /// <summary>下一笔额外订单的队首是否免费。空队列为 false，无从观察时为 null。</summary>
+    public bool? NextQueuedFreeOrder { get; init; }
+    /// <summary>已落桌成品的原生附加标签是否含 4000；未送达或无法验证时保持未知。</summary>
+    public bool? ServedFoodHasReorderPoison { get; init; }
     public bool HasServedFood { get; init; }
     public bool HasServedBeverage { get; init; }
+    /// <summary>真正落桌的商品编号和游戏评价读取的标签；在空中、未读到及历史协议均省略。黑暗料理编号 -1 有效。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? ServedFoodId { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<int>? ServedFoodTagIds { get; init; }
+    /// <summary>已落桌成品的原生登记厨具型号。-1 专指 GetCooker 明确报告无登记，null 表示未知。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? ServedFoodCookerId { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? ServedBeverageId { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<int>? ServedBeverageTagIds { get; init; }
     /// <summary>
     /// 当前精确订单对应桌位等待条的剩余比例，范围0–1；未确认倒计时/身份、已送齐或读取失败为null。
     /// 这是现场观察值，不是剩余秒数，不参与点单身份、推荐需求或配色分配。
@@ -309,6 +348,16 @@ public sealed class NormalBusinessOrder
     public int? ExtraFundByBuff { get; init; }
     public bool? WillPayMoney { get; init; }
     public int? RemainingOrderCount { get; init; }
+    /// <summary>客组原生免费余单数。下一笔免费单会覆盖概率抽取，本单是否免单另由 IsFreeOrder 表示。</summary>
+    public int? FreeOrderCount { get; init; }
+    /// <summary>该桌是否有会改写续单增量的原生客组回调。仅检查是否存在，读取失败时为未知。</summary>
+    public bool? HasReorderOverride { get; init; }
+    /// <summary>下一笔额外订单的队首是否免费。空队列为 false，无从观察时为 null。</summary>
+    public bool? NextQueuedFreeOrder { get; init; }
+    /// <summary>已落桌成品的原生附加标签是否含 4000；未送达或无法验证时保持未知。</summary>
+    public bool? ServedFoodHasReorderPoison { get; init; }
+    /// <summary>真正落桌的酒水编号。缺失不能代替可解除毒性效果的酒水 24。</summary>
+    public int? ServedBeverageId { get; init; }
     public int FoodId { get; init; }
     public string FoodName { get; init; } = "";
     public int BeverageId { get; init; }
@@ -351,8 +400,110 @@ public sealed class ParsedSaveData
     public bool FamousShopEnabled { get; init; }
 }
 
+/// <summary>
+/// 单条原生厨时登记的值副本，类型 0 表示所有厨具类型，标签 -100 表示所有成品。
+/// Conditional 表示游戏还会检查运行时条件，该委托不能跨线程或用于推荐试算。
+/// </summary>
+public sealed record CookTimeRule(int TagId, int CookerTypeId, float Multiplier, bool Conditional);
+
+/// <summary>成品匹配标签且来源厨具具备指定锅类时的续单增量。条件委托仅标记存在，预览不执行。</summary>
+public sealed record ReorderRule(int TagId, int CookerTypeId, float Bonus, bool Conditional);
+
+/// <summary>原生标准评价阶段中，命中成品标签后生效的确定性最低档。酒水与料理标签编号分属两个目录。</summary>
+public sealed record EvaluationFloorRule(int TagId, bool Beverage, int Minimum);
+
+/// <summary>按成品标签与配方锅类登记的制作限制、费用与耗时事实。实例创建后不再修改。</summary>
+public sealed class NightCookingRules
+{
+    public static NightCookingRules Inactive { get; } = new("inactive");
+    public static NightCookingRules Unavailable { get; } = new("unavailable");
+    public string Status { get; }
+    public IReadOnlyList<int> ActiveTimedBuffIds { get; }
+    public IReadOnlyList<int> LockedRecipeIds { get; }
+    public IReadOnlyList<int> MenuRecipeIds { get; }
+    public IReadOnlyList<int> SealedIngredientIds { get; }
+    public IReadOnlyList<int> SealedIngredientTagIds { get; }
+    public IReadOnlyList<int> ExtraCookTagIds { get; }
+    public bool FreeCook { get; }
+    public int IngredientCostMultiplier { get; }
+    public bool FreeBeverage { get; }
+    public int BeverageCostMultiplier { get; }
+    /// <summary>当前确切登记的倍率，重复登记保留次数；条件委托只记录存在，绝不在观察时执行。</summary>
+    public IReadOnlyList<CookTimeRule> CookTimeModifiers { get; }
+    public bool QuickCook { get; }
+    public bool CookTimingAvailable { get; }
+    /// <summary>原生续单登记与全店倍率在同一次读取中均已取得；缺失不能解释为无效果。</summary>
+    public bool ReorderAvailable { get; }
+    public float? OrderCycleRate { get; }
+    public IReadOnlyList<ReorderRule> ReorderModifiers { get; }
+    /// <summary>空表表示已确认没有登记保底，null 表示这一阶段混有不能按单纯保底解释的操作。</summary>
+    public IReadOnlyList<EvaluationFloorRule>? EvaluationFloors { get; }
+    /// <summary>长度由实际生效规则决定。各段分隔并保留正负号，无哈希碰撞，不含每秒变化的时间。</summary>
+    public string Signature { get; }
+
+    public NightCookingRules(string status, IReadOnlyList<int>? activeTimedBuffIds = null,
+        IReadOnlyList<int>? lockedRecipeIds = null, IReadOnlyList<int>? menuRecipeIds = null,
+        IReadOnlyList<int>? sealedIngredientIds = null, IReadOnlyList<int>? sealedIngredientTagIds = null,
+        IReadOnlyList<int>? extraCookTagIds = null, bool freeCook = false, int ingredientCostMultiplier = 1,
+        bool freeBeverage = false, int beverageCostMultiplier = 1,
+        IReadOnlyList<CookTimeRule>? cookTimeModifiers = null, bool quickCook = false, bool cookTimingAvailable = false,
+        IReadOnlyList<ReorderRule>? reorderModifiers = null, float? orderCycleRate = null, bool reorderAvailable = false,
+        IReadOnlyList<EvaluationFloorRule>? evaluationFloors = null)
+    {
+        Status = status;
+        ActiveTimedBuffIds = Freeze(activeTimedBuffIds);
+        LockedRecipeIds = Freeze(lockedRecipeIds);
+        MenuRecipeIds = Freeze(menuRecipeIds);
+        SealedIngredientIds = Freeze(sealedIngredientIds);
+        SealedIngredientTagIds = Freeze(sealedIngredientTagIds);
+        ExtraCookTagIds = Freeze(extraCookTagIds);
+        FreeCook = freeCook;
+        IngredientCostMultiplier = ingredientCostMultiplier;
+        FreeBeverage = freeBeverage;
+        BeverageCostMultiplier = beverageCostMultiplier;
+        // JSON 反序列化构造参数与只读属性类型必须一致；旧数据没有可用位，
+        // 即使序列化器将缺省集合写成 []，往返也不能将未知误判为已核实没有倍率。
+        CookTimingAvailable = cookTimingAvailable && cookTimeModifiers != null;
+        CookTimeModifiers = Array.AsReadOnly((cookTimeModifiers ?? Array.Empty<CookTimeRule>())
+            .OrderBy(rule => rule.CookerTypeId).ThenBy(rule => rule.TagId)
+            .ThenBy(rule => rule.Multiplier).ThenBy(rule => rule.Conditional).ToArray());
+        QuickCook = CookTimingAvailable && quickCook;
+        ReorderAvailable = reorderAvailable && reorderModifiers != null && orderCycleRate is float rate && float.IsFinite(rate);
+        OrderCycleRate = ReorderAvailable ? orderCycleRate : null;
+        ReorderModifiers = Array.AsReadOnly((ReorderAvailable ? reorderModifiers! : Array.Empty<ReorderRule>())
+            .OrderBy(rule => rule.CookerTypeId).ThenBy(rule => rule.TagId)
+            .ThenBy(rule => rule.Bonus).ThenBy(rule => rule.Conditional).ToArray());
+        Signature = string.Join("|", "v1", status, Join(ActiveTimedBuffIds), Join(LockedRecipeIds),
+            Join(MenuRecipeIds), Join(SealedIngredientIds), Join(SealedIngredientTagIds), Join(ExtraCookTagIds),
+            freeCook ? "1" : "0", Number(ingredientCostMultiplier), freeBeverage ? "1" : "0", Number(beverageCostMultiplier));
+        if (CookTimingAvailable)
+            Signature += "|" + (quickCook ? "Q" : "T") + string.Join(";", CookTimeModifiers.Select(r =>
+                $"{Number(r.CookerTypeId)},{Number(r.TagId)},{Number(BitConverter.SingleToInt32Bits(r.Multiplier))},{(r.Conditional ? "1" : "0")}"));
+        // 保留重复项以反映合法叠加，排序消除容器枚举顺序的影响。实际余时和锅的忙闲均不参与。
+        if (OrderCycleRate is float cycle)
+            Signature += "|R" + Number(BitConverter.SingleToInt32Bits(cycle)) + ":" + string.Join(";", ReorderModifiers.Select(r =>
+                $"{Number(r.CookerTypeId)},{Number(r.TagId)},{Number(BitConverter.SingleToInt32Bits(r.Bonus))},{(r.Conditional ? "1" : "0")}"));
+        // 数个下限合成最大值，登记顺序和同值重复均不改变效果。与后续随机或锁档混用的列表不走此化简。
+        if (evaluationFloors != null)
+        {
+            EvaluationFloors = Array.AsReadOnly(evaluationFloors.GroupBy(r => (r.Beverage, r.TagId))
+                .Select(group => group.OrderByDescending(r => r.Minimum).First())
+                .OrderBy(r => r.Beverage).ThenBy(r => r.TagId).ToArray());
+            Signature += "|E" + string.Join(";", EvaluationFloors.Select(r =>
+                $"{(r.Beverage ? "1" : "0")},{Number(r.TagId)},{Number(r.Minimum)}"));
+        }
+    }
+
+    private static IReadOnlyList<int> Freeze(IEnumerable<int>? values) =>
+        Array.AsReadOnly(values?.Distinct().OrderBy(id => id).ToArray() ?? Array.Empty<int>());
+    private static string Number(int value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    private static string Join(IEnumerable<int> values) => string.Join(",", values.Select(Number));
+}
+
 public sealed class RecommendationState
 {
+    /// <summary>默认是未进入夜间经营。活动场景读取失败单独发布 unavailable，不能沿用上一晚。</summary>
+    public NightCookingRules NightCookingRules { get; set; } = NightCookingRules.Inactive;
     /// <summary>保温箱中已完整核验的黑暗料理数；null 表示未知，不能当作零或自动取餐许可。</summary>
     public int? StoredDarkCuisineCount { get; set; }
     public HashSet<int> AvailableRecipeIds { get; } = new();

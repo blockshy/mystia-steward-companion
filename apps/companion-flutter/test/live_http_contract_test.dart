@@ -632,6 +632,7 @@ void main() {
           'serviceFocusDishLimit': 8,
           'serviceFocusVariantLimit': 1,
           'serviceFocusShowStock': false,
+          'serviceFocusShowCookTime': false,
         });
         final persistedGroups = jsonMap(
           jsonDecode(await native.file.readAsString()),
@@ -714,8 +715,9 @@ void main() {
             syncedGroups['dishLimit'],
             syncedGroups['variantLimit'],
             syncedGroups['showStock'],
+            syncedGroups['showCookTime'],
           ],
-          [8, 1, false],
+          [8, 1, false, false],
         );
         // 主设备切换后，其他三页的独立展示修改仍然只写本机，不能修订浮窗资源。
         final beforeOtherPages = http.requests['POST /ui/focus-overlay'] ?? 0;
@@ -968,18 +970,45 @@ void main() {
         expect(model.profile['automationEnabled'], isFalse);
         await model.updateProfile({'autoRareConcurrency': 3});
         expect(model.profile['autoRareConcurrency'], 3, reason: model.error);
+        // 通过真实 HTTP 只停用一类效果，再与下方的异步权重调整交错切换另一类，
+        // 保证各页依据同一份主设备配置合并，其他开关和排序参数都能保留。
+        await model.updateProfile({'cookerEffectsModuleEnabled': false});
+        expect(model.profile['cookerEffectsModuleEnabled'], isFalse);
+        expect(model.profile['buffEffectsModuleEnabled'], isTrue);
+        // 经营扩展可直接配置续单目标；即使厨具停用，也应为仍开启的 BUFF 保存设置。
+        // 这次真实 HTTP 请求不会切换推荐预设，也不会解锁其余八项固定参数。
+        await model.updateSortObjective('reorderChance', {
+          'weight': 67,
+          'direction': 'asc',
+        });
+        final balanced = jsonMap(model.profile['recommendationSortProfile']);
+        expect(model.error, isEmpty, reason: model.error);
+        expect(balanced['preset'], 'balanced');
+        expect(
+          jsonObjects(balanced['objectives'])
+              .singleWhere((item) => item['key'] == 'reorderChance'),
+          {
+            'key': 'reorderChance',
+            'enabled': true,
+            'weight': 67,
+            'direction': 'asc',
+          },
+        );
         // 模拟自动保存控件在前一个 HTTP 尚未完成时连续修改不同配置。
         // 必须按执行时的最新权威 profile 合并，不能用入队时的旧完整快照覆盖。
         await model.updateSortMode('custom');
         await Future.wait([
           model.updateProfile({'autoRareConcurrency': 4}),
           model.updateProfile({'autoNormalConcurrency': 5}),
+          model.updateProfile({'buffEffectsModuleEnabled': false}),
           model.updateSortObjective('profit', {'weight': 71}),
           model.updateSortObjective('totalCost', {'weight': 23}),
         ]);
         expect(model.error, isEmpty);
         expect(model.profile['autoRareConcurrency'], 4);
         expect(model.profile['autoNormalConcurrency'], 5);
+        expect(model.profile['cookerEffectsModuleEnabled'], isFalse);
+        expect(model.profile['buffEffectsModuleEnabled'], isFalse);
         final sortObjectives = jsonObjects(
           jsonMap(model.profile['recommendationSortProfile'])['objectives'],
         );
@@ -995,26 +1024,44 @@ void main() {
           )['weight'],
           23,
         );
-        // 两个请求同帧入队时，旧滑块仍看到 custom；必须在真正出队后再检查模式。
-        // 不得把刚保存的固定预设改成“固定名称、自定义数值”的非法组合。
+        // 两项扩展分别排在模式切换前后。切换时须保留刚保存的耗时值、方向和启停；
+        // 切换后续单编辑仍须成功，来自旧自定义表单的普通利润编辑则须拒绝。
         await Future.wait([
+          model.updateSortObjective('cookTime', {
+            'enabled': false,
+            'weight': 12,
+            'direction': 'desc',
+          }),
           model.updateSortMode('profit'),
+          model.updateSortObjective('reorderChance', {'weight': 81}),
           model.updateSortObjective('profit', {'weight': 7}),
         ]);
         expect(model.error, contains('评分模式已经变化'));
-        expect(
-          canonicalJson(model.profile['recommendationSortProfile']),
-          canonicalJson(CompanionProfile.sortPreset('profit')),
-        );
+        final profitDefaults = CompanionProfile.sortPreset('profit');
+        final expectedObjectives = [
+          for (final item in jsonObjects(profitDefaults['objectives']))
+            switch (item['key']) {
+              'cookTime' => {
+                ...item,
+                'enabled': false,
+                'weight': 12,
+                'direction': 'desc',
+              },
+              'reorderChance' => {...item, 'weight': 81, 'direction': 'asc'},
+              _ => item,
+            },
+        ];
+        expect(model.profile['recommendationSortProfile'], {
+          'preset': 'profit',
+          'objectives': expectedObjectives,
+        });
         // 新一轮明确切换 custom 会以队列执行时最新的 profit 参数为起点。
         await model.updateSortMode('custom');
         expect(model.error, isEmpty);
-        expect(
-          canonicalJson(
-            jsonMap(model.profile['recommendationSortProfile'])['objectives'],
-          ),
-          canonicalJson(CompanionProfile.sortPreset('profit')['objectives']),
-        );
+        expect(model.profile['recommendationSortProfile'], {
+          'preset': 'custom',
+          'objectives': expectedObjectives,
+        });
         // 第二个 HTTP 连接使用同一已授权设备，模拟另一窗口合法切换模式。
         // 旧编辑必须明确失败，同时组合根补读新修订；不得自动重放 flags 或 settings。
         final customPeer = CompanionApi(
@@ -1220,12 +1267,20 @@ void main() {
                 ..remove('gameUiEnabled')
                 ..remove('rareGameUiEnabled')
                 ..remove('normalGameUiEnabled')
+                ..removeWhere(
+                  (key, _) =>
+                      CompanionProfile.orderColorBandFields.contains(key),
+                )
                 ..remove('rareOrderHighlightPalette')
                 ..remove('normalOrderHighlightPalette')
                 ..remove('rareHighlightOrderCount')
                 ..remove('normalHighlightOrderCount')
                 ..remove('rareGuestParticipationModuleEnabled')
                 ..remove('managedRareGuestIds')
+                ..removeWhere(
+                  (key, _) =>
+                      CompanionProfile.nightEffectModuleFields.contains(key),
+                )
                 ..removeWhere(
                   (key, _) =>
                       CompanionProfile.autoResumeDefaults.containsKey(key),
@@ -1248,6 +1303,10 @@ void main() {
                           previousCheckpoint['profile'],
                         )['recommendationSortProfile'],
                       )['objectives'],
+                    ).where(
+                      (item) =>
+                          item['key'] != 'cookTime' &&
+                          item['key'] != 'reorderChance',
                     ),
                     {
                       'key': 'cookerAvailable',
@@ -1284,6 +1343,12 @@ void main() {
             isTrue,
           );
           expect(model.profile['automationEnabled'], isTrue);
+          // 同一主设备带旧检查点重连后，采用宿主已保存的效果方向、权重和启停，
+          // 不得用历史检查点迁移时补出的两个默认项反向覆盖它们。
+          expect(model.profile['recommendationSortProfile'], {
+            'preset': 'custom',
+            'objectives': expectedObjectives,
+          });
           expect(
             (await leaseProbe.read(
               '/automation/lease',

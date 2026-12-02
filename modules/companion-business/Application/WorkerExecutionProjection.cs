@@ -36,6 +36,14 @@ public static class WorkerExecutionProjection
         {
             // 无分组原单的超额与估价属于同一对执行菜酒，须一起穿过剪裁层交给游戏内面板。
             var next = CopyFields(row, "order", "executionFood", "executionBeverage", "estimatedPrice", "overBudget", "blockedMessages");
+            // 空数组代表本桌已经求解但受阻，缺少字段才是历史首选格式。必须让这一区别
+            // 连同解释通过游戏内摘要，否则浮窗会把顾客原点单重新包装成可制作方案。
+            if (row["displayPlans"] is JsonArray { Count: 0 })
+            {
+                next["displayPlans"] = new JsonArray();
+                if (row["selectionMessage"] is JsonValue reason) next["selectionMessage"] = J.Clone(reason);
+                if (row["blockReason"] is JsonValue category) next["blockReason"] = J.Clone(category);
+            }
             CopyFocusPlans(row, next);
             normalDetails.Add(next);
         }
@@ -62,7 +70,8 @@ public static class WorkerExecutionProjection
             var header = CopyFields(plan, "foodId", "name", "beverage", "estimatedPrice", "bucket", "overBudget");
             header["variants"] = new JsonArray(J.Objects(plan["variants"]).Select(method =>
                 (JsonNode)CopyFields(method, "recipeId", "baseIngredients", "extraIngredients", "productKind",
-                    "supplySource", "productionId", "productionRecipeId", "productionName", "cooker", "cookerId")).ToArray());
+                    "supplySource", "productionId", "productionRecipeId", "productionName", "cooker", "cookerId",
+                    "cookerModelId", "cookerDisplayName", "estimatedBaseCookSeconds", "reorderChanceContribution", "cookerEvaluationReason", "predictedEvaluation")).ToArray());
             output.Add(header);
         }
         target["displayPlans"] = output;

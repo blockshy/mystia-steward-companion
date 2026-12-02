@@ -188,7 +188,7 @@ void main() {
     expect(tester.takeException(), isNull);
 
     // 只验证摘要存在不足以覆盖这次回归：必须在键盘仍展开时实际点击详情，
-    // 验证完整诊断未被省略、关闭操作可达，且短高度对话框没有布局溢出。
+    // 验证完整诊断未被省略、极短高度下仍能从面板外关闭，不破坏输入草稿。
     await tester.tap(errorButton);
     await tester.pumpAndSettle();
     final details = tester.widget<Text>(
@@ -196,9 +196,9 @@ void main() {
     );
     expect(details.data, contains(failure));
     expect(details.maxLines, isNull);
-    expect(find.text('关闭').hitTestable(), findsOneWidget);
+    expect(find.text('关闭'), findsNothing);
     expect(tester.takeException(), isNull);
-    await tester.tap(find.text('关闭'));
+    await tester.tapAt(bounds.center);
     await tester.pumpAndSettle();
     expect(
       identical(tester.widget<EditableText>(input).controller, controller),
@@ -255,15 +255,20 @@ void main() {
       );
       expect(panel.right, closeTo(trigger.right, .1));
       expect(panel.top, greaterThanOrEqualTo(trigger.bottom));
-      await tester.tap(find.text('关闭').last);
+      expect(find.text('关闭'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('workbench-page-activity-panel')),
+        findsNothing,
+      );
       scope.channel.clear(owner);
     }
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
 
-  for (final width in [360.0, 390.0, 624.0, 1280.0]) {
+  for (final width in [360.0, 390.0, 423.5, 624.0, 1280.0]) {
     for (final scale in [100, 150]) {
       testWidgets('页头等待与正文稳定，跨页不串状态 $width/$scale', (tester) async {
         tester.view.devicePixelRatio = 1;
@@ -295,12 +300,25 @@ void main() {
         );
         final content = find.byKey(const ValueKey('workbench-page-content'));
         final top = tester.getTopLeft(content).dy;
+        final button = find.byKey(
+          const ValueKey('workbench-page-activity-button'),
+        );
+        final triggerHeight = tester.getSize(button).height;
+        if (Platform.environment['MYSTIA_HEADER_MEASURE'] == '1') {
+          // 测量的是完整壳层的正文起点，包含真实字体行高、状态按钮和页头外边距。
+          debugPrint(
+            '页面几何 width=$width scale=$scale header=$top target=$triggerHeight',
+          );
+        }
         expect(status.left, greaterThan(title.right));
         expect(status.right, closeTo(width - (model.desktop ? 24 : 16), 0.1));
-        // 手机提示与标题必须同一行；桌面与标题/介绍组成的页头区域垂直对齐。
-        expect(status.center.dy, lessThan(top));
+        // 页头只保留一行；正文前的占位只允许包含可点击目标及少量边距。
+        // 同时断言点击目标的下限，防止靠缩小触屏命中区通过紧凑性测试。
+        expect(triggerHeight, greaterThanOrEqualTo(model.desktop ? 36 : 44));
+        expect(top, lessThanOrEqualTo(triggerHeight + 8.1));
+        expect((status.center.dy - title.center.dy).abs(), lessThan(2));
+        expect(find.text('查找搭配、管理自定义配方'), findsNothing);
         if (!model.desktop) {
-          expect((status.center.dy - title.center.dy).abs(), lessThan(2));
           expect(
             tester
                 .getSize(find.byKey(const ValueKey('workbench-status-bar')))
@@ -319,6 +337,7 @@ void main() {
           find.byKey(const ValueKey('workbench-page-activity-details')),
           findsOneWidget,
         );
+        expect(find.text('查找搭配、管理自定义配方'), findsOneWidget);
         final panel = tester.getRect(
           find.byKey(const ValueKey('workbench-page-activity-panel')),
         );
@@ -327,13 +346,33 @@ void main() {
         model.pending!.complete();
         await tester.pumpAndSettle();
         expect(find.text('当前没有待处理的页面提示。'), findsOneWidget);
-        await tester.tap(find.text('关闭').last);
+        await tester.tapAt(tester.getCenter(button));
         await tester.pumpAndSettle();
         expect(tester.getTopLeft(content).dy, top);
         expect(
           find.byKey(const ValueKey('workbench-page-activity')),
           findsNothing,
         );
+        // 把焦点落到真实按钮上，再从工作台接收原生手柄确认/返回的入口驱动弹层。
+        // 即使没有状态可播报，按钮仍有独立的读屏说明和不缩水的点击目标。
+        expect(
+          tester.getSize(button).width,
+          greaterThanOrEqualTo(triggerHeight),
+        );
+        expect(find.bySemanticsLabel('查看推荐页面说明'), findsOneWidget);
+        final info = find.descendant(of: button, matching: find.byType(Icon));
+        final triggerFocus = Focus.of(tester.element(info));
+        triggerFocus.requestFocus();
+        await tester.pumpAndSettle();
+        model.input('activate');
+        await tester.pumpAndSettle();
+        expect(find.text('页面说明'), findsOneWidget);
+        expect(find.text('查找搭配、管理自定义配方'), findsOneWidget);
+        expect(find.text('当前没有待处理的页面提示。'), findsNothing);
+        model.input('back');
+        await tester.pumpAndSettle();
+        expect(find.text('页面说明'), findsNothing);
+        expect(triggerFocus.hasPrimaryFocus, isTrue);
         // 切换页面后隐藏推荐页不能把它的后续状态放到设置页标题。
         await tester.tap(find.text('设置').last);
         await tester.pumpAndSettle();
@@ -358,6 +397,8 @@ void main() {
         );
         await tester.tap(settingsButton);
         await tester.pumpAndSettle();
+        expect(find.text('连接设备与调整工作台'), findsOneWidget);
+        expect(find.text('查找搭配、管理自定义配方'), findsNothing);
         expect(
           tester
               .getRect(
@@ -366,7 +407,7 @@ void main() {
               .right,
           closeTo(width - (model.desktop ? 24 : 16), .1),
         );
-        await tester.tap(find.text('关闭').last);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());

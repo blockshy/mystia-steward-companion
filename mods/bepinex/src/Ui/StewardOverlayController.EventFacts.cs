@@ -21,6 +21,10 @@ internal sealed partial class StewardOverlayController
     private DataRepository? _runtimeFactRepository;
     private long _runtimeFactBaselineGeneration = long.MinValue;
     private float _nextCompleteRuntimeFactsAt;
+    // 纯时间推进不进入签名。每半秒只比较一组托管规则，同帧发布复用本次采样。
+    private float _nextNightRuleCheckAt;
+    private long _nightRuleReadFrame = -1;
+    private NightCookingRules _observedNightRules = NightCookingRules.Inactive;
     private long _completeRuntimeFactReads, _changedRuntimeFactReads;
     private bool _cookerFactsPending;
     private RecommendationState? _projectedStateSource;
@@ -46,7 +50,10 @@ internal sealed partial class StewardOverlayController
         {
             _cookerFactsPending = true;
         }
-        if (!inventory.Pending && !_cookerFactsPending && !IsCompleteRuntimeFactsDue()) return;
+        if (_config.AutoRefreshRuntime.Value && Time.realtimeSinceStartup >= _nextNightRuleCheckAt)
+            SampleNightRules();
+        var rulesChanged = _runtimeFactBaseline?.NightCookingRules.Signature != _observedNightRules.Signature;
+        if (!inventory.Pending && !_cookerFactsPending && !rulesChanged && !IsCompleteRuntimeFactsDue()) return;
         if (inventory.Pending) _lastRuntimeReadUtc = DateTime.MinValue;
         // 关闭普通自动刷新时保留显式刷新/提交后事实读取；不会偷偷恢复陈旧库存的执行资格。
         if (!_config.AutoRefreshRuntime.Value || inventory.InFlight || !_runtimeLoaded
@@ -72,7 +79,20 @@ internal sealed partial class StewardOverlayController
         _nextEventFactRefreshAt = 0f; _nextInventoryReconcileAt = 0f;
         _nextRareFactsReconcileAt = 0f; _nextNormalFactsReconcileAt = 0f;
         _lastCookerFactVersion = long.MinValue; _cookerFactsPending = true;
+        _nightRuleReadFrame = -1; _nextNightRuleCheckAt = 0f; _observedNightRules = NightCookingRules.Inactive;
         InvalidateRuntimeFactBaseline();
+    }
+
+    /// <summary>本帧多个刷新入口共用同一份现场观察。真正提交动作前仍单独从游戏重读确认。</summary>
+    private NightCookingRules SampleNightRules()
+    {
+        if (_nightRuleReadFrame != _runtimeUpdateSequence)
+        {
+            _observedNightRules = RuntimeNightCookingRuleReader.Read();
+            _nightRuleReadFrame = _runtimeUpdateSequence;
+            _nextNightRuleCheckAt = Time.realtimeSinceStartup + .5f;
+        }
+        return _observedNightRules;
     }
 
     /// <summary>
@@ -176,6 +196,7 @@ internal sealed partial class StewardOverlayController
         _projectedStateSource = null; _projectedState = null; _projectedStateSignature = "";
         _nextEventFactRefreshAt = 0f; _nextInventoryReconcileAt = 0f; _cookerFactsPending = true;
         _nextRareFactsReconcileAt = 0f; _nextNormalFactsReconcileAt = 0f;
+        _nightRuleReadFrame = -1; _nextNightRuleCheckAt = 0f; _observedNightRules = NightCookingRules.Inactive;
         InvalidateRuntimeFactBaseline();
         RuntimeInventoryChangeObserver.RequireFullRefresh("scene or runtime source changed");
     }

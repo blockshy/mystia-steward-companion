@@ -1,6 +1,6 @@
 # Addressables 标签映射提取手册
 
-整理日期：2026-10-23；下述资源规则与示例保留既有分析结论，本次文档整理未重新提取游戏资源。
+资源目录以对应游戏 Build 的 `catalog.bundle` 为准。只读导出工具、依赖和运行示例见[离线游戏图片分析工具](../scripts/game-media/README.md)。
 
 本文只说明从游戏 Addressables 恢复料理、酒水和规则 Tag 映射的操作步骤。Tag 的业务语义见
 [料理机制知识库](tmi-cooking-mechanics-knowledge-base.md)，运行时读取和发布见

@@ -9,6 +9,9 @@ import 'package:mystia_steward_companion/features/tools.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
+import 'package:mystia_steward_companion/ui/steward_select.dart';
+
+import 'support/select_option.dart';
 import 'support/fixture_model.dart';
 import 'support/text_geometry.dart';
 
@@ -197,26 +200,18 @@ void main() {
         of: filters,
         matching: find.byType(WorkspaceTabs<String>),
       ),
-      findsOneWidget,
+      findsNothing,
     );
-    expect(find.text('追踪'), findsNothing);
-    expect(find.text('全部状态'), findsNothing);
-    final completed = find.descendant(of: filters, matching: find.text('可完成'));
-    await tester.ensureVisible(completed);
-    await tester.tap(completed);
-    await tester.pumpAndSettle();
+    await chooseSelectValue(tester, 'mission-status-select', 'fulfilled');
     expect(model.reads.last, '/missions/tracked');
     expect(find.text('已追踪任务'), findsOneWidget);
     expect(find.text('新可接取任务'), findsNothing);
-    final available = find.text('可接取');
-    await tester.ensureVisible(available);
-    await tester.tap(available);
-    await tester.pumpAndSettle();
+    await chooseSelectValue(tester, 'mission-status-select', 'available');
     expect(model.reads.last, '/missions/available');
     expect(find.text('新可接取任务'), findsOneWidget);
     expect(find.text('条件进度'), findsNothing);
     final search = find.descendant(
-      of: find.byKey(const ValueKey('extension-page-toolbar')),
+      of: find.byType(StewardField),
       matching: find.byType(EditableText),
     );
     await tester.enterText(search, '新可接取');
@@ -228,7 +223,7 @@ void main() {
 
   for (final width in [390.0, 423.0]) {
     for (final scale in [1.0, 1.5]) {
-      testWidgets('任务单层状态 $width/$scale 保留横滚和独立搜索', (tester) async {
+      testWidgets('任务单层状态 $width/$scale 下拉与独立搜索完整可达', (tester) async {
         final model = FixtureModel(desktop: false, orderCount: 0);
         addTearDown(model.dispose);
         model.localPreferences['missionListModuleEnabled'] = true;
@@ -240,68 +235,25 @@ void main() {
           scale: scale,
         );
         final toolbar = find.byKey(const ValueKey('extension-page-toolbar'));
-        final sourceTabs = find.descendant(
-          of: toolbar,
-          matching: find.byType(WorkspaceTabs<String>),
-        );
-        final viewport = tester.getRect(sourceTabs);
-        expect(
-          tester.widget<WorkspaceTabs<String>>(sourceTabs).horizontalScroll,
-          isTrue,
-        );
-        expect(find.text('全部状态'), findsNothing);
-        expect(find.text('追踪'), findsNothing);
+        final selector = find.byKey(const ValueKey('mission-status-select'));
+        expect(tester.widget<StewardSelect<String>>(selector).items.values, [
+          '全部',
+          '可完成',
+          '进行中',
+          '可接取',
+          '待确认',
+        ]);
         expect(
           find.descendant(
             of: toolbar,
             matching: find.byType(WorkspaceTabs<String>),
           ),
-          findsOneWidget,
+          findsNothing,
         );
-        final first = find.descendant(
-          of: sourceTabs,
-          matching: find.text('全部'),
-        );
-        expect(first.hitTestable(), findsOneWidget);
-        // 五种状态在手机上按需横滚；每项均能完整进入视口，不能因少一排导航而丢入口。
-        for (final title in ['全部', '可完成', '进行中', '可接取', '待确认']) {
-          final text = find.descendant(
-            of: sourceTabs,
-            matching: find.text(title),
-          );
-          await tester.ensureVisible(text);
-          await tester.pumpAndSettle();
-          final rect = tester.getRect(text);
-          expect(rect.left, greaterThanOrEqualTo(viewport.left - .1));
-          expect(rect.right, lessThanOrEqualTo(viewport.right + .1));
-          expect(
-            rect.top,
-            closeTo(
-              tester
-                  .getRect(
-                    find.descendant(of: sourceTabs, matching: find.text('全部')),
-                  )
-                  .top,
-              .1,
-            ),
-          );
-          expect(text.hitTestable(), findsOneWidget);
-        }
-        {
-          // 保留独立横滚，不压缩字号，也不让搜索框随页签一起移出视口。
-          final source = find.descendant(
-            of: sourceTabs,
-            matching: find.text('可接取'),
-          );
-          await tester.ensureVisible(source);
-          await tester.pumpAndSettle();
-          expect(source.hitTestable(), findsOneWidget);
-          await tester.tap(source);
-          await tester.pumpAndSettle();
-          expect(model.reads.last, '/missions/available');
-        }
+        await chooseSelectValue(tester, 'mission-status-select', 'available');
+        expect(model.reads.last, '/missions/available');
         final search = find.descendant(
-          of: toolbar,
+          of: find.byType(StewardField),
           matching: find.byType(EditableText),
         );
         expect(tester.getRect(search).right, lessThanOrEqualTo(width - 16));

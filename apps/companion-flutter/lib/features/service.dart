@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:companion_client/companion_client.dart'
+    show attachServiceDiagnostics;
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart';
 
@@ -42,9 +44,8 @@ class _ServicePageState extends State<ServicePage>
   bool focusMode = false;
   bool statisticsMode = false;
   bool schedulingMode = false;
-  bool diagnostics = false;
   bool _resetPending = false;
-  // 搜索状态归页面控制器所有；窄宽重排、切换方案/状态时不丢选择区或输入法组合文本。
+  // 搜索归页面控制器所有，切换经营子页或调整窗口宽度时保留选择区与输入草稿。
   final searchInput = TextEditingController();
   String get search => searchInput.text;
   final controlsScroll = ScrollController();
@@ -69,7 +70,7 @@ class _ServicePageState extends State<ServicePage>
     super.dispose();
   }
 
-  /// 专注页只改变查看方式，不覆盖原先选择的客人类型、搜索草稿或执行诊断页签。
+  /// 专注页只改变查看方式，不覆盖原先选择的客人类型或搜索草稿。
   /// 订单与专注各保留自己的导航实例；切换统计时也保持原列表、详情与筛选状态。
   Widget _navigation() => WorkspaceTabs(
     horizontalScroll: !model.desktop,
@@ -105,29 +106,36 @@ class _ServicePageState extends State<ServicePage>
     },
   );
 
+  /// 以现场订单作为唯一列表。两侧均可核验的回执只补充对应订单，不增加列表项。
+  /// 不完整快照可能缺少重号订单；此时继续显示可读的订单，暂时撤回执行信息及入口。
+  List<DataMap> _ordersWithDiagnostics(DataMap liveOrders) {
+    final normal = kind == 'normal';
+    final rows = records(
+      liveOrders[normal ? 'normalOrderDetailPlans' : 'recommendations'],
+    );
+    final source = object(
+      model.snapshot[normal ? 'normalBusiness' : 'nightBusiness'],
+    );
+    if (source['ordersReadComplete'] == false ||
+        label(source['error'], '').isNotEmpty)
+      return rows;
+    return attachServiceDiagnostics(
+      rows,
+      model.serviceDiagnostics(rare: !normal),
+      normal: normal,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     synchronizeResourceActivation();
     final liveOrders = model.serviceOrders;
-    final raw = diagnostics
-        ? records(
-            model.automation[kind == 'rare'
-                ? 'rareDiagnostics'
-                : 'normalDiagnostics'],
-          )
-        : records(
-            liveOrders[kind == 'rare'
-                ? 'recommendations'
-                : 'normalOrderDetailPlans'],
-          );
+    final raw = _ordersWithDiagnostics(liveOrders);
     // 筛选与屏幕上的桌号使用同一展示映射；不能要求玩家用原始零基编号查桌。
-    // 执行诊断的 title 已由 C# 格式化，直接匹配它，避免再次加一。
     final items = raw.where((item) {
       final order = object(item['order']);
       final desk = _displayDesk(order['deskCode']);
-      final text = diagnostics
-          ? label(item['title'], '')
-          : '${label(order['guestName'], '')} $desk 桌 桌 $desk';
+      final text = '${label(order['guestName'], '')} $desk 桌 桌 $desk';
       return text.contains(search.trim());
     }).toList();
     final barriers = records(model.automation['safetyBarriers']);
@@ -135,14 +143,13 @@ class _ServicePageState extends State<ServicePage>
     final planActivity = servicePlanActivity(
       connected: model.connected,
       business: model.business,
-      // 执行诊断行不是现场订单方案，不能让其历史任务数驱动“正在计算”动画。
-      visibleOrders: diagnostics ? const <DataMap>[] : items,
+      visibleOrders: items,
     );
     final messages = <String>[
       if (!model.connected)
         '连接后查看经营订单'
       else ...[
-        planActivity?.message ?? label(model.automation['message'], '等待经营状态'),
+        if (planActivity != null) planActivity.message,
         if (special['active'] == true) label(special['displayName']),
         if (barriers.isNotEmpty) '需人工处理 ${barriers.length} 项',
       ],
@@ -156,81 +163,53 @@ class _ServicePageState extends State<ServicePage>
         searchKey: const ValueKey('service-name-filter'),
         onSearchChanged: (_) => setState(() {}),
         actions: [
-          if (!diagnostics)
-            ServiceOrderPlanLimitButton(
-              model,
-              kind == 'rare' ? PlanDisplayScope.rare : PlanDisplayScope.normal,
-            ),
+          ServiceOrderPlanLimitButton(
+            model,
+            kind == 'rare' ? PlanDisplayScope.rare : PlanDisplayScope.normal,
+          ),
         ],
-        navigation: WorkspaceTabs(
-          horizontalScroll: true,
-          inToolbar: true,
-          items: const {false: '订单方案', true: '自动化状态'},
-          value: diagnostics,
-          onChanged: (value) => setState(() => diagnostics = value),
-        ),
       ),
     ];
     final results = DenseListDetail(
-      key: ValueKey('service-$kind-$diagnostics'),
-      // 现场事实当次重建立即显示，方案等待只由卡片内等结构占位承担。
+      key: ValueKey('service-$kind'),
+      // 现场事实在本次重建立即显示，异步方案在卡内用紧凑的等待提示表示。
       items: items,
-      itemTint: (item) => serviceOrderHighlight(
+      showColorBand: serviceOrderColorBandEnabled(model, rare: kind == 'rare'),
+      itemTint: (item) => serviceAssignedOrderColor(
         model,
         rare: kind == 'rare',
-        order: diagnostics
-            ? object(item['colorOrderIdentity'])
-            : object(item['order']),
+        order: object(item['order']),
       ),
-      richSummary: !diagnostics,
-      identity: (item) => diagnostics
-          ? label(item['orderKey'])
-          : item['presentationKey'] is String
+      richSummary: true,
+      identity: (item) => item['presentationKey'] is String
           ? item['presentationKey'] as String
           : '${object(item['order'])['traceId']}:${object(item['order'])['deskCode']}:${object(item['order'])['orderLifecycleSequence']}',
-      title: (item) => diagnostics
-          ? label(item['title'])
-          : '${_displayDesk(object(item['order'])['deskCode'])} 桌 · ${label(object(item['order'])['guestName'])}',
-      titleContent: (item) => diagnostics
-          ? AutomationOrderHeading(item)
-          : ServiceOrderHeading(item, rare: kind == 'rare'),
-      subtitle: (item) => diagnostics
-          ? '${label(item['stepLabel'])} · ${label(item['detailMessage'], '')}'
-          : kind == 'rare'
+      title: (item) =>
+          '${_displayDesk(object(item['order'])['deskCode'])} 桌 · ${label(object(item['order'])['guestName'])}',
+      titleContent: (item) => ServiceOrderHeading(item, rare: kind == 'rare'),
+      subtitle: (item) => kind == 'rare'
           ? '料理点单 ${label(object(item['order'])['foodTag'])} / 酒水点单 ${label(object(item['order'])['beverageTag'])}'
           : '${label(object(item['executionFood'])['name'])} / ${label(object(item['executionBeverage'])['name'])}',
-      summary: diagnostics
-          ? (item) => AutomationStatusContent(
-              item,
-              model: model,
-              compact: true,
-              headerInParent: true,
-            )
-          : (item) => ServiceOrderSummary(model, item, rare: kind == 'rare'),
-      detail: diagnostics
-          ? _diagnostic
-          : kind == 'rare'
-          ? _rare
-          : _normal,
+      // 列表展示现场订单和推荐方案；自动化诊断只在该单详情中按需展开。
+      summary: (item) => ServiceOrderSummary(model, item, rare: kind == 'rare'),
+      detail: kind == 'rare' ? _rare : _normal,
       // 单栏详情会取代列表。旧单项响应仍须显示完整的材料与酒水，否则离开列表后
       // 玩家只能看到评分说明；宽屏详情利用左侧已有主体，继续使用增量说明。
-      standaloneDetail: diagnostics
-          ? _diagnostic
-          : kind == 'rare'
+      standaloneDetail: kind == 'rare'
           ? (item) => _rare(item, standalone: true)
           : (item) => _normal(item, standalone: true),
       empty: model.connected
-          ? !diagnostics &&
-                    liveOrders[kind == 'rare'
-                            ? 'rareSnapshotAvailable'
-                            : 'normalSnapshotAvailable'] ==
-                        false
+          ? liveOrders[kind == 'rare'
+                        ? 'rareSnapshotAvailable'
+                        : 'normalSnapshotAvailable'] ==
+                    false
                 ? '现场订单读取尚未完成'
-                : '当前没有${kind == 'rare' ? '稀客' : '普客'}${diagnostics ? '执行任务' : '订单'}'
+                : '当前没有${kind == 'rare' ? '稀客' : '普客'}订单'
           : '连接后查看经营订单',
     );
     return PageActivityReporter(
-      activity: focusMode || statisticsMode || schedulingMode
+      activity:
+          focusMode || statisticsMode || schedulingMode || messages.isEmpty
           ? null
           : PageActivity(
               message: messages.join(' · '),
@@ -291,11 +270,7 @@ class _ServicePageState extends State<ServicePage>
                           ),
                         ),
                       ),
-                    Expanded(
-                      child: diagnostics
-                          ? results
-                          : MenuRecipeColumns(child: results),
-                    ),
+                    Expanded(child: MenuRecipeColumns(child: results)),
                   ],
                 ),
               ),
@@ -430,14 +405,11 @@ class _ServicePageState extends State<ServicePage>
         ),
         if (item['presentationIssue'] is String)
           Text(label(item['presentationIssue'])),
+        _diagnosticPanel(item),
         const SizedBox(height: 18),
         ServicePlanRegion(
           key: ValueKey('rare-detail-plan-${item['presentationKey']}'),
-          pending: item['presentationPending'] == true,
-          placeholder: const ServicePlanPlaceholder(
-            details: true,
-            budget: true,
-          ),
+          item: item,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -531,21 +503,28 @@ class _ServicePageState extends State<ServicePage>
         details: true,
         includeOrderFacts: standalone,
         leading: [
-          if (standalone) ...[
-            ServiceOriginalOrderTag(object(item['originalFood']), food: true),
+          if (standalone || serviceNormalBlocked(item)) ...[
+            ServiceOriginalOrderTag(
+              object(item['originalFood']),
+              food: true,
+              labelRole: serviceNormalBlocked(item),
+            ),
             ServiceOriginalOrderTag(
               object(item['originalBeverage']),
               food: false,
+              labelRole: serviceNormalBlocked(item),
             ),
           ],
         ],
       ),
+      _diagnosticPanel(item),
       ServicePlanRegion(
         key: ValueKey('normal-detail-plan-${item['presentationKey']}'),
-        pending: item['presentationPending'] == true,
-        placeholder: const ServicePlanPlaceholder(details: true),
+        item: item,
         child: item['presentationIssue'] is String
             ? Text(label(item['presentationIssue']))
+            : serviceNormalBlocked(item)
+            ? ServiceBlockedOrder(item)
             : hasServiceGroups(item)
             ? ServiceGroupedPlans(
                 model,
@@ -579,39 +558,103 @@ class _ServicePageState extends State<ServicePage>
       ),
     ],
   );
-  Widget _diagnostic(DataMap item) => AutomationStatusContent(
-    item,
-    model: model,
-    // 保留原有执行权限、暂停及人工处理门禁；纯展示组件不会放宽操作范围。
-    onRetry:
-        model.canExecute &&
-            item['paused'] == true &&
-            item['manualResolutionRequired'] != true
-        ? () => model.retryOrder(kind, label(item['orderKey'], ''))
-        : null,
-    onReset: !_resetPending && model.canExecute && item['canReset'] == true
-        ? () => _resetOrder(item)
-        : null,
+
+  /// 详情展开状态只属于本次连接与这一单。全局人工屏障仍由页头和统计入口呈现。
+  Widget _diagnosticPanel(DataMap order) {
+    final item = object(order['presentationDiagnostic']);
+    final scope = _actionScope;
+    final target = _diagnosticIdentity(item);
+    return CollapsibleSection('自动化状态', [
+      if (item.isEmpty)
+        AutomationDetailItem(
+          '当前阶段',
+          model.profile['automationEnabled'] == false
+              ? '自动化已关闭'
+              : model.business['isCurrent'] == true
+              ? '暂无执行任务'
+              : '等待状态同步',
+        )
+      else
+        AutomationStatusContent(
+          item,
+          model: model,
+          headerInParent: true,
+          onRetry: model.canExecute && target != null && _canRetry(item)
+              ? () {
+                  final current = _currentActionDiagnostic(target, scope);
+                  if (current != null && _canRetry(current)) {
+                    model.retryOrder(kind, current['orderKey'] as String);
+                  }
+                }
+              : null,
+          onReset:
+              model.canExecute &&
+                  target != null &&
+                  !_resetPending &&
+                  item['canReset'] == true &&
+                  item['presentationDiagnosticReference'] != true
+              ? () => _resetOrder(item, target, scope)
+              : null,
+        ),
+    ], key: ValueKey((_groupKey(order), 'automation')));
+  }
+
+  Object get _actionScope => (
+    model,
+    model.connectionVersion,
+    model.snapshot['automationSessionId'],
+    model.snapshot['nightBusinessGeneration'],
+    kind,
   );
+
+  bool _canRetry(DataMap item) =>
+      item['presentationDiagnosticReference'] != true &&
+      item['paused'] == true &&
+      item['manualResolutionRequired'] != true;
+
+  /// 确认对话框跨越多个快照，只捕获原始标量组成的不可变身份；可变 JSON 不用作比较基准。
+  Object? _diagnosticIdentity(DataMap row) {
+    final key = row['orderKey'];
+    if (key is! String || key.isEmpty) return null;
+    final origin = object(row['colorOrderIdentity']);
+    return (
+      key,
+      origin['traceId'],
+      origin['orderLifecycleSequence'],
+      kind == 'normal' ? origin['orderKey'] : null,
+    );
+  }
+
+  /// 迟到的确认或手柄点击不能对换桌后的新单发出动作。重新检查可见页面、会话、
+  /// 现场生命周期、协调器动作键及最新回执，短时沿用的只读诊断不参与授权。
+  DataMap? _currentActionDiagnostic(Object target, Object scope) {
+    if (!mounted ||
+        !widget.active ||
+        !TickerMode.valuesOf(context).enabled ||
+        focusMode ||
+        statisticsMode ||
+        schedulingMode ||
+        !model.canExecute ||
+        scope != _actionScope)
+      return null;
+    for (final row in _ordersWithDiagnostics(model.serviceOrders)) {
+      final current = object(row['presentationDiagnostic']);
+      if (current['presentationDiagnosticReference'] != true &&
+          _diagnosticIdentity(current) == target)
+        return current;
+    }
+    return null;
+  }
 
   /// 重置确认绑定打开时的会话、经营代次和订单键。页面刷新不借旧弹窗修改新订单；
   /// 真正的锅次、回执、人工屏障与在途操作限制由服务端在提交瞬间再次检查。
-  Future<void> _resetOrder(DataMap item) async {
-    final expectedModel = model;
+  Future<void> _resetOrder(DataMap item, Object target, Object scope) async {
     final selectedKind = label(item['kind'], kind);
     final key = label(item['orderKey'], '');
-    final connection = model.connectionVersion;
     final session = label(model.snapshot['automationSessionId'], '');
     final generation = model.snapshot['nightBusinessGeneration'];
     if (_resetPending ||
-        !TickerMode.valuesOf(context).enabled ||
-        !diagnostics ||
-        focusMode ||
-        statisticsMode ||
-        kind != selectedKind ||
-        !model.canExecute ||
-        item['canReset'] != true ||
-        key.isEmpty ||
+        _currentActionDiagnostic(target, scope)?['canReset'] != true ||
         session.isEmpty ||
         generation is! int)
       return;
@@ -624,18 +667,7 @@ class _ServicePageState extends State<ServicePage>
         '${label(item['title'])}。下轮按当前现场重新选择方案；不会取消正在制作的料理或清除人工确认事项。',
       ))
         return;
-      if (!mounted ||
-          !identical(model, expectedModel) ||
-          !TickerMode.valuesOf(context).enabled ||
-          !diagnostics ||
-          focusMode ||
-          statisticsMode ||
-          kind != selectedKind ||
-          model.connectionVersion != connection ||
-          label(model.snapshot['automationSessionId'], '') != session ||
-          model.snapshot['nightBusinessGeneration'] != generation ||
-          !model.canExecute)
-        return;
+      if (_currentActionDiagnostic(target, scope)?['canReset'] != true) return;
       await model.resetOrder(
         selectedKind,
         key,
@@ -747,29 +779,19 @@ Future<void> showServiceBarriers(
   );
 }
 
-/// 自动化配置与人工确认属于页头信息。这里不占用横向 Tab 的可用宽度，
-/// 点击确认入口仍使用同一个现场弹窗，不把业务动作塞入通用只读提示通道。
-class ServiceAutomationHeader extends StatelessWidget {
-  const ServiceAutomationHeader(this.model, {super.key});
+/// 待人工确认属于操作入口，即使收起订单详情也能处理；无待办时不占用经营页头。
+class ServiceBarrierAction extends StatelessWidget {
+  const ServiceBarrierAction(this.model, {super.key});
   final WorkbenchModel model;
 
   @override
   Widget build(BuildContext context) {
     final count = records(model.automation['safetyBarriers']).length;
-    return Wrap(
-      spacing: 4,
-      runSpacing: 2,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        StatusBadge(
-          model.profile['automationEnabled'] == true ? '自动化已开启' : '自动化已关闭',
-        ),
-        if (count > 0)
-          StewardButton(
+    return count == 0
+        ? const SizedBox.shrink()
+        : StewardButton(
             '待确认 $count',
             onPressed: () => showServiceBarriers(context, model),
-          ),
-      ],
-    );
+          );
   }
 }

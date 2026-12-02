@@ -1191,6 +1191,20 @@ Assert(LiveSeatFillObjects().Length == 1, "来源换代不应进入失败退避�
 RuntimeSeatHighlightService.Dispose("staged source replacement complete");
 manager.Desks[0] = originalDesk;
 
+// 管理器与旧目标仍存活时撤回桌位字典；原生 GetCustomerDesk 会解引用空字典。
+// 此帧须直接释放上次暂存的隐藏对象，并且不能调用该原生查询。
+RuntimeSeatHighlightService.Resume("拆场中的桌位集合");
+RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+var unloadingClone = LiveSeatClones().Single();
+var deskReads = manager.DeskReads;
+manager.TablesReleased = true;
+RuntimeVisualWorkBudget.BeginFrame(); RuntimeSeatHighlightService.Tick();
+Assert(manager.DeskReads == deskReads && unloadingClone.m_CachedPtr == IntPtr.Zero && LiveSeatFillObjects().Length == 0,
+    "原生集合已失效时不应继续查桌或残留旧代次克隆。");
+manager.TablesReleased = false;
+RuntimeSeatHighlightService.Dispose("拆场测试结束");
+
 // 已上传白纹理之后，来源几何写入仍可能失败。不得把前一帧的自有纹理交给任何渲染器。
 RuntimeSeatHighlightService.Resume("staged geometry rollback");
 RuntimeSeatHighlightService.UpdateTargets(CreateSeatTargetSet(100, CreateSeatTarget(RuntimeUiTargetKind.Rare, 0)));
@@ -1338,7 +1352,9 @@ foreach (var forbidden in new[]
              "UpdateCurser(",
              "ShowPainter(",
              "HidePainter(",
-             "GuestTables",
+             // 只读 allGuestTables 是否存在以保护原生调用；仍禁止遍历玩家桌位或走备用表查找。
+             "\"GuestTables\"",
+             "TryReadDictionary(",
              "FindObjectOfType",
              "FindObjectsOfType",
              "GetComponentInChildren",

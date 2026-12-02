@@ -17,17 +17,27 @@ public static partial class RecommendationEngine
         var customers = Objects(GetNormalCustomersByPlace(data, Str(options["place"]))).ToArray();
         if (customers.Length == 0) return new JsonArray();
         var byName = Objects(data["ingredients"]).GroupBy(x => Str(x["name"])).ToDictionary(x => x.Key, x => x.Last());
+        var byId = Objects(data["ingredients"]).GroupBy(x => Num(x["id"])).ToDictionary(x => x.Key, x => x.Last());
         var available = Numbers(context["availableRecipeIds"]).ToHashSet();
         var disabled = Numbers(context["disabledIngredientIds"]).ToHashSet();
+        // 地区菜单只比较基础配方。没有完整摆放证据时保留参考菜，避免伪造缺锅。
+        var allowedCookers = context["regionCookerNames"] is JsonArray namesOfCookers ? Strings(namesOfCookers).ToHashSet() : null;
         var rows = new List<JsonObject>();
         foreach (var recipe in Objects(data["recipes"]))
         {
             var names = Strings(recipe["ingredients"]);
-            if (!available.Contains(Num(recipe["id"])) || names.Any(x => !byName.TryGetValue(x, out var ingredient) || disabled.Contains(Num(ingredient["id"])))) continue;
+            if (allowedCookers != null && !allowedCookers.Contains(Str(recipe["cooker"]))) continue;
+            if (!available.Contains(Num(recipe["id"]))) continue;
+            // 正式目录以精确食材编号判断封锁与成本，避免同名食材误入地区菜单。
+            // 旧录制目录只有材料名称时仍使用原有的完整名称映射。
+            var ingredients = recipe["ingredientIds"] is JsonArray { Count: > 0 } ids
+                ? Numbers(ids).Select(id => byId.GetValueOrDefault(id)).ToArray()
+                : names.Select(name => byName.GetValueOrDefault(name)).ToArray();
+            if (ingredients.Any(item => item == null || disabled.Contains(Num(item["id"])))) continue;
             var tagOptions = FoodTagOptions(recipe, System.Array.Empty<JsonObject>(), context);
             var tags = ResolveFoodTags(tagOptions);
             var coverage = Coverage(customers, Strings(tags["activeTags"]), "positiveTags");
-            var cost = names.Sum(x => byName.TryGetValue(x, out var ingredient) ? Num(ingredient["price"]) : 0);
+            var cost = ingredients.Sum(item => Num(item!["price"]));
             var conditions = new JsonArray(Condition("normal.food.coverage", "food", Objects(coverage).Any(x => Num(x["matchedTagCount"]) > 0) ? "boost" : "info", "soft", "普客覆盖", CoverageDetail(coverage)));
             if (Str(recipe["cooker"]).Length > 0) conditions.Add(Condition("normal.food.cooker", "food", "info", "info", "厨具", $"需要 {Str(recipe["cooker"])}"));
             if (Arr(tags["suppressedTags"]).Count > 0) conditions.Add(Condition("normal.food.suppressed-tags", "food", "info", "info", "标签优先级", $"压制 {string.Join("、", Strings(tags["suppressedTags"]))}"));

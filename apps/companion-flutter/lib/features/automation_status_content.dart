@@ -128,8 +128,12 @@ class AutomationStatusContent extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Section('自动化状态', [
-            AutomationOrderHeading(item),
+          Section(headerInParent ? '执行进度' : '自动化状态', [
+            if (!headerInParent) AutomationOrderHeading(item),
+            if (headerInParent)
+              AutomationDetailItem('当前阶段', label(item['stepLabel'], '阶段待确认')),
+            if (item['presentationDiagnosticReference'] == true)
+              const AutomationDetailItem('上次回执', '执行状态更新中，当前仅供查看。'),
             MenuInfoGroup('进度', orderProgressTags(item, includeUnknown: true)),
             MenuInfoGroup('统计', [
               MenuMetric(

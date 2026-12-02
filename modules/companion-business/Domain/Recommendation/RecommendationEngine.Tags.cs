@@ -157,7 +157,7 @@ public static partial class RecommendationEngine
         var recipe = Obj(options["recipe"]);
         var extras = Objects(options["extraIngredients"]).ToArray();
         var resolved = ResolveFoodTagValues(Strings(recipe["positiveTags"]), Num(recipe["price"]), Arr(recipe["ingredients"]).Count,
-            extras.SelectMany(x => Strings(x["tags"])), extras.Length, EffectiveRules(Arr(options["tagPriorityRules"])),
+            extras.SelectMany(x => Strings(x["tags"])).Concat(Strings(options["nightExtraTags"])), extras.Length, EffectiveRules(Arr(options["tagPriorityRules"])),
             Bool(options["famousShopEnabled"]), Str(options["popularFoodTag"]), Str(options["popularHateFoodTag"]),
             PopularityTags(options, "popularFoodTags"), PopularityTags(options, "popularHateFoodTags"));
         return Object(("activeTags", Array(resolved.Active)), ("suppressedTags", Array(resolved.Suppressed)));

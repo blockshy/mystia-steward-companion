@@ -1,5 +1,5 @@
-import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -10,6 +10,7 @@ import 'package:mystia_steward_companion/features/service.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
+import 'support/select_option.dart';
 
 void main() {
   test('四页数量分别从1开始，仅专注的两项进入游戏内容镜像', () {
@@ -181,7 +182,11 @@ void main() {
       expect(button, findsNothing);
       await tap(find.text('稀客').hitTestable());
       await dialog(PlanDisplayScope.recommendation, 2);
-      await tap(find.text('酒水参考'));
+      await chooseSelectOption(
+        tester,
+        'recommendation-result-category',
+        '酒水参考',
+      );
       expect(button, findsNothing);
       for (final (scope, value) in [
         (PlanDisplayScope.rare, 8),

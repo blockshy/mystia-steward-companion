@@ -167,8 +167,9 @@ class GameMediaInitialization extends StatelessWidget {
 /// 分类预览当前宿主已经验证的资源。只为可见单元请求图片，不在打开页面时下载全库。
 /// 资源重读沿用主设备权威修订；不会改游戏数据、配方或用户的业务设置。
 class ResourceManagementPage extends StatefulWidget {
-  const ResourceManagementPage(this.model, {super.key});
+  const ResourceManagementPage(this.model, {this.active = true, super.key});
   final WorkbenchModel model;
+  final bool active;
   @override
   State<ResourceManagementPage> createState() => _ResourceManagementPageState();
 }
@@ -189,8 +190,27 @@ class _ResourceManagementPageState extends State<ResourceManagementPage> {
     // 搜索只筛选已校验清单，不为了匹配而下载图片；编号和名称均来自同一代资源。
     // 控制器保留输入法组合文本，分类切换或资源刷新不会覆盖用户正在输入的内容。
     final query = _search.text.trim().toLowerCase();
-    final entries = model.gameMediaItems
-        .where((entry) => _category == 'all' || entry['kind'] == _category)
+    final all = model.gameMediaItems;
+    final grouped = <String, List<DataMap>>{};
+    // 分类标签和画廊使用同一份分组。基础厨具和具体型号可拥有相同的数字 ID，
+    // 两者均为独立的图片条目，只合并展示分类，保留其原有 kind:id 以便正确取图。
+    for (final entry in all) {
+      final kind = entry['kind'];
+      if (kind is String) {
+        (grouped[kind == 'cooker-model' ? 'cooker' : kind] ??= []).add(entry);
+      }
+    }
+    final categoryItems = _category == 'all'
+        ? all
+        : grouped[_category] ?? const <DataMap>[];
+    // 弹层使用完整分类名；收起后用短名和同一个计数，让手机上的数量也能完整显示。
+    final categoryTitle = switch (_category) {
+      'all' => '全部',
+      'rare-guest' => '人物',
+      'normal-group' => '客群',
+      _ => _categories[_category]!,
+    };
+    final entries = categoryItems
         .where(
           (entry) =>
               query.isEmpty ||
@@ -211,8 +231,8 @@ class _ResourceManagementPageState extends State<ResourceManagementPage> {
             )
           : PageActivity(
               message: query.isEmpty
-                  ? '已初始化 ${model.gameMediaItems.length} 张图片'
-                  : '匹配 ${entries.length} / ${model.gameMediaItems.length} 张图片',
+                  ? '已初始化 ${all.length} 张图片'
+                  : '匹配 ${entries.length} / ${categoryItems.length} 张图片',
             ),
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -227,45 +247,34 @@ class _ResourceManagementPageState extends State<ResourceManagementPage> {
             key: PageStorageKey('resource-gallery-$_category'),
             slivers: [
               SliverToBoxAdapter(
-                child: PageFilterRow(
-                  // 两个输入控件共享剩余宽度，重读按钮保留完整文字；窄屏、大字号
-                  // 都维持一行，宽屏则限制输入宽度，避免搜索框占据整个画廊。
-                  children: [
-                    Flexible(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          maxWidth: stewardSelectWidth,
-                        ),
-                        child: StewardSelect<String>(
-                          label: '资源分类',
-                          showLabel: false,
-                          value: _category,
-                          items: {
-                            'all': '全部资源（${model.gameMediaItems.length}）',
-                            for (final category in _categories.entries)
-                              category.key:
-                                  '${category.value}（${model.gameMediaItems.where((item) => item['kind'] == category.key).length}）',
-                          },
-                          onChanged: (value) =>
-                              setState(() => _category = value),
-                        ),
-                      ),
-                    ),
-                    Flexible(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 152),
-                        child: StewardField(
-                          '搜索名称或编号',
-                          key: const ValueKey('resource-media-search'),
-                          showLabel: false,
-                          hint: '搜索名称或编号',
-                          controller: _search,
-                          onChanged: (_) => setState(() {}),
-                        ),
-                      ),
-                    ),
-                    StewardButton(
-                      '重新读取',
+                child: PageToolbar(
+                  controller: _search,
+                  searchLabel: '搜索名称或编号',
+                  searchHint: '名称或编号',
+                  searchKey: const ValueKey('resource-media-search'),
+                  onSearchChanged: (_) => setState(() {}),
+                  navigation: StewardSelect<String>(
+                    key: const ValueKey('resource-media-category'),
+                    label: '资源分类',
+                    showLabel: false,
+                    enabled: widget.active,
+                    boundary: (model.connectionVersion, widget.active),
+                    value: _category,
+                    formatSelected: (_) =>
+                        '$categoryTitle ${categoryItems.length}',
+                    items: {
+                      'all': '全部资源（${all.length}）',
+                      for (final category in _categories.entries)
+                        category.key:
+                            '${category.value}（${grouped[category.key]?.length ?? 0}）',
+                    },
+                    onChanged: (value) => setState(() => _category = value),
+                  ),
+                  actions: [
+                    // 刷新的触控热区与其他图标按钮等大，工具提示和读屏提供完整名称。
+                    StewardIconButton(
+                      key: const ValueKey('resource-gallery-reload'),
+                      label: '重新读取',
                       icon: FLucideIcons.refreshCw,
                       onPressed: model.connected && model.primary && !model.busy
                           ? model.reloadGameMedia

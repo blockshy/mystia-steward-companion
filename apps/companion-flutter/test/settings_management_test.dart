@@ -443,7 +443,10 @@ void main() {
     final item = find.byWidgetPredicate(
       (widget) => widget is FSelectItem<int> && widget.value == 2,
     );
-    expect(tester.getSize(item).width, lessThanOrEqualTo(stewardSelectWidth));
+    expect(
+      tester.getSize(item).width,
+      lessThanOrEqualTo(stewardSelectMenuWidth),
+    );
     await tester.tap(item);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

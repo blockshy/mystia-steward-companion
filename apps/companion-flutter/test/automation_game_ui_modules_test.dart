@@ -112,6 +112,82 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('窄屏150%字号保留两类六项短说明，精简配色区仍可操作', (tester) async {
+    final model = _ConfigurationModel();
+    await open(tester, model, gameUi: true, width: 360, scale: 1.5);
+
+    Future<void> read(Finder note) async {
+      await reveal(tester, note);
+      final text = tester.widget<Text>(note);
+      expect(text.maxLines, isNull);
+      expect(text.overflow, isNot(TextOverflow.ellipsis));
+      final rect = tester.getRect(note);
+      expect(rect.left, greaterThanOrEqualTo(80));
+      expect(rect.right, lessThanOrEqualTo(348));
+      expect(rect.height, greaterThan(0));
+    }
+
+    await reveal(tester, toggle('gameUiEnabled'));
+    expect(find.textContaining('备料、选锅和送餐'), findsNothing);
+    // 模块行仍向读屏提供保存方与关闭后的行为，短提示不占正文位置。
+    final status = find.descendant(
+      of: find.byKey(const ValueKey('gameUiEnabled')),
+      matching: find.byKey(const ValueKey('module-switch-status')),
+    );
+    final semantics = tester.widget<Text>(status).semanticsLabel;
+    expect(semantics, contains('主设备保存'));
+    expect(semantics, contains('保留设置'));
+    for (final (prefix, kind) in [('normal', '普客'), ('rare', '稀客')]) {
+      // 各分类及配色区由滚动列表按需构建，先滚到对应控件再检查已删文案，
+      // 避免仅因整组尚未构建就得到“未找到”的假阳性。
+      await reveal(tester, toggle('${prefix}GameUiEnabled'));
+      expect(find.textContaining('控制$kind订单的下列辅助'), findsNothing);
+      // 只匹配每项效果各自的关键词，标点和语序的编辑不会破坏回归。
+      for (final (setting, words) in [
+        ('GameUiPinningEnabled', ['点单顺序', '食材', '酒水']),
+        ('RecipeVariantEnabled', ['列表置顶', '厨具', '加料配方']),
+        ('CookerHighlightEnabled', ['订单颜色', '能做', '厨具']),
+        ('SeatHighlightEnabled', ['订单颜色', '客人座位']),
+        ('OrderHighlightEnabled', ['订单栏', '投掷送餐']),
+        ('OrderColorBandEnabled', ['订单卡', '专注窗口', '订单颜色']),
+      ]) {
+        final owner = find.byKey(ValueKey('$prefix$setting'));
+        final note = find.byWidgetPredicate(
+          (widget) =>
+              widget is Text &&
+              words.every((word) => widget.data?.contains(word) == true),
+        );
+        await read(find.descendant(of: owner, matching: note));
+      }
+      final slider = find.descendant(
+        of: find.byKey(ValueKey('$prefix-highlight-color-count')),
+        matching: find.byType(FSlider),
+      );
+      await reveal(tester, slider);
+      expect(slider.hitTestable(), findsOneWidget);
+      expect(find.textContaining('每种颜色对应一笔$kind订单'), findsNothing);
+      for (var i = 0; i < 2; i++) {
+        final picker = find.descendant(
+          of: find.byKey(ValueKey('$prefix-order-highlight-color-$i')),
+          matching: find.byKey(const ValueKey('color-picker-open')),
+        );
+        await reveal(tester, picker);
+        expect(picker.hitTestable(), findsOneWidget);
+        expect(find.textContaining('第 ${i + 1} 组的$kind订单使用此色'), findsNothing);
+        // 实际打开再取消，确认去掉说明后仍可从该组的调色按钮进入弹窗。
+        await tester.tap(picker);
+        await tester.pumpAndSettle();
+        final cancel = find.byKey(const ValueKey('color-picker-cancel'));
+        await tester.ensureVisible(cancel);
+        await tester.pumpAndSettle();
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+      }
+    }
+    expect(model.changes, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   Future<void> saveNumber(WidgetTester tester, String key, String value) async {
     final owner = find.byKey(ValueKey(key));
     await reveal(tester, owner);
@@ -174,37 +250,20 @@ void main() {
   testWidgets('失败与重新安排上限仍同步原共享字段，两个并发数保持独立且验证各自边界', (tester) async {
     final model = _ConfigurationModel();
     await open(tester, model, gameUi: false);
-    await saveNumber(tester, 'normal-autoMaxStepRetries', '6');
+    await saveNumber(tester, 'shared-autoMaxStepRetries', '6');
     expect(model.changes.last, {'autoMaxStepRetries': 6});
     expect(
       tester
           .widget<IntegerSetting>(
-            find.byKey(const ValueKey('normal-autoMaxStepRetries')),
+            find.byKey(const ValueKey('shared-autoMaxStepRetries')),
           )
           .title,
-      '同一步骤失败上限（共享）',
+      '同一步骤失败上限',
     );
-    await reveal(tester, find.byKey(const ValueKey('rare-autoMaxStepRetries')));
+    expect(find.byKey(const ValueKey('rare-autoMaxStepRetries')), findsNothing);
     expect(
-      tester
-          .widget<IntegerSetting>(
-            find.byKey(const ValueKey('rare-autoMaxStepRetries')),
-          )
-          .value,
-      6,
-    );
-    await saveNumber(tester, 'rare-autoMaxStepRetries', '4');
-    await reveal(
-      tester,
       find.byKey(const ValueKey('normal-autoMaxStepRetries')),
-    );
-    expect(
-      tester
-          .widget<IntegerSetting>(
-            find.byKey(const ValueKey('normal-autoMaxStepRetries')),
-          )
-          .value,
-      4,
+      findsNothing,
     );
     await saveNumber(tester, 'normal-autoNormalConcurrency', '6');
     await saveNumber(tester, 'rare-autoRareConcurrency', '4');
@@ -216,13 +275,12 @@ void main() {
     expect(model.profile['autoRareConcurrency'], 4);
     // 最大值仍由上面的真实方向键路径验证，只删除重复占高的范围/教程文字。
     expect(find.text('1–4 单 · 步进 1 单 · 方向键精调'), findsNothing);
-    await saveNumber(tester, 'rare-autoMaxRollbacks', '0');
+    await saveNumber(tester, 'shared-autoMaxRollbacks', '0');
     expect(model.changes.last, {'autoMaxRollbacks': 0});
-    await reveal(tester, find.byKey(const ValueKey('normal-autoMaxRollbacks')));
     expect(
       tester
           .widget<IntegerSetting>(
-            find.byKey(const ValueKey('normal-autoMaxRollbacks')),
+            find.byKey(const ValueKey('shared-autoMaxRollbacks')),
           )
           .value,
       0,
@@ -230,16 +288,21 @@ void main() {
     expect(
       tester
           .widget<IntegerSetting>(
-            find.byKey(const ValueKey('normal-autoMaxRollbacks')),
+            find.byKey(const ValueKey('shared-autoMaxRollbacks')),
           )
           .title,
-      '重新安排次数上限（共享）',
+      '重新安排次数上限',
     );
   });
 
-  testWidgets('游戏辅助总开关独立共享，关闭不清空分项并仍可配置全部十项偏好', (tester) async {
+  testWidgets('游戏辅助总开关独立共享，关闭不清空分项并仍可配置亮条等偏好', (tester) async {
     final model = _ConfigurationModel();
-    model.profile = {...model.profile, 'gameUiEnabled': true};
+    model.profile = {
+      ...model.profile,
+      'gameUiEnabled': true,
+      'normalGameUiPinningEnabled': true,
+      'rareGameUiPinningEnabled': true,
+    };
     final before = Map.of(model.profile);
     await open(tester, model, gameUi: true);
     await setToggle(tester, 'gameUiEnabled');
@@ -247,17 +310,26 @@ void main() {
     expect(model.profile, {...before, 'gameUiEnabled': false});
     for (final prefix in ['normal', 'rare']) {
       for (final suffix in [
-        'GameUiPinningEnabled',
         'RecipeVariantEnabled',
+        'GameUiPinningEnabled',
         'CookerHighlightEnabled',
         'SeatHighlightEnabled',
         'OrderHighlightEnabled',
+        'OrderColorBandEnabled',
       ]) {
         final key = '$prefix$suffix';
         final expected = model.profile[key] != true;
         await setToggle(tester, key);
         expect(model.changes.last, {key: expected});
         expect(model.profile['gameUiEnabled'], isFalse);
+        if (suffix == 'GameUiPinningEnabled' && !expected) {
+          final child = toggle('${prefix}RecipeVariantEnabled');
+          expect(tester.widget<FSwitch>(child).enabled, isFalse);
+          expect(
+            tester.widget<FSwitch>(child).value,
+            model.profile['${prefix}RecipeVariantEnabled'],
+          );
+        }
       }
     }
     expect(model.localChanges, isEmpty);
@@ -476,14 +548,14 @@ void main() {
               '#E785B4',
             );
           } else {
-            await saveNumber(tester, 'rare-autoMaxRollbacks', '5');
+            await saveNumber(tester, 'shared-autoMaxRollbacks', '5');
             expect(model.changes.last, {'autoMaxRollbacks': 5});
             final saves = model.changes.length;
             // 页面只保留两项关键短提示；它们仍完整换行，不挤压滑块，也不通过
             // maxLines裁切假装简洁。详细恢复规则已归帮助，阅读不产生配置写入。
             for (final entry in const {
-              'rare-step-failure-help': '启用出错暂停时生效；首次失败计入。',
-              'rare-replanning-help': '达到上限即暂停；0 表示不自动重新安排。',
+              'shared-step-failure-help': '启用出错暂停时生效；首次失败计入。',
+              'shared-replanning-help': '达到上限即暂停；0 表示不自动重新安排。',
             }.entries) {
               final help = find.byKey(ValueKey(entry.key));
               await reveal(tester, help);

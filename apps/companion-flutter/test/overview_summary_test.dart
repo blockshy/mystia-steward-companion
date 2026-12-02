@@ -85,6 +85,30 @@ void main() {
   Finder cell(String type, String column, int row) =>
       find.byKey(ValueKey('overview-stock-$type-$column-$row'));
 
+  testWidgets('准备菜单按精确配方显示缺锅，同名做法可区分，关闭或断线后撤回', (tester) async {
+    final model = readyModel();
+    model.catalog['recipes'] = [
+      {'id': 1, 'recipeId': 101, 'name': '同名菜'},
+      {'id': 1, 'recipeId': 102, 'name': '同名菜'},
+    ];
+    model.snapshot['prepMenuMissingCookers'] = [
+      {'cookerType': '蒸锅', 'recipeId': 101, 'foodId': 1},
+      {'cookerType': '蒸锅', 'recipeId': 102, 'foodId': 1},
+      {'cookerType': '烧烤架', 'recipeId': 103, 'foodId': 2},
+    ];
+    await mount(tester, model);
+    expect(find.text('备餐菜单缺少厨具'), findsOneWidget);
+    expect(find.text('同名菜（配方 #101）、同名菜（配方 #102）'), findsOneWidget);
+    expect(find.text('料理 #2'), findsOneWidget);
+    model.connected = false;
+    await mount(tester, model);
+    expect(find.text('备餐菜单缺少厨具'), findsNothing);
+    model.connected = true;
+    model.snapshot.remove('prepMenuMissingCookers');
+    await mount(tester, model);
+    expect(find.text('备餐菜单缺少厨具'), findsNothing);
+  });
+
   String quantity(WidgetTester tester, String type, int row) => tester
       .widget<Text>(
         find.descendant(

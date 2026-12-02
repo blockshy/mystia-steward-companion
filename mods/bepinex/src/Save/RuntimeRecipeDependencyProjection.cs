@@ -4,7 +4,8 @@ internal sealed record RuntimeRecipeDescriptor(
     int RecipeId,
     int FoodId,
     IReadOnlyList<int> IngredientIds,
-    string Cooker);
+    string Cooker,
+    float? BaseCookTime = null);
 
 internal sealed record RuntimeRecipeDependencyClosure(
     IReadOnlyList<int> IngredientIds,

@@ -69,6 +69,27 @@ var components = Fixture.Components(); var snapshot = Fixture.Snapshot();
 var inputBefore = snapshot.ToJsonString(); var oracle = Expected(components, snapshot);
 Check(oracle["recommendations"]!.AsArray()[0]!["executionPlans"]!.AsArray().Count > 1, "基准必须有真实完整备选");
 var expectedDisplay = Clone(oracle); expectedDisplay.Remove("normalExecutionTargets");
+// 调度并发与游戏内置顶只改变下一次调度或辅助目标。整场推荐在相同经营现场与数据下
+// 必须复用；同菜行数仍参与外层输出签名，逐单缓存另负责无需求解的兼容行裁剪。
+{
+    var preferences = JsonNode.Parse(components.PreferencesJson)!.AsObject();
+    var catalog = RuntimeDataNormalizer.Build(JsonNode.Parse(components.CatalogJson)!.AsObject());
+    string OrderKey(JsonObject? source = null) => BusinessQueries.BuildOrderInput(source ?? snapshot, catalog, preferences, new(), new()).ToOrderCacheKey();
+    var original = OrderKey();
+    preferences["autoNormalConcurrency"] = 6;
+    preferences["normalGameUiPinningEnabled"] = false;
+    Check(OrderKey() == original, "修改调度或游戏辅助不应使整场推荐失效");
+    preferences["rareOrderColorBandEnabled"] = true;
+    preferences["normalOrderColorBandEnabled"] = false;
+    Check(OrderKey() == original, "分别切换订单色条必须命中原整场推荐缓存");
+    preferences["recipeVariantLimitPerBase"] = 1;
+    Check(OrderKey() != original, "扁平兼容行必须按当前显示上限重新发布");
+    // 锅列表暂不可读时仍须比较完整的原始业务事实，但视觉偏好不成为整场缓存输入。
+    var missingSnapshot = Clone(snapshot); missingSnapshot["recommendationState"] = null;
+    var missingRuntime = OrderKey(missingSnapshot);
+    preferences["rareOrderColorBandEnabled"] = false;
+    Check(OrderKey(missingSnapshot) == missingRuntime && missingRuntime != original, "现场暂缺时色条不应改变推荐键或冒用完整现场的键");
+}
 using (var client = new WorkerProcessClient(Options(workerPath, dotnet)) { DiagnosticsEnabled = true })
 {
     var invalidations = 0;
@@ -89,6 +110,12 @@ using (var client = new WorkerProcessClient(Options(workerPath, dotnet)) { Diagn
     Check(hot.DisplayUnchanged && hot.Reused && hot.ResultRevision == first.ResultRevision && hot.ComponentUpdates == 0, "热请求不重传目录/展示");
     Check(hot.SummaryJson.Span.SequenceEqual(first.SummaryJson.Span), "诊断开关不改变输出");
     Check(JsonNode.Parse(hot.DiagnosticsJson.Span)!["stages"]!.AsArray().Count == 0, "关闭诊断不收集细阶段");
+    var visualProfile = JsonNode.Parse(components.PreferencesJson)!.AsObject();
+    visualProfile["rareOrderColorBandEnabled"] = false; visualProfile["normalOrderColorBandEnabled"] = true;
+    var restyled = await client.EvaluateOrdersAsync(components with { PreferencesJson = visualProfile.ToJsonString() },
+        snapshot.ToJsonString(), "[]", 102);
+    Check(restyled.Reused && restyled.DisplayUnchanged && restyled.ResultRevision == hot.ResultRevision
+        && restyled.SummaryJson.Span.SequenceEqual(hot.SummaryJson.Span), "真 Worker 应对顶部色条变更零重算并复用相同的执行摘要");
     // 修改调用方解析出的摘要不能影响缓存；正文为空时调用方保留此前相同revision的展示字节。
     var mutable = JsonNode.Parse(hot.SummaryJson.Span)!.AsObject(); mutable.Clear();
     var third = await client.EvaluateOrdersAsync(components, snapshot.ToJsonString(), "[]", 103);
@@ -96,6 +123,54 @@ using (var client = new WorkerProcessClient(Options(workerPath, dotnet)) { Diagn
     snapshot["nightBusiness"]!["orders"]![0]!["patienceRemainingRatio"] = 0.123;
     var observation = await client.EvaluateOrdersAsync(components, snapshot.ToJsonString(), "[]", 104);
     Check(observation.DisplayUnchanged && observation.Reused, "等待条观察不重复计算");
+    // 同时存在普客与稀客时切换同一实物锅的忙闲。整场正文、修订与执行摘要都应复用，
+    // 回复仍绑定新输入版本；换成另一型号时必须重新求解。
+    var operating = Clone(snapshot);
+    client.DiagnosticsEnabled = true;
+    var rules = new JsonObject {
+        ["status"] = "ready", ["activeTimedBuffIds"] = new JsonArray(), ["lockedRecipeIds"] = new JsonArray(),
+        ["menuRecipeIds"] = new JsonArray(101), ["sealedIngredientIds"] = new JsonArray(), ["sealedIngredientTagIds"] = new JsonArray(),
+        ["extraCookTagIds"] = new JsonArray(), ["freeCook"] = false, ["ingredientCostMultiplier"] = 1,
+        ["freeBeverage"] = false, ["beverageCostMultiplier"] = 1, ["signature"] = "fixture-clear",
+    };
+    operating["recommendationState"]!["nightCookingRules"] = rules;
+    var currentRules = await client.EvaluateOrdersAsync(components, operating.ToJsonString(), "[]", 1040);
+    Check(!currentRules.Reused && currentRules.ResultRevision > observation.ResultRevision, "本夜制作事实进入整场推荐键");
+    var cooker = operating["recommendationState"]!["placedCookers"]![0]!.AsObject();
+    cooker["automationAvailable"] = false;
+    cooker["automationAvailability"] = "Unavailable";
+    cooker["automationAvailabilityDiagnostic"] = "cooking";
+    cooker["unavailableReason"] = "制作中";
+    var busy = await client.EvaluateOrdersAsync(components, operating.ToJsonString(), "[]", 1041);
+    Check(busy.Reused && busy.DisplayUnchanged && busy.ResultRevision == currentRules.ResultRevision && busy.InputVersion == 1041
+        && busy.SummaryJson.Span.SequenceEqual(currentRules.SummaryJson.Span), "锅忙只更新调度帧，整场推荐零重算");
+    cooker["automationAvailable"] = true;
+    cooker["automationAvailability"] = "ExtractedResidual";
+    var freed = await client.EvaluateOrdersAsync(components, operating.ToJsonString(), "[]", 1042);
+    Check(freed.Reused && freed.DisplayUnchanged && freed.ResultRevision == busy.ResultRevision, "同一锅恢复可预约，沿用本夜整场结果");
+    Check(JsonNode.Parse(busy.DiagnosticsJson.Span)!["sameLayoutAvailabilityChanged"]!.GetValue<bool>() &&
+        JsonNode.Parse(freed.DiagnosticsJson.Span)!["sameLayoutAvailabilityChanged"]!.GetValue<bool>(),
+        "相邻有效帧的两次忙闲变化都可与真实复用回执对账");
+    cooker["cookerId"] = 5;
+    var replacement = await client.EvaluateOrdersAsync(components, operating.ToJsonString(), "[]", 1043);
+    Check(!replacement.Reused && replacement.ResultRevision > busy.ResultRevision, "原位更换同类厨具触发推荐更新");
+    Check(!JsonNode.Parse(replacement.DiagnosticsJson.Span)!["sameLayoutAvailabilityChanged"]!.GetValue<bool>(),
+        "原位换型号不能算作同一组厨具忙闲变化");
+    // 模拟同帧既开锅又扣料。整批确实失配时，只应标出进入推荐键的库存；
+    // 同一实物的预约状态仍可独立核对，不能误报成摆放或配方发生变化。
+    cooker["automationAvailable"] = false;
+    cooker["automationAvailability"] = "Unavailable";
+    operating["recommendationState"]!["ownedIngredientQty"]!["1"] = 98;
+    var simultaneous = await client.EvaluateOrdersAsync(components, operating.ToJsonString(), "[]", 10432);
+    var inputChanges = JsonNode.Parse(simultaneous.DiagnosticsJson.Span)!;
+    Check(!simultaneous.Reused && inputChanges["sameLayoutAvailabilityChanged"]!.GetValue<bool>() &&
+        inputChanges["changedRecommendationInputs"]!.AsArray().Select(x => x!.GetValue<string>())
+            .SequenceEqual(new[] { "ownedIngredientQty" }), "同帧开锅扣料由库存导致重新推荐");
+    rules["activeTimedBuffIds"] = new JsonArray(24);
+    rules["signature"] = "fixture-culture";
+    var changedBuff = await client.EvaluateOrdersAsync(components, operating.ToJsonString(), "[]", 1044);
+    Check(!changedBuff.Reused && changedBuff.ResultRevision > replacement.ResultRevision, "有效 BUFF 改变后重新推荐");
+    await WorkerCookerPreferenceTests.Run(client, Check);
     snapshot["nightBusiness"]!["orders"]![0]!["traceId"] = "R-0002";
     var newIdentity = await client.EvaluateOrdersAsync(components, snapshot.ToJsonString(), "[]", 105);
     var identityExpected = Expected(components, snapshot); identityExpected.Remove("normalExecutionTargets");

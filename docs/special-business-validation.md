@@ -1,8 +1,6 @@
 # 特殊经营验证
 
-更新日期：2026-11-07
-
-本文只记录特殊经营的自动化验证入口、实机证据范围和复测清单。规则事实见[特殊经营游戏规则](special-business-scenes-notes.md)，实现策略见[特殊经营实现](special-business-implementation.md)。具体任务的提交号、执行日志及测试结果另记交付记录，不因文档整理或历史压缩而重新声明为已验证。
+按改动涉及的挑战、阶段和订单类型选择以下用例，并在当前游戏与 Mod 版本上分别记录离线结果和游戏结果。各挑战的评价条件见[特殊经营游戏规则](special-business-scenes-notes.md)，执行策略见[特殊经营实现](special-business-implementation.md)。
 
 ## 自动化验证
 
@@ -12,7 +10,7 @@
 corepack pnpm audit:business
 ```
 
-该入口的 C# 差分使用 `tests/reference-client` 中冻结的 TS 纯计算基线，比较完整值树；本轮已核实的评分修正由独立原生规则适配器计算期望，冻结源文件保持不变。不能把仅运行旧算法的审计当成新实现通过。代表目录规模还要检查冷计算、库存/偏好更新与连续快照变化下的发布恢复。
+C# 差分与 `tests/reference-client` 中冻结的 TypeScript 基线比较完整值树。已修正的评分项由独立的原生规则适配器生成期望值。用有代表性的目录分别验证冷计算、库存或偏好变化、连续快照更新后的发布恢复。
 
 运行时分类、血池结算与厨具拓扑的聚合入口：
 
@@ -33,26 +31,14 @@ dotnet run --project tests/rare-order-identity-matching/RareOrderIdentityMatchin
 
 逐条断言由测试源码负责；完整分层和平台要求见[验证指南](validation-guide.md)。游戏成员或闭包变化时还必须按 [IL2CPP / IDA 分析工作流](il2cpp-analysis-workflow.md)重新取得证据。
 
-## 实机证据范围
+## 游戏内验证记录
 
-下列特殊经营场景记录来自 C# / Flutter 迁移前版本，保留用于后续明确授权时的复测规划。迁移实施中的离线差分、mock、HTTP 与构建结果，或当前分支普通经营的用户测试反馈，均不能自动将这些专项场景标为新版本闭环：
+在同一经营中记录可对照的最小字段。对外分享的样例使用合成值，记录之间保留相同的关联键。
 
-- 月都试炼 1/2/3 已逐场确认推荐与自动化正常；试炼 1 还闭环了合法 guest ID `0`、possessed/ordinary、辣椒水 modifier、捕获推进和 `(-1,None)` 保护期。
-- 寻找瑞灵踪迹已确认 challenge、剧情入口和订单链。当前实现已接入材料 `5002` 与控制身份，但仍需在最新构建完成下面列出的完整基础场景复测。
-- 其他场景只把具有完整日志、诊断和用户确认的路径标记为闭环；测试通过不能代替真实游戏评价和阶段推进。
-
-该状态用于规划复测，不是兼容性开关。未闭环路径继续按当前严格门禁 fail-closed，不增加宽松反射或文本回退。
-
-## 通用实机记录
-
-每次复测记录：
-
-- 游戏 build、BepInEx、Mod 版本和同时启用的其他 Mod；
-- challenge、阶段、经营 generation、订单 trace/lifecycle 和 concrete kind；
-- 原订单目标、执行目标、primary plan、加料和酒水；
-- 预期/实际评价、挑战进度与厨具状态；
-- 总日志和诊断包的时间范围；
-- 是否发生断线、切主设备、阶段开关变化、玩家手动接管或场景退出。
+- 游戏、BepInEx 和 Mod 版本，可能影响本用例的其他 Mod。
+- 挑战与阶段、经营代次、订单类型和同一生命周期的关联标识。
+- 原点单、执行方案、加料和酒水，预期与实际评价、阶段进度、厨具状态。
+- 覆盖相关动作的日志时间范围，以及断线、切主、玩家接管、开关变化或退场等条件。
 
 ## 怪诞料理大赛
 
@@ -81,7 +67,7 @@ dotnet run --project tests/rare-order-identity-matching/RareOrderIdentityMatchin
 
 ## Mizuchi
 
-基础场景最新构建仍需至少闭环：
+在寻找瑞灵踪迹场景核对以下路径：
 
 - 一笔 possessed 和一笔 ordinary 订单；
 - 一次持续的 `(-1,None)` 保护期；
@@ -89,7 +75,7 @@ dotnet run --project tests/rare-order-identity-matching/RareOrderIdentityMatchin
 - 捕获 HUD 推进与最终完成；
 - 错误 guest、错误 control、错误材料和 identity 漂移时无副作用。
 
-三场试炼回归至少各覆盖固定 control、材料 `5005`、原料理/酒水 Tag 和保护期。
+三场月都试炼各自核对固定 control、材料 `5005`、原料理与酒水 Tag、捕获推进和目标保护期。匹配时保留合法客人 ID `0`，与未指定目标的 `(-1,None)` 区分。
 
 ## 血池地狱
 
@@ -107,4 +93,4 @@ dotnet run --project tests/rare-order-identity-matching/RareOrderIdentityMatchin
 
 ## 完成标准
 
-只有自动化测试、运行时 identity、原生评价/进度和实机日志相互一致，才把路径标记为闭环。若证据不足，明确记录缺口并保持当前门禁；不能因为“看起来成功”降低验证条件。
+按挑战和阶段记录版本、已运行的用例及缺失证据。声称某一流程可完成时，需将同一订单的执行回执、游戏实际评价与挑战进度相互对齐。

@@ -31,15 +31,21 @@ internal sealed class CompanionDeviceAuthorityStore
     private CompanionAuthorityDisplayScope _displayScope = CompanionAuthorityDisplayScope.Empty;
     internal CompanionAuthorityDisplayScope DisplayScope => Volatile.Read(ref _displayScope);
     public const int ProtocolVersion = 1;
-    public const int ProfileSchemaVersion = 11;
-    private const int StoreSchemaVersion = 11;
+    public const int ProfileSchemaVersion = 16;
+    private const int StoreSchemaVersion = 16;
     private const int MaxDevices = 32;
     private static readonly TimeSpan OnlineTtl = TimeSpan.FromSeconds(20);
     private static readonly Regex ColorPattern = new("^#[0-9A-F]{6}$", RegexOptions.CultureInvariant);
+    // 新版将原来恒开的两种推荐来源变成独立扩展，两个开关都属于主设备共享配置。
+    private static readonly string[] NightEffectModuleFields = { "cookerEffectsModuleEnabled", "buffEffectsModuleEnabled" };
+    // 仅控制订单卡片顶部色条；旧版已分配颜色的卡片默认绘制，迁移不改描色和原生标记。
+    private static readonly string[] OrderColorBandFields = { "rareOrderColorBandEnabled", "normalOrderColorBandEnabled" };
     private static readonly HashSet<string> ProfileBooleanFields = new(StringComparer.Ordinal)
     {
         "automationEnabled",
         "gameUiEnabled",
+        "cookerEffectsModuleEnabled",
+        "buffEffectsModuleEnabled",
         "rareGameUiEnabled",
         "normalGameUiEnabled",
         "rareGuestParticipationModuleEnabled",
@@ -68,6 +74,8 @@ internal sealed class CompanionDeviceAuthorityStore
         "normalSeatHighlightEnabled",
         "rareOrderHighlightEnabled",
         "normalOrderHighlightEnabled",
+        "rareOrderColorBandEnabled",
+        "normalOrderColorBandEnabled",
     };
     // 仅用于校验及读取历史注册表；新协议会严格拒绝已退役的字段。
     private static readonly string[] LegacyFavoriteFields = { "autoPrepRecipeFavoritesOnly", "autoPrepBeverageFavoritesOnly",
@@ -100,6 +108,8 @@ internal sealed class CompanionDeviceAuthorityStore
         "totalCost",
         "profit",
         "beverageStock",
+        "cookTime",
+        "reorderChance",
     };
     /// <summary>新配置默认每类两组；普客冷色、稀客暖色，一种颜色对应一笔辅助订单。</summary>
     internal static readonly string[] DefaultRareHighlightPalette = { "#F2CA5C", "#EF856D" };
@@ -529,7 +539,7 @@ internal sealed class CompanionDeviceAuthorityStore
                     ?? throw new InvalidDataException("Device authority document is null.");
                 // 只迁移已知 v1–v10 存储，先验证原配置哈希与字段，再原子落盘新格式。
                 // 文件异常或未来版本不会进入迁移，也不会被空默认值覆盖。
-                if (data.Version is 1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10) data = MigrateLegacyVersion(data);
+                if (data.Version is >= 1 and < StoreSchemaVersion) data = MigrateLegacyVersion(data);
                 ValidateStoredData(data);
                 _data = data;
                 PublishDisplayScope(data);
@@ -561,7 +571,7 @@ internal sealed class CompanionDeviceAuthorityStore
         // 版本必须在原始 JSON 中明确为受支持整数；不推断缺省版本，也不接受字符串版本。
         var version = document.GetProperty("version");
         if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number)
-            || number is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or StoreSchemaVersion))
+            || number is < 1 or > StoreSchemaVersion)
             throw new InvalidDataException("Unsupported device authority document version.");
         _ = RequireString(document, "registryId");
         _ = RequireString(document, "primaryDeviceId");
@@ -592,7 +602,8 @@ internal sealed class CompanionDeviceAuthorityStore
     }
 
     /// <summary>
-    /// 将已验证的 v1–v10 设备配置一次性升级为 v11，舍弃已退役的收藏偏好并保留其余设置。
+    /// 将已验证的 v1–v15 设备配置一次性升级，保留历史排序与配色，并给原有色条补入显式开关。
+    /// v14 已有完整目标及模块开关，保留原十项目标的顺序、启停、方向和权重，仅升级配置修订。
     /// v1 仍按历史辅助分项推导新增总开关；v2 保留用户显式选择，不重新推导。
     /// 除已移除字段外，保留身份、主设备、自动化及全部有效偏好。
     /// 每个设备获得新 revision/hash 与待确认标识，旧 ACK 和旧写入凭据不能
@@ -607,6 +618,10 @@ internal sealed class CompanionDeviceAuthorityStore
         {
             var fields = device.Profile.EnumerateObject().ToDictionary(
                 property => property.Name, property => property.Value.Clone(), StringComparer.Ordinal);
+            foreach (var field in OrderColorBandFields) fields.Add(field, JsonSerializer.SerializeToElement(true));
+            // 旧客户端的厨具与 BUFF 效果始终参与推荐。迁移保持历史行为，并沿用原排序权重。
+            if (legacy.Version < 14)
+                foreach (var field in NightEffectModuleFields) fields.Add(field, JsonSerializer.SerializeToElement(true));
             if (legacy.Version == 1)
             {
                 var enabled = fields.Any(field => IsGameUiFeature(field.Key) && field.Value.GetBoolean());
@@ -639,9 +654,21 @@ internal sealed class CompanionDeviceAuthorityStore
                     preset = sort.GetProperty("preset").GetString(), objectives = retained,
                 });
                 // 删除无效评分项后保留其余八项的全部数值；历史可编辑预设仍按实际值标识为自定义。
-                fields["recommendationSortProfile"] = SortMatchesPreset(migratedSort)
+                fields["recommendationSortProfile"] = SortMatchesPreset(migratedSort, 11)
                     ? migratedSort : JsonSerializer.SerializeToElement(new { preset = "custom", objectives = retained });
             }
+            // 历史版本已严格校验过其目标全集。按键追加引擎预设中缺少的目标，
+            // 保留既有顺序和原始 JSON，尤其不能重复追加或覆盖 v12 已可编辑的耗时目标。
+            var oldSort = fields["recommendationSortProfile"];
+            var preset = oldSort.GetProperty("preset").GetString()!;
+            var objectives = oldSort.GetProperty("objectives").EnumerateArray().Select(item => item.Clone()).ToList();
+            var retainedKeys = objectives.Select(item => item.GetProperty("key").GetString()).ToHashSet(StringComparer.Ordinal);
+            foreach (var item in RecommendationEngine.BuildDefaultRecommendationSortProfile(preset)["objectives"]!.AsArray())
+                if (!retainedKeys.Contains(item!["key"]!.GetValue<string>()))
+                    objectives.Add(JsonSerializer.SerializeToElement(item));
+            fields["recommendationSortProfile"] = JsonSerializer.SerializeToElement(new {
+                preset, objectives,
+            });
             // v1–v4 保留各自单色并补足两色；v5 公共八色分别复制前三色，保留自定义顺序。
             if (legacy.Version < 6)
             {
@@ -832,9 +859,11 @@ internal sealed class CompanionDeviceAuthorityStore
         {
             throw new CompanionDeviceAuthorityException(400, "共享配置必须是 JSON 对象。");
         }
-        // 旧字段集合只允许磁盘迁移使用。所有 HTTP 请求严格接受 schema 11，
+        // 旧字段集合只允许磁盘迁移使用。所有 HTTP 请求严格接受当前 schema，
         // 不能把旧排序字段偷偷忽略，令调用方误认为已保存了不存在的设置。
         var fields = new HashSet<string>(ProfileFields, StringComparer.Ordinal);
+        if (schemaVersion < 16) fields.ExceptWith(OrderColorBandFields);
+        if (schemaVersion < 14) fields.ExceptWith(NightEffectModuleFields);
         if (schemaVersion < 11) fields.UnionWith(LegacyFavoriteFields);
         if (schemaVersion is 1 or 2) fields.Add("serviceOrderSortMode");
         if (schemaVersion == 1) fields.Remove("gameUiEnabled");
@@ -857,10 +886,8 @@ internal sealed class CompanionDeviceAuthorityStore
             foreach (var field in LegacyFavoriteFields) RequireBoolean(profile, field);
         foreach (var field in ProfileBooleanFields)
         {
-            if (schemaVersion == 1 && field == "gameUiEnabled" || schemaVersion < 5 && field == "rareGuestParticipationModuleEnabled") continue;
-            if (schemaVersion < 9 && field is ("rareGameUiEnabled" or "normalGameUiEnabled")) continue;
-            if (schemaVersion < 10 && field == "rareGuestParticipationAutoResumeEnabled") continue;
-            RequireBoolean(profile, field);
+            // 借助对应版本已核验的字段全集，确保只校验该版本真正声明的布尔开关。
+            if (fields.Contains(field)) RequireBoolean(profile, field);
         }
 
         RequireInteger(profile, "autoRareConcurrency", 1, 4);
@@ -915,6 +942,8 @@ internal sealed class CompanionDeviceAuthorityStore
         if (schemaVersion < 4) RequireStringChoice(value, "preset", "balanced", "resources", "profit", "simple");
         else RequireStringChoice(value, "preset", "balanced", "resources", "profit", "simple", "custom");
         var keys = new HashSet<string>(ObjectiveKeys, StringComparer.Ordinal);
+        if (schemaVersion < 12) keys.Remove("cookTime");
+        if (schemaVersion < 13) keys.Remove("reorderChance");
         if (schemaVersion < 5) keys.Add("cookerAvailable");
         var objectives = value.GetProperty("objectives");
         if (objectives.ValueKind != JsonValueKind.Array || objectives.GetArrayLength() != keys.Count)
@@ -942,7 +971,7 @@ internal sealed class CompanionDeviceAuthorityStore
             RequireStringChoice(objective, "direction", "asc", "desc");
         }
         if (schemaVersion >= 4 && value.GetProperty("preset").GetString() != "custom" && !SortMatchesPreset(value, schemaVersion))
-            throw new CompanionDeviceAuthorityException(400, "固定评分预设不能修改参数，请使用自定义模式。");
+            throw new CompanionDeviceAuthorityException(400, "固定评分预设的参数不匹配。");
     }
 
     /// <summary>
@@ -967,7 +996,11 @@ internal sealed class CompanionDeviceAuthorityStore
             .ToDictionary(item => item.GetProperty("key").GetString()!, StringComparer.Ordinal);
         return value.GetProperty("objectives").EnumerateArray().All(item =>
         {
-            var rule = expected[item.GetProperty("key").GetString()!];
+            var key = item.GetProperty("key").GetString()!;
+            // 这些目标已在上层完整校验过范围、启停与方向。v15 的预设只约束八个基础目标，
+            // v12–v14 按原本的定义核对当时已引入的经营效果参数，避免升级接受损坏的固定预设。
+            if (schemaVersion >= 15 && key is "cookTime" or "reorderChance") return true;
+            var rule = expected[key];
             return item.GetProperty("enabled").GetBoolean() == rule.GetProperty("enabled").GetBoolean()
                 && item.GetProperty("weight").GetInt32() == rule.GetProperty("weight").GetInt32()
                 && item.GetProperty("direction").GetString() == rule.GetProperty("direction").GetString();

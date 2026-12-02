@@ -39,6 +39,8 @@ internal sealed record GameFocusOverlayContent
     /// <summary>仅决定材料标签是否附带观测库存；与是否显示基础材料或加料分别控制。</summary>
     public bool ShowStock { get; init; } = true;
     public bool ShowCooker { get; init; } = true;
+    /// <summary>新旧配置均默认展示厨具的基准耗时；只在已显示厨具且该型号有实测参数时使用。</summary>
+    public bool ShowCookTime { get; init; } = true;
     public bool ShowBeverage { get; init; } = true;
     public bool RareFirst { get; init; }
     // 主设备同步的阅读偏好。只截取服务器返回的方案数及每份方案的配方数，绝不传入推荐评分或动作调度。
@@ -75,7 +77,8 @@ internal sealed record GameFocusOverlayGroup(string Prefix, IReadOnlyList<GameFo
 
 /// <summary>不可变托管卡片数据。标题状态、正文标签与实体图片分离，不解析拼接文本猜测业务含义。</summary>
 internal sealed record GameFocusOverlayRow(string Identity, string Heading, IReadOnlyList<string> AvatarKeys,
-    IReadOnlyList<GameFocusOverlayTag> Badges, string? HighlightHex, IReadOnlyList<GameFocusOverlayGroup> Groups);
+    IReadOnlyList<GameFocusOverlayTag> Badges, string? HighlightHex, IReadOnlyList<GameFocusOverlayGroup> Groups,
+    string? BudgetLabel = null, bool KeepHeightWhileRefreshing = false, bool ShowColorBand = true);
 
 /// <summary>场景代次决定内容归属，资源代次决定图片归属；不把上一代图像冒充当前资源。</summary>
 internal sealed record GameFocusOverlayFrame(bool Visible, long Generation, string MediaGeneration,

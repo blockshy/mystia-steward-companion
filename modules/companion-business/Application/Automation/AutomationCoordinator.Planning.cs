@@ -32,7 +32,14 @@ public sealed partial class AutomationCoordinator
             var requiresTarget = cooking || delivery || J.Str(state["cookingJobId"]).Length > 0;
             var policy = SpecialBusinessRules.BuildWirePolicy(special, J.Str(order["specialBusinessRole"]), _businessGeneration);
             var target = ResolveNormalTarget(order, state, policy, requiresTarget, out var targetError);
-            if (targetError.Length > 0) { AutomationMachine.Waiting(state, "ensure-cooking", targetError, nowMs); continue; }
+            if (targetError.Length > 0)
+            {
+                AutomationMachine.Waiting(state, "ensure-cooking", targetError, nowMs);
+                // 固定原单的制作被封印或缺料时，已确认可交付的原单酒水仍可独立推进。
+                // 特殊目标可能替换菜酒，两者不能在这里拆配。
+                if (force || J.Bool(special?["active"]) || !beverage || delivery || !CanServeFixedOrderBeverage(order)) continue;
+                cooking = false;
+            }
             if (HasExpiredHandoff(state, order)) { AutomationMachine.Detail(state, "旧目标成品等待人工处理；同一订单不会重复开锅。", nowMs); continue; }
             if (!beverage && !cooking && !completionReady && !delivery) continue;
             var cookerName = target is not null ? J.Str(target["cookerName"]) : "";
@@ -51,8 +58,13 @@ public sealed partial class AutomationCoordinator
             JsonObject? slot = null;
             if (cooking)
             {
-                slot = Reserve(pool, cookerName);
-                if (slot is null) { AutomationMachine.Waiting(state, "ensure-cooking", "等待完整厨具快照及可用的精确控制器预约。", nowMs); continue; }
+                slot = Reserve(pool, cookerName, EligibleModels(target));
+                if (slot is null)
+                {
+                    cooking = false;
+                    AutomationMachine.Waiting(state, "ensure-cooking", "等待能达到推荐评价的厨具空闲。", nowMs);
+                    if (!beverage && !completionReady && !delivery) continue;
+                }
             }
             var completion = force || J.Bool(preferences["autoNormalCompleteOrder"])
                 && (completionReady || beverage || J.Bool(preferences["autoNormalDeliverFood"]));
@@ -94,14 +106,38 @@ public sealed partial class AutomationCoordinator
             var targets = PickRareTargets(item, preferences);
             var needsRecipe = J.Bool(preferences["autoPrepStartCooking"]) && !J.Bool(state["prepared"]) && !J.Bool(order["hasServedFood"]);
             var needsBeverage = J.Bool(preferences["autoPrepTakeBeverage"]) && !J.Bool(state["beverageHandled"]) && !J.Bool(order["hasServedBeverage"]);
-            // 与原候选处理一致：新开锅不能用另一份宽松候选补齐当前主方案缺少的必要部分。
-            if (targets.Recipe is null && needsRecipe || targets.Beverage is null && needsBeverage)
+            var nightRules = snapshot["recommendationState"]?["nightCookingRules"] != null;
+            var servedDrink = order["servedBeverageId"];
+            if (nightRules && needsRecipe && J.Bool(order["hasServedBeverage"]))
+            {
+                // 最后一瓶已经离库仍属于本桌。制作依赖整单评价，须核实桌上的实际酒和本次推荐一致。
+                var primary = J.Objects(item["executionPlans"]).FirstOrDefault();
+                if (!TryIngredientInteger(servedDrink, 0, out var id) || J.Num(primary?["beverage"]?["beverage"]?["id"], -1) != id)
+                {
+                    AutomationMachine.Waiting(state, "ensure-cooking", "等待确认桌上已送酒水与当前推荐。", nowMs);
+                    continue;
+                }
+            }
+            // 已绑定的锅次可继续收菜。若库存因刚开锅变化导致临时没有配酒方案，先收成品，
+            // 随后用桌上真实料理重新配酒，而不是阻塞锅次或改用别单的候选。
+            var collectCommitted = nightRules && !needsRecipe && targets.Beverage == null && needsBeverage
+                && !J.Bool(order["hasServedFood"]) && J.Bool(state["prepared"])
+                && FindJob(state, order, J.Objects(snapshot["automationCookingJobs"])) != null;
+            if (targets.Recipe is null && needsRecipe || targets.Beverage is null && needsBeverage && !collectCommitted)
             {
                 AutomationMachine.Waiting(state, "match-order", RareMissingTargetReason(item), nowMs);
                 continue;
             }
             state["recipeTarget"] ??= J.Clone(targets.Recipe);
-            state["beverageTarget"] ??= J.Clone(targets.Beverage);
+            if (nightRules && J.Bool(order["hasServedBeverage"]) && TryIngredientInteger(servedDrink, 0, out var servedId))
+            {
+                // 收到的真实酒水只用于对账与展示，hasServedBeverage 始终阻止下一次送酒。
+                var known = J.Objects(_input.Data["beverages"]).FirstOrDefault(drink => J.Num(drink["id"], -1) == servedId);
+                state["beverageTarget"] = J.Object(("beverageId", servedId), ("beverageName", J.Str(known?["name"])));
+            }
+            else if (nightRules && needsBeverage && (J.Bool(order["hasServedFood"]) || CanRefreshUnstartedRareTarget(state, order)))
+                state["beverageTarget"] = J.Clone(targets.Beverage);
+            else state["beverageTarget"] ??= J.Clone(targets.Beverage);
             var policy = SpecialBusinessRules.BuildWirePolicy(special, J.Str(order["specialBusinessRole"]), _businessGeneration);
             var requiresRecipe = !J.Bool(order["hasServedFood"]) && (J.Str(state["cookingJobId"]).Length > 0
                 || (J.Bool(preferences["autoPrepStartCooking"]) || force) && !J.Bool(state["prepared"])
@@ -122,7 +158,7 @@ public sealed partial class AutomationCoordinator
             var recipeTarget = state["recipeTarget"] as JsonObject;
             var beverageTarget = state["beverageTarget"] as JsonObject;
             var cooking = (J.Bool(preferences["autoPrepStartCooking"]) || force) && !J.Bool(state["prepared"]) && !J.Bool(order["hasServedFood"]);
-            var beverage = (J.Bool(preferences["autoPrepTakeBeverage"]) || force) && !J.Bool(state["beverageHandled"]) && !J.Bool(order["hasServedBeverage"]);
+            var beverage = !collectCommitted && (J.Bool(preferences["autoPrepTakeBeverage"]) || force) && !J.Bool(state["beverageHandled"]) && !J.Bool(order["hasServedBeverage"]);
             var cookingError = CookingDeferral(order, recipeTarget);
             // 稀客与普客都在物理预约之前核对基础材料及逐份加料。上一单消耗库存后，即使
             // 推荐尚未替换目标，也只能等待或独立送酒，不能占住锅位后反复提交必然缺料的开锅。
@@ -137,8 +173,12 @@ public sealed partial class AutomationCoordinator
             // 保温箱供给由主线程按精确成品事务提交，不占用物理厨具；普通生产仍须预约槽位。
             if (cooking && J.Str(recipeTarget?["foodSupplySource"]) != "stored")
             {
-                slot = Reserve(pool, J.Str(recipeTarget?["cookerName"]), normalDemand);
-                if (slot is null) cooking = false;
+                slot = Reserve(pool, J.Str(recipeTarget?["cookerName"]), EligibleModels(recipeTarget), normalDemand);
+                if (slot is null)
+                {
+                    cooking = false;
+                    cookingError = "等待能达到推荐评价的厨具空闲。";
+                }
             }
             if (!preflight && !cooking && !beverage)
             {
@@ -191,6 +231,7 @@ public sealed partial class AutomationCoordinator
             - _pending.Values.Count(p => p.Action == "complete-normal" && J.Bool(p.Payload["autoStartCooking"]));
         if (remaining <= 0) return reserved;
         var snapshot = _input.Snapshot;
+        var unavailable = ReservedCookingSlots();
         foreach (var (key, order) in SortedOrders("normal"))
         {
             var state = _states[key];
@@ -202,11 +243,11 @@ public sealed partial class AutomationCoordinator
             // 稀客的虚拟占位；库存或目标更新后下一轮自然重新评估，不保留永久黑名单。
             if (error.Length > 0 || NormalIngredientDeferral(order, target).Length > 0) continue;
             var cooker = target is null ? J.Str(FindRecipe(order)?["cooker"]) : J.Str(target["cookerName"]);
-            var unavailable = new HashSet<int>(_usedCookers);
-            unavailable.UnionWith(reserved);
-            var slot = Cookers.FindAvailableAutomationCookerSlot(pool, Cookers.NormalizeCookerName(cooker), unavailable);
+            var slot = Cookers.FindAvailableAutomationCookerSlot(pool, Cookers.NormalizeCookerName(cooker), unavailable, EligibleModels(target));
             if (slot is null) continue;
-            reserved.Add((int)J.Num(slot["controllerIndex"]));
+            var index = (int)J.Num(slot["controllerIndex"]);
+            reserved.Add(index);
+            unavailable.Add(index);
             if (reserved.Count >= remaining) break;
         }
         return reserved;
@@ -235,6 +276,23 @@ public sealed partial class AutomationCoordinator
             }
             var policy = SpecialBusinessRules.BuildWirePolicy(_input.Snapshot["specialBusiness"], J.Str(order["specialBusinessRole"]), _businessGeneration);
             var payload = J.Obj(J.Clone(continuation.Payload));
+            // 预检回执不锁定下一帧的 BUFF 或合格型号。续接仍须匹配最新唯一主方案，
+            // 且保持原本预约的型号、格位和料理加料身份；否则让常规规划重新预约。
+            if (continuation.Action == "prepare-rare" && J.Bool(payload["autoStartCooking"])
+                && _input.Snapshot["recommendationState"]?["nightCookingRules"] is JsonObject rules)
+            {
+                var input = _input.Recommendations;
+                var rows = J.Objects(input.Rows).Where(row => OrderKey("rare", J.Obj(row["order"])) == J.Str(state["orderKey"])).Take(2).ToArray();
+                if (!input.IsCurrent || input.Pending || !string.IsNullOrEmpty(input.Error) || rows.Length != 1) continue;
+                var latest = PickRareTargets(rows[0], _input.Preferences);
+                if (latest.Recipe == null || !SameRecipe(latest.Recipe, payload)
+                    || (payload["expectedServedBeverageId"] != null && J.Num(payload["expectedServedBeverageId"], -2) !=
+                        (J.Bool(order["hasServedBeverage"]) ? J.Num(order["servedBeverageId"], -2) : -1))
+                    || !J.Numbers(latest.Recipe["extraIngredientIds"]).SequenceEqual(J.Numbers(payload["extraIngredientIds"]))
+                    || (J.Bool(payload["autoTakeBeverage"]) && J.Num(latest.Beverage?["beverageId"], -2) != J.Num(payload["beverageId"], -1))
+                    || (J.Str(payload["foodSupplySource"]) != "stored" && (J.Str(payload["expectedNightCookingRuleSignature"]) != J.Str(rules["signature"])
+                        || !J.Numbers(latest.Recipe["eligibleCookerIds"]).Contains(J.Num(payload["expectedCookerId"], -1))))) continue;
+            }
             if (J.Str(payload["specialTargetSignature"]) != J.Str(policy["specialTargetSignature"])
                 || J.Num(payload["specialTargetRevision"]) != J.Num(policy["specialTargetRevision"])) continue;
             payload["autoTakeBeverage"] = J.Bool(payload["autoTakeBeverage"]) && !J.Bool(state["beverageHandled"]) && !J.Bool(order["hasServedBeverage"]);
@@ -259,15 +317,13 @@ public sealed partial class AutomationCoordinator
                 var pool = Cookers.BuildAutomationCookerPool(runtime);
                 var oldIndex = (int)J.Num(payload["cookerControllerIndex"], -1);
                 var slot = J.Objects(pool["slots"]).FirstOrDefault(x => J.Num(x["controllerIndex"]) == oldIndex
+                    && (payload["expectedCookerId"] == null || J.Num(x["cookerId"], -2) == J.Num(payload["expectedCookerId"]))
                     && J.Str(x["controllerIdentity"]) == J.Str(payload["cookerControllerIdentity"])
                     && J.Num(J.Obj(x["gridPosition"])["x"]) == J.Num(payload["cookerGridX"])
                     && J.Num(J.Obj(x["gridPosition"])["y"]) == J.Num(payload["cookerGridY"])
                     && J.Num(J.Obj(x["gridPosition"])["z"]) == J.Num(payload["cookerGridZ"]));
-                var reservedByAnotherRequest = _pending.Values.Any(p =>
-                    J.Bool(p.Payload["autoStartCooking"]) && J.Num(p.Payload["cookerControllerIndex"], -1) == oldIndex
-                    || p.ContinuationPayload is JsonObject reservedPayload && J.Bool(reservedPayload["autoStartCooking"]) && J.Num(reservedPayload["cookerControllerIndex"], -1) == oldIndex);
-                if (slot is null || reservedByAnotherRequest) payload["autoStartCooking"] = false;
-                else _usedCookers.Add(oldIndex);
+                // 当前续接已经出队，只需排除其他命令和本周期可能实际开过锅的槽。
+                if (slot is null || ReservedCookingSlots().Contains(oldIndex)) payload["autoStartCooking"] = false;
             }
             if (!J.Bool(payload["autoStartCooking"])) ClearReservation(payload);
             if (continuation.Action == "prepare-rare" && !J.Bool(payload["autoStartCooking"]) && !J.Bool(payload["autoTakeBeverage"])) continue;
@@ -279,14 +335,16 @@ public sealed partial class AutomationCoordinator
         && !_awaitingBeverageSnapshot.Contains(key)
         && !J.Bool(state["completed"]) && J.Num(state["nextAttemptAtMs"]) <= nowMs && !_pending.Values.Any(x => x.StateKey == key);
 
-    private JsonObject? Reserve(JsonObject pool, string cookerName, ISet<int>? reserved = null)
+    /// <summary>新快照只接受求解器签发的型号集合；缺少许可按空集合等待。</summary>
+    private JsonNode? EligibleModels(JsonObject? target) => target?["eligibleCookerIds"]
+        ?? (_input.Snapshot["recommendationState"] is JsonObject runtime && runtime.ContainsKey("nightCookingRules") ? new JsonArray() : null);
+
+    private JsonObject? Reserve(JsonObject pool, string cookerName, JsonNode? eligibleModels, ISet<int>? reserved = null)
     {
         if (!J.Bool(pool["snapshotComplete"]) || cookerName.Length == 0) return null;
-        var unavailable = new HashSet<int>(_usedCookers);
+        var unavailable = ReservedCookingSlots();
         if (reserved is not null) unavailable.UnionWith(reserved);
-        var slot = Cookers.FindAvailableAutomationCookerSlot(pool, Cookers.NormalizeCookerName(cookerName), unavailable);
-        if (slot is not null) _usedCookers.Add((int)J.Num(slot["controllerIndex"]));
-        return slot;
+        return Cookers.FindAvailableAutomationCookerSlot(pool, Cookers.NormalizeCookerName(cookerName), unavailable, eligibleModels);
     }
 
     private void AddCommand(List<JsonObject> commands, string key, string action, JsonObject payload, long nowMs,
@@ -312,19 +370,23 @@ public sealed partial class AutomationCoordinator
         var rule = SpecialBusinessRules.BuildOrderRule(special, role);
         error = J.Str(rule["blockingReason"]);
         if (error.Length > 0) return null;
-        if (!SpecialBusinessRules.RequiresNormalTarget(special, role)) return null;
+        var specialTarget = SpecialBusinessRules.RequiresNormalTarget(special, role);
+        var verifiedRules = _input.Snapshot["recommendationState"] is JsonObject runtime && runtime.ContainsKey("nightCookingRules");
+        if (!specialTarget && (!verifiedRules || !requiresRecipe)) return null;
         if (J.Str(J.Obj(rule["foodTarget"])["enforcement"]) == "require" && J.Arr(J.Obj(rule["foodTarget"])["tags"]).Count > 0 && J.Str(policy["specialTargetSignature"]).Length == 0)
         { error = "特殊经营料理目标缺少有效经营代际或目标身份。"; return null; }
-        if (state["executionTarget"] is JsonObject locked && J.Num(state["executionTargetBusinessGeneration"]) == _businessGeneration
+        // 一旦产生锅次，必须按锁存目标收菜；等待开锅期间随当前推荐重新取得许可。
+        var committed = J.Bool(state["prepared"]) || J.Str(state["cookingJobId"]).Length > 0 || J.Bool(state["foodDelivered"]);
+        if ((!verifiedRules || committed) && state["executionTarget"] is JsonObject locked && J.Num(state["executionTargetBusinessGeneration"]) == _businessGeneration
             && J.Str(locked["specialTargetSignature"]) == J.Str(policy["specialTargetSignature"])
             && J.Num(locked["specialTargetRevision"]) == J.Num(policy["specialTargetRevision"])) return J.Obj(J.Clone(locked));
         if (!requiresRecipe) { error = "特殊经营料理执行目标未在执行前锁存。"; return null; }
         var targets = _input.NormalExecutionTargets;
         if (!targets.IsCurrent || targets.Pending || !string.IsNullOrEmpty(targets.Error))
-        { error = "特殊经营执行目标尚未取得当前输入的有效结果。"; return null; }
+        { error = "等待当前订单与制作规则的有效执行目标。"; return null; }
         var selections = J.Objects(targets.Rows).Where(x => J.Str(x["orderKey"]) == J.Str(state["orderKey"])).Take(2).ToArray();
         if (selections.Length != 1 || selections[0]["target"] is not JsonObject target)
-        { error = selections.Length == 1 ? J.Str(selections[0]["message"], "当前特殊经营没有可执行目标。") : "特殊经营执行目标缺失或不唯一。"; return null; }
+        { error = selections.Length == 1 ? Nonempty(J.Str(selections[0]["message"]), "当前订单没有可执行的制作目标。") : "当前订单的执行目标缺失或不唯一。"; return null; }
         error = J.Str(selections[0]["message"]);
         if (error.Length > 0) return null;
         var next = J.Obj(J.Clone(target));
@@ -356,6 +418,11 @@ public sealed partial class AutomationCoordinator
         if (signature.Length == 0) return "特殊经营料理目标缺少有效经营代际或目标身份。";
         if (!required) { state["recipeTarget"] = null; state["recipeTargetSignature"] = ""; state["recipeTargetRevision"] = 0; return ""; }
         var current = state["recipeTarget"] as JsonObject;
+        if (CanRefreshUnstartedRareTarget(state, order) && _input.Snapshot["recommendationState"]?["nightCookingRules"] != null)
+        {
+            current = J.Clone(recommended) as JsonObject;
+            state["recipeTarget"] = current;
+        }
         bool Valid(JsonObject? value) => value is not null && SpecialBusinessRules.MatchesFoodTarget(value["foodTags"], targetRule)
             && !IsRejected(value, targetRule["tags"]);
         if (Valid(current))
@@ -436,13 +503,20 @@ public sealed partial class AutomationCoordinator
         var drink = beverageCandidate is null ? null : J.Obj(beverageCandidate["beverage"]);
         var extras = food is null ? Array.Empty<double>() : J.Objects(food["extraIngredients"]).Select(x => J.Num(x["id"])).ToArray();
         // 主方案缺少本轮动作所需的任一部分时停止，保留原有完整性约束。
-        if ((needRecipe && recipe is null) || (needBeverage && drink is null)) return (null, null);
+        // 已交付的一侧可以只有原生实物事实，不强求它还能从库存重新制作或领用。
+        var order = item["order"];
+        if (needRecipe && recipe is null && !J.Bool(order?["hasServedFood"])
+            || needBeverage && drink is null && !J.Bool(order?["hasServedBeverage"])) return (null, null);
         var target = needRecipe && recipe is not null ? J.Object(("recipeId", recipe["recipeId"]), ("foodId", recipe["id"]),
             ("recipeName", recipe["name"]), ("cookerName", recipe["cooker"]), ("extraIngredientIds", J.Array(extras)),
             ("foodTags", food!["activeTags"]), ("foodProductionKind", food["productKind"]), ("foodSupplySource", food["supplySource"]),
             ("productionFoodId", J.Obj(food["productionRecipe"])["id"]),
             ("preferenceFallback", !J.Bool(food["meetsRequiredFood"]))) : null;
-        if (target is not null) CopyPolicy(target, SpecialBusinessRules.EmptyWirePolicy());
+        if (target is not null)
+        {
+            CopyPolicy(target, SpecialBusinessRules.EmptyWirePolicy());
+            if (plan.ContainsKey("eligibleCookerIds")) target["eligibleCookerIds"] = J.Clone(plan["eligibleCookerIds"]);
+        }
         return (target, needBeverage && drink is not null ? J.Object(("beverageId", drink["id"]), ("beverageName", drink["name"])) : null);
     }
 

@@ -2,14 +2,14 @@
 
 Flutter 客户端的平台边界，不包含业务 HTTP 或自动化许可判断。Pigeon 源为 `pigeons/platform.dart`，通过锁定 Dart 执行 `dart run pigeon --input pigeons/platform.dart` 生成 Dart/C++/Kotlin；生成文件与源一起纳管。
 
-仓库根 `scripts/flutter-workspace.mjs --sdk-root <锁定SDK> --task format-check` 只读检查格式；`--task generated-check` 在全新的 `temp/pigeon-check-*` 目录复制输入/依赖锁，从零生成三种语言并标准格式化生成的 Dart，然后逐字节比较生产文件。失败时保留差异证据，不自动覆盖纳管输出。更新 Pigeon 后需对生成 Dart 执行同 SDK 的 `dart format`。
+按[本地开发](../../docs/local-development.md)设置 `MYSTIA_FLUTTER_SDK_ROOT` 后，从仓库根运行 `corepack pnpm flutter:format-check` 检查格式；`corepack pnpm flutter:generated-check` 在全新的 `temp/pigeon-check-*` 目录复制输入/依赖锁，从零生成三种语言并标准格式化生成的 Dart，然后逐字节比较生产文件。失败时保留差异证据，不自动覆盖纳管输出。更新 Pigeon 后需对生成 Dart 执行同 SDK 的 `dart format`。
 
 - Windows runner 显式编译 `windows/platform_bridge.cpp`、`windows/portable_storage.cpp` 与 Pigeon C++；提供窗口/托盘、F8/RS 焦点切换、F10 穿透恢复、保留句柄的游戏进程监视、单实例与 v2 控制通道。内置客户端使用 `%LOCALAPPDATA%/mystia-steward-companion/flutter-v1`，独立包使用实际 EXE 旁的 `client-data/`。
 - 独立包以专用 EXE 名与 `portable-client-v1.manifest` 确定模式，原生启动在控制激活及窗口恢复前核对程序树；拒绝公共目录根部、缺失/修改/混装载荷及链接，权限失败不回退 AppData。首次初始化由用户选择，不能因为目录可写就直接生成身份；用户操作见[独立客户端](../../docs/standalone-client.md)，分发格式见[发布流程](../../docs/local-release.md#独立-windows-分发契约)。
 - Windows 身份密钥使用当前用户 DPAPI，Android 使用 AndroidKeyStore AES-GCM 与应用 no-backup 目录。密文损坏时读、覆盖和删除均报错并保留原文件；普通偏好采用原子写入、持久化回读。
 - `CompanionPlatform.writePreferences` 串行合并顶层字段，只有原生和 Dart 两次回读一致才完成 Future。设备同步层必须等待此 Future，再发送精确 ACK。
 - `HistoryMigration` 仅接收用户明确提供的 schemaVersion 1 JSON 偏好文件；严格白名单及数值/枚举校验，旧 1/0 布尔值规范化。不读取浏览器数据库，不导入 Token、clientId 或任何自动化运行开关。此入口与便携首次初始化时的旧 Flutter 原生存储导入相互独立。
-- `GamepadInputController` 只解释纯输入快照；失焦、断开和首次连接要求回中，边缘动作不连发，方向键使用初始延时与重复间隔。LB/RB 切换主页面，LT/RT 切换当前页面横向 Tab；扳机不模拟滚动，同时按下两侧扳机不导航，释放并重新按下才产生新动作。Windows 原生负责 F8/RS，Flutter 不重复处理这两个切换入口。
+- `GamepadInputController` 只解释纯输入快照；失焦、断开和首次连接要求回中，边缘动作不连发，方向键使用初始延时与重复间隔。LB/RB 切换主页面，LT/RT 切换当前页面的工作区，打开下拉期间暂停切换；扳机不模拟滚动，同时按下两侧扳机不导航，释放并重新按下才产生新动作。Windows 原生负责 F8/RS，Flutter 不重复处理这两个切换入口。
 
 ## 便携首次初始化
 
@@ -43,4 +43,4 @@ ACK 为 `mystia-companion-v2:ok:<pid>:<creationTimeFileTimeU64>\n`，仅表示�
 
 Android Keystore 真机故障恢复、硬件手柄、多显示器/DPI 和真实游戏焦点切换仍须在对应设备环境验证，不能由上述测试推导通过。
 
-便携清单、双 ZIP、打包事务、生产 Win32 和最终程序启动的分层验证集中在[验证指南](../../docs/validation-guide.md#独立-windows-客户端验证)。各测试只记录本次实际执行的项目；普通构建和平台 Dart 测试不隐含原生初始化或跨电脑凭据可用性。
+便携清单、双 ZIP、打包事务、生产 Win32 和最终程序启动的分层验证集中在[验证指南](../../docs/validation-guide.md#独立-windows-客户端验证)。

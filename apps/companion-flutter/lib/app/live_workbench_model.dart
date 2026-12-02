@@ -23,6 +23,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   final _gameMedia = GameMediaController();
   CompanionSession? _session;
   CompanionState _state = const CompanionState();
+  List<DataMap> _orderColors = const [];
   StreamSubscription<CompanionState>? _states;
   StreamSubscription<PlatformEvent>? _platformEvents;
   Timer? _resourceTimer;
@@ -115,6 +116,11 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   DataMap get snapshot => _state.snapshot?.json ?? const {};
   @override
   DataMap get serviceOrders => _state.serviceOrders;
+  @override
+  List<DataMap> serviceDiagnostics({required bool rare}) =>
+      _state.serviceDiagnostics(normal: !rare);
+  @override
+  List<DataMap> get orderColors => _orderColors;
   @override
   DataMap get business => {
     ...?_state.displayBusiness?.json,
@@ -555,6 +561,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
     await _session?.close();
     if (_disposed) throw StateError('客户端已关闭。');
     _state = const CompanionState();
+    _orderColors = const [];
     _resources.clear();
     _resourceResultQueries.clear();
     _resourceQueries.clear();
@@ -629,6 +636,9 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       final oldSessionId = snapshot['automationSessionId'];
       final wasConnected = connected;
       _state = state;
+      // 可见卡片共享同一份已按现场成员筛过的颜色。场中多桌同时重绘只核对一次成员，
+      // 断线或换会话由同一状态发布立即清空，不让旧诊断借用上一场配色。
+      _orderColors = state.orderColors;
       if (wasConnected && !state.connected) {
         // 断线后可能恢复到完全相同的游戏会话与场景。保留可见页面的订阅意图，
         // 但撤销旧在途读取身份，恢复时首读不能被旧连接尚未结束的单飞挡住。
@@ -1196,47 +1206,32 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
   }
 
   /// 评分控件只传被调整的目标及叶字段，完整列表由队列读取最新配置后生成。
-  /// 预设由 updateSortMode 一次替换整套排序规则，避免多个中间 CAS 状态。
+  /// 依照出队时的模式校验本次修改，保证模式切换不会替正在保存的权重改写其他目标。
   @override
   Future<void> updateSortObjective(String key, DataMap changes) {
     final patch = Map<String, Object?>.of(changes);
-    return _queueProfile((current) {
-      final sort = object(current['recommendationSortProfile']);
-      if (sort['preset'] != 'custom') {
-        throw StateError('评分模式已经变化，请先切换为自定义再调整参数。');
-      }
-      final objectives = records(sort['objectives']);
-      if (objectives.where((item) => item['key'] == key).length != 1 ||
-          patch.keys.any(
-            (field) => !{'weight', 'enabled', 'direction'}.contains(field),
-          )) {
-        throw ArgumentError('评分目标或字段无效，请刷新设置后重试。');
-      }
-      return {
+    return _queueProfile(
+      (current) => {
         ...current,
-        'recommendationSortProfile': {
-          ...sort,
-          'objectives': [
-            for (final item in objectives)
-              item['key'] == key ? {...item, ...patch} : item,
-          ],
-        },
-      };
-    });
+        'recommendationSortProfile': mergeSortObjective(
+          object(current['recommendationSortProfile']),
+          key,
+          patch,
+        ),
+      },
+    );
   }
 
   /// 模式变更同样进入共享配置队列：自定义读取出队时的最新目标集合，不能由页面
-  /// 携带旧目标列表覆盖先前保存；预设切换一次替换整套固定值，不经过中间状态。
+  /// 携带旧目标列表覆盖先前保存。固定预设只控制常规评分，经营效果沿用同一修订中的值。
   @override
   Future<void> updateSortMode(String mode) => _queueProfile(
     (current) => {
       ...current,
-      'recommendationSortProfile': mode == 'custom'
-          ? {
-              ...object(current['recommendationSortProfile']),
-              'preset': 'custom',
-            }
-          : CompanionProfile.sortPreset(mode),
+      'recommendationSortProfile': CompanionProfile.selectSortMode(
+        object(current['recommendationSortProfile']),
+        mode,
+      ),
     },
   );
 
@@ -1454,6 +1449,10 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
       snapshot['automationSessionId'],
     );
     final intent = (scope, jsonEncode(desired), _focusMirrorExplicitIntent);
+    DataMap contentFor(DataMap settings) => gameFocusContentForHost(
+      object(desired['content']),
+      object(settings['content']),
+    );
     if (_focusMirrorAttempt == intent) return _focusMirrorTail;
     _focusMirrorAttempt = intent;
     bool current() =>
@@ -1497,10 +1496,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
           final decision = _resources[path] ?? const <String, Object?>{};
           if (!gameFocusOverlayConfirmed(decision)) return;
           final settings = object(decision['settings']);
-          if (mapEquals(
-                object(settings['content']),
-                object(desired['content']),
-              ) &&
+          if (mapEquals(object(settings['content']), contentFor(settings)) &&
               settings['theme'] == desired['theme'])
             return;
           attemptedRevision = decision['revision']! as int;
@@ -1510,7 +1506,10 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
           final response = await session.api.write(
             path,
             authorityRevision: session.state.authority?.authorityRevision,
-            body: {'expectedRevision': attemptedRevision, 'changes': desired},
+            body: {
+              'expectedRevision': attemptedRevision,
+              'changes': {...desired, 'content': contentFor(settings)},
+            },
           );
           if (!current()) return;
           requireOperationSuccess(response);
@@ -1530,7 +1529,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
               gameFocusOverlayConfirmed(newer) &&
               mapEquals(
                 object(newerSettings['content']),
-                object(desired['content']),
+                contentFor(newerSettings),
               ) &&
               newerSettings['theme'] == desired['theme'])
             return;
@@ -1545,10 +1544,7 @@ class LiveWorkbenchModel extends WorkbenchModel with WidgetsBindingObserver {
                 final confirmed = _resources[path] ?? const <String, Object?>{};
                 final actual = object(confirmed['settings']);
                 if (gameFocusOverlayConfirmed(confirmed) &&
-                    mapEquals(
-                      object(actual['content']),
-                      object(desired['content']),
-                    ) &&
+                    mapEquals(object(actual['content']), contentFor(actual)) &&
                     actual['theme'] == desired['theme'])
                   return;
               }

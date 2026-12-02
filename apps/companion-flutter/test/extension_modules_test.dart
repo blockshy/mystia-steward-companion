@@ -6,15 +6,20 @@ import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart' as material;
 import 'package:mystia_steward_companion/app/workbench_model.dart';
 import 'package:mystia_steward_companion/features/extension_modules.dart';
+import 'package:mystia_steward_companion/features/profile_controls.dart';
 import 'package:mystia_steward_companion/features/tools.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/module_switch_row.dart';
+import 'package:mystia_steward_companion/ui/page_toolbar.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
+import 'package:mystia_steward_companion/ui/steward_select.dart';
 
+import 'support/select_option.dart';
 import 'support/fixture_model.dart';
 
 /// 记录页面真正发出的本机偏好、资源订阅和写入；不提供游戏进程或实际 HTTP。
 class _ModuleModel extends FixtureModel {
+  _ModuleModel({super.desktop});
   int cancellations = 0;
   final localWrites = <DataMap>[];
   Completer<void>? writeGate;
@@ -112,13 +117,13 @@ void main() {
       // 检查真实控件边界到结果列表的距离，防止滚动区和工具栏重复叠加底部留白。
       expect(
         tester.getRect(list).top - tester.getRect(field).bottom,
-        closeTo(8, .01),
+        closeTo(pageToolbarGap, .01),
       );
       expect(tester.takeException(), isNull);
     });
   }
 
-  testWidgets('五个模块 Tab 始终可见；默认停用不读取，查看设备可保存本机工具开关', (tester) async {
+  testWidgets('本机工具和共享模块页签均可访问，查看设备可保存本机工具开关', (tester) async {
     final model = _ModuleModel();
     model.authority = {'currentDeviceIsPrimary': false};
     final profile = Map.of(model.profile);
@@ -127,6 +132,17 @@ void main() {
     expect(find.text('模块管理'), findsNothing);
     expect(find.text('自动化'), findsOneWidget);
     expect(find.text('游戏界面辅助'), findsOneWidget);
+    await tap(tester, '厨具与 BUFF');
+    for (final module in NightEffectModule.values) {
+      final control = tester.widget<FSwitch>(toggle(module.title));
+      expect(control.value, isTrue);
+      expect(control.enabled, isFalse);
+    }
+    for (final setting in tester.widgetList<IntegerSetting>(
+      find.byType(IntegerSetting),
+    )) {
+      expect(setting.onSave, isNull);
+    }
     for (final module in extensionModules) {
       expect(module.enabled(model.localPreferences), isFalse);
       expect(
@@ -168,6 +184,85 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final width in [390.0, 627.0, 1280.0]) {
+    testWidgets('效果扩展在 ${width}px 独立启停并编辑同一份推荐权重', (tester) async {
+      final model = _ModuleModel(desktop: width != 390);
+      // 模拟上一版 profile，两个新增字段应各自沿用开启状态。
+      model.profile = Map.of(model.profile);
+      for (final module in NightEffectModule.values) {
+        model.profile.remove(module.preferenceKey);
+      }
+      await open(tester, model, width: width, scale: 1.5);
+      await tap(tester, '厨具与 BUFF');
+      expect(find.text('自定义'), findsNothing);
+      expect(find.text('均衡'), findsNothing);
+      for (final module in NightEffectModule.values) {
+        final other = NightEffectModule.values.singleWhere(
+          (entry) => entry != module,
+        );
+        final previous = other.enabled(model.profile);
+        final switchFinder = toggle(module.title);
+        expect(tester.widget<FSwitch>(switchFinder).value, isTrue);
+        await tester.ensureVisible(switchFinder);
+        await tester.tap(switchFinder);
+        await tester.pumpAndSettle();
+        expect(module.enabled(model.profile), isFalse);
+        expect(other.enabled(model.profile), previous);
+      }
+      // 两种来源都关闭时也可预先编辑；固定预设不阻拦经营参数，也不会被自动切换成自定义。
+      final row = find.byKey(const ValueKey<Object?>('reorderChance'));
+      final weight = find.descendant(
+        of: row,
+        matching: find.byType(IntegerSetting),
+      );
+      await tester.ensureVisible(weight);
+      final setting = tester.widget<IntegerSetting>(weight);
+      await setting.onSave!(68);
+      await tester.pumpAndSettle();
+      final direction = tester.widget<StewardSelect<String>>(
+        find.descendant(of: row, matching: find.byType(StewardSelect<String>)),
+      );
+      direction.onChanged('asc');
+      await tester.pumpAndSettle();
+      final score = object(model.profile['recommendationSortProfile']);
+      expect(score['preset'], 'balanced');
+      expect(
+        records(score['objectives'])
+            .singleWhere((item) => item['key'] == 'reorderChance')['direction'],
+        'asc',
+      );
+
+      // 宽屏必须将三个控件压入一行；窄屏用整行滑轨，缩放时留给方向足够空间。
+      final bounds = tester.getRect(row);
+      final track = tester.getRect(
+        find.descendant(of: row, matching: find.byType(FSlider)),
+      );
+      final selector = tester.getRect(
+        find.descendant(of: row, matching: find.byType(StewardSelect<String>)),
+      );
+      if (width >= 1000) {
+        expect((track.center.dy - selector.center.dy).abs(), lessThan(1));
+      } else if (width == 390) {
+        expect(track.top, greaterThanOrEqualTo(selector.bottom - 1));
+      }
+      expect(track.width, greaterThan(75));
+      expect(bounds.height, lessThan(120));
+      expect(find.text('预计制作耗时'), findsOneWidget);
+      expect(find.text('料理喜好'), findsNothing);
+      expect(tester.widget<IntegerSetting>(weight).value, 68);
+      expect(
+        records(
+          object(model.profile['recommendationSortProfile'])['objectives'],
+        ).singleWhere((item) => item['key'] == 'cookTime')['weight'],
+        55,
+      );
+      expect(model.localWrites, isEmpty);
+      expect(model.reads, isEmpty);
+      expect(model.writes, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('隐藏模块停止读取，外部停用保留当前 Tab 并清除库存选择', (tester) async {
     final model = _ModuleModel();
     model.localPreferences = {
@@ -178,14 +273,14 @@ void main() {
     active.value = false;
     await tester.pumpAndSettle();
     expect(model.cancellations, greaterThan(before));
-    await tap(tester, '可接取');
+    await chooseSelectValue(tester, 'mission-status-select', 'available');
     expect(model.reads.length, reads);
     active.value = true;
     await tester.pumpAndSettle();
     expect(model.reads.last, '/missions/available');
     await tap(tester, '库存修改');
     await tap(tester, '蘑菇');
-    expect(find.text('已选 1 项'), findsOneWidget);
+    expect(find.bySemanticsLabel('设置已选食材 1 项'), findsOneWidget);
     final filter = find.descendant(
       of: find.byWidgetPredicate(
         (widget) => widget is StewardField && widget.title == '筛选名称',
@@ -197,10 +292,10 @@ void main() {
     model.publish();
     await tester.pumpAndSettle();
     expect(find.text('库存修改模块已停用'), findsOneWidget);
-    expect(find.text('已选 1 项'), findsNothing);
+    expect(find.bySemanticsLabel('设置已选食材 1 项'), findsNothing);
     await tester.tap(toggle('启用库存修改模块'));
     await tester.pumpAndSettle();
-    expect(find.text('已选 1 项'), findsNothing);
+    expect(find.bySemanticsLabel('设置已选食材 1 项'), findsNothing);
     expect(
       tester.widget<EditableText>(filter).controller.text,
       '蘑菇',
@@ -216,7 +311,10 @@ void main() {
       final active = await open(tester, model);
       await tap(tester, '库存修改');
       await tap(tester, '蘑菇');
-      await tap(tester, '设置已选 1 项');
+      final apply = find.byKey(const ValueKey('inventory-bulk-confirm'));
+      await tester.ensureVisible(apply);
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
       if (hide) {
         active.value = false;
       } else {

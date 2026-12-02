@@ -3,6 +3,7 @@ import 'package:forui/forui.dart';
 
 import '../app/workbench_model.dart';
 import '../ui/components.dart';
+import '../ui/order_scroll_controller.dart';
 import '../ui/menu_item_content.dart';
 import '../ui/page_activity.dart';
 import '../ui/steward_style.dart';
@@ -28,6 +29,7 @@ const serviceFocusPreferences = <String, String>{
   'serviceFocusShowStock': '显示材料库存',
   'serviceFocusShowExtras': '显示加料',
   'serviceFocusShowCooker': '显示厨具',
+  'serviceFocusShowCookTime': '显示厨具基准耗时',
   'serviceFocusShowBeverage': '显示酒水',
 };
 
@@ -53,7 +55,7 @@ class ServiceFocusPage extends StatefulWidget {
 }
 
 class _ServiceFocusPageState extends State<ServiceFocusPage> {
-  final _scroll = ScrollController();
+  final _scroll = OrderScrollController();
   String? _saving;
   String? _failure;
   WorkbenchModel get model => widget.model;
@@ -120,7 +122,15 @@ class _ServiceFocusPageState extends State<ServiceFocusPage> {
       });
     final displayed = [for (final entry in indexed) entry.$2];
     final barriers = records(model.automation['safetyBarriers']);
-    final visibleFields = serviceFocusPreferences.keys.skip(2).any(_show);
+    // 耗时和库存只修饰已有字段，单独开启时不会产生新的制作行。
+    final visibleFields = serviceFocusPreferences.keys
+        .skip(2)
+        .any(
+          (key) =>
+              key != 'serviceFocusShowCookTime' &&
+              key != 'serviceFocusShowStock' &&
+              _show(key),
+        );
     final special = object(model.snapshot['specialBusiness']);
     final planActivity = servicePlanActivity(
       connected: model.connected,
@@ -150,6 +160,11 @@ class _ServiceFocusPageState extends State<ServiceFocusPage> {
     ];
     // IndexedStack 保留本机设置和滚动 State，但只由可见专注页发布提示。
     // 完整规则与人工处理说明交给页头详情；正文仅保留实际订单与制作资料。
+    final rowIds = [
+      for (final (index, row) in displayed.indexed)
+        'focus-${row.rare ? 'rare' : 'normal'}-${row.item['presentationKey'] ?? index}',
+    ];
+    _scroll.beforeUpdate(rowIds);
     return PageActivityReporter(
       activity: !widget.active || messages.isEmpty
           ? null
@@ -206,14 +221,15 @@ class _ServiceFocusPageState extends State<ServiceFocusPage> {
           ], key: const ValueKey('service-focus-preferences')),
           if (model.connected) ...[
             for (var index = 0; index < displayed.length; index++)
-              _FocusOrder(
-                key: ValueKey(
-                  'focus-${displayed[index].rare ? 'rare' : 'normal'}-${displayed[index].item['presentationKey'] ?? index}',
+              KeyedSubtree(
+                key: _scroll.rowKey(rowIds[index]),
+                child: _FocusOrder(
+                  key: ValueKey(rowIds[index]),
+                  model: model,
+                  item: displayed[index].item,
+                  rare: displayed[index].rare,
+                  show: _show,
                 ),
-                model: model,
-                item: displayed[index].item,
-                rare: displayed[index].rare,
-                show: _show,
               ),
           ],
         ],
@@ -249,22 +265,29 @@ class _FocusOrder extends StatelessWidget {
         : object(item['executionBeverage']);
     // 新投影已经包含显示材料。只在读取旧结构的单项时联结完整配方与媒体目录。
     final grouped = hasServiceGroups(item);
-    final foodView = grouped || food.isEmpty
+    final blocked = !rare && serviceNormalBlocked(item);
+    final foodView = blocked || grouped || food.isEmpty
         ? null
-        : serviceFoodView(model, food, normal: !rare);
-    final drinkView = grouped || drink.isEmpty
+        : serviceFoodView(
+            model,
+            food,
+            normal: !rare,
+            plan: rare ? plan : null,
+            showCookTime: show('serviceFocusShowCookTime'),
+          );
+    final drinkView = blocked || grouped || drink.isEmpty
         ? null
         : serviceBeverageView(model, drink, normal: !rare);
     final block = order[rare ? 'automationBlockReason' : 'actionBlockReason'];
+    final assigned = serviceAssignedOrderColor(model, rare: rare, order: order);
     return Semantics(
       container: true,
       child: Container(
         margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
         decoration: BoxDecoration(
           // 专注列表与普通列表共用订单通道色，背景只受背景透明度影响。
           color: context.stewardPaint.surface(
-            serviceOrderHighlight(model, rare: rare, order: order),
+            assigned ?? OrderColorBand.neutralBackground,
             alpha: .11,
           ),
           borderRadius: BorderRadius.circular(6),
@@ -272,98 +295,112 @@ class _FocusOrder extends StatelessWidget {
             bottom: BorderSide(color: context.theme.colors.border),
           ),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ServiceOrderHeading(item, rare: rare, showKind: true),
-            if (show('serviceFocusShowOrderTags'))
-              MenuInfoGroup('点单', [
-                if (rare)
-                  OrderTag(
-                    '料理需求：${label(order['foodTag'])}',
-                    kind: OrderTagKind.request,
-                  )
-                else
-                  ServiceOriginalOrderTag(
-                    object(item['originalFood']),
-                    food: true,
-                    labelRole: true,
+        child: OrderColorBand(
+          color: serviceOrderColorBandEnabled(model, rare: rare)
+              ? assigned
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ServiceOrderHeading(item, rare: rare, showKind: true),
+                if (show('serviceFocusShowOrderTags'))
+                  MenuInfoGroup('点单', [
+                    if (rare)
+                      OrderTag(
+                        '料理需求：${label(order['foodTag'])}',
+                        kind: OrderTagKind.request,
+                      )
+                    else
+                      ServiceOriginalOrderTag(
+                        object(item['originalFood']),
+                        food: true,
+                        labelRole: true,
+                      ),
+                    if (rare)
+                      OrderTag(
+                        '酒水需求：${label(order['beverageTag'])}',
+                        kind: OrderTagKind.request,
+                      )
+                    else
+                      ServiceOriginalOrderTag(
+                        object(item['originalBeverage']),
+                        food: false,
+                        labelRole: true,
+                      ),
+                  ]),
+                // 占位只承载尚未到达的方案字段。当前点单、送达和已知阻断始终在其外立即展示。
+                ServicePlanRegion(
+                  item: item,
+                  placeholder: ServicePlanPlaceholder(
+                    visible:
+                        show('serviceFocusShowFood') ||
+                        show('serviceFocusShowCooker') ||
+                        show('serviceFocusShowBeverage') ||
+                        show('serviceFocusShowIngredients') ||
+                        show('serviceFocusShowExtras'),
                   ),
-                if (rare)
-                  OrderTag(
-                    '酒水需求：${label(order['beverageTag'])}',
-                    kind: OrderTagKind.request,
-                  )
-                else
-                  ServiceOriginalOrderTag(
-                    object(item['originalBeverage']),
-                    food: false,
-                    labelRole: true,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (item['presentationIssue'] is String)
+                        Text(
+                          label(item['presentationIssue']),
+                          style: StewardText.caption,
+                        )
+                      else if (blocked)
+                        ServiceBlockedOrder(item)
+                      else if (grouped)
+                        ServiceGroupedPlans(
+                          model,
+                          item,
+                          scope: PlanDisplayScope.focus,
+                          showField: show,
+                        )
+                      else if (rare && plans.isEmpty)
+                        const Text(
+                          '暂无主方案，请到稀客页查看阻断原因。',
+                          style: StewardText.caption,
+                        )
+                      else if (foodView == null && drinkView == null)
+                        const Text('料理与酒水方案尚未给出。', style: StewardText.caption)
+                      else
+                        ServicePlanBlock(
+                          food: foodView,
+                          drink: drinkView,
+                          showField: show,
+                          estimatedPrice: rare
+                              ? plan['estimatedPrice']
+                              : serviceNormalPairPrice(item, model),
+                          // 无分组的普客原单使用服务端对本桌执行菜酒确认的超额，不从余额另行推算。
+                          overBudget: rare ? null : item['overBudget'],
+                          recipes: [
+                            if (foodView != null)
+                              (
+                                base: foodView.ingredients,
+                                extras: foodView.extras,
+                              ),
+                          ],
+                        ),
+                    ],
                   ),
-              ]),
-            // 占位只承载尚未到达的方案字段。当前点单、送达和已知阻断始终在其外立即展示。
-            ServicePlanRegion(
-              pending: item['presentationPending'] == true,
-              placeholder: ServicePlanPlaceholder(
-                focusFields: [
-                  if (show('serviceFocusShowFood') ||
-                      show('serviceFocusShowCooker') ||
-                      show('serviceFocusShowBeverage'))
-                    '方案',
-                  if (show('serviceFocusShowIngredients') ||
-                      show('serviceFocusShowExtras'))
-                    '配方',
-                ],
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (item['presentationIssue'] is String)
-                    Text(
-                      label(item['presentationIssue']),
-                      style: StewardText.caption,
-                    )
-                  else if (grouped)
-                    ServiceGroupedPlans(
-                      model,
-                      item,
-                      scope: PlanDisplayScope.focus,
-                      showField: show,
-                    )
-                  else if (rare && plans.isEmpty)
-                    const Text('暂无主方案，请到稀客页查看阻断原因。', style: StewardText.caption)
-                  else if (foodView == null && drinkView == null)
-                    const Text('料理与酒水方案尚未给出。', style: StewardText.caption)
-                  else
-                    ServicePlanBlock(
-                      food: foodView,
-                      drink: drinkView,
-                      showField: show,
-                      estimatedPrice: rare
-                          ? plan['estimatedPrice']
-                          : serviceNormalPairPrice(item, model),
-                      // 无分组的普客原单使用服务端对本桌执行菜酒确认的超额，不从余额另行推算。
-                      overBudget: rare ? null : item['overBudget'],
-                      recipes: [
-                        if (foodView != null)
-                          (base: foodView.ingredients, extras: foodView.extras),
-                      ],
-                    ),
-                ],
-              ),
+                ),
+                if (plan['bucket'] == 'blocked')
+                  const Text('当前主方案不可执行。', style: StewardText.caption),
+                if (!blocked && values(item['blockedMessages']).isNotEmpty)
+                  Text(
+                    '阻断 · ${words(item['blockedMessages'])}',
+                    style: StewardText.caption,
+                  ),
+                if (order[rare ? 'automationAllowed' : 'canAutomate'] ==
+                        false &&
+                    label(block, '').isNotEmpty &&
+                    block != '暂不可自动处理')
+                  Text(label(block), style: StewardText.caption),
+              ],
             ),
-            if (plan['bucket'] == 'blocked')
-              const Text('当前主方案不可执行。', style: StewardText.caption),
-            if (values(item['blockedMessages']).isNotEmpty)
-              Text(
-                '阻断 · ${words(item['blockedMessages'])}',
-                style: StewardText.caption,
-              ),
-            if (order[rare ? 'automationAllowed' : 'canAutomate'] == false &&
-                label(block, '').isNotEmpty &&
-                block != '暂不可自动处理')
-              Text(label(block), style: StewardText.caption),
-          ],
+          ),
         ),
       ),
     );

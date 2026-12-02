@@ -142,6 +142,8 @@ run(process.execPath, ['tests/csharp-business-orders/normal-selection-cache.mjs'
 run(process.execPath, ['tests/csharp-business-orders/wacky-phase-three-cache.mjs']);
 // 只读普客备选按原阶段资格有界选择；与执行专用结果、冷算和热缓存逐项对照。
 run(process.execPath, ['tests/csharp-business-orders/normal-alternatives.mjs']);
+// 真实营业的规则快照只由新版生产者提供，冻结参考端没有等价计算；以独立原生语义断言补充。
+run(process.execPath, ['tests/csharp-business-orders/night-cooking-rules.mjs']);
 // 连续新快照下八笔怪诞普客须实际推进；旧身份、过期帧与到期租约不得因缓存恢复许可。
 run('dotnet', ['tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll', '--wacky-backlog']);
 // 送酒确认后先发布新快照，再由宿主重新规划开锅；持续输入中八身份必须各送一次酒并完成。

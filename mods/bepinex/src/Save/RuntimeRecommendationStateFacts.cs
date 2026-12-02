@@ -14,6 +14,8 @@ internal static class RuntimeRecommendationStateFacts
         ArgumentNullException.ThrowIfNull(source);
         var result = new RecommendationState
         {
+            // 全部集合在构造时已复制、冻结，增量基线可安全共享这个独立的纯值对象。
+            NightCookingRules = source.NightCookingRules,
             StoredDarkCuisineCount = source.StoredDarkCuisineCount,
             BeverageUnlockReadReady = source.BeverageUnlockReadReady,
             PlacedCookerSnapshotComplete = source.PlacedCookerSnapshotComplete,
@@ -85,6 +87,7 @@ internal static class RuntimeRecommendationStateFacts
         TypeNames = new List<string>(source.TypeNames),
         Name = source.Name,
         CookerId = source.CookerId,
+        NativeEffect = source.NativeEffect,
         DisplayName = source.DisplayName,
         Effect = source.Effect,
         MetadataStatus = source.MetadataStatus,

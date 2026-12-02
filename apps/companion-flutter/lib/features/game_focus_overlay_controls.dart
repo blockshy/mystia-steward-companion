@@ -139,8 +139,9 @@ class GameFocusOverlayControls extends StatelessWidget {
             ? (value) => _save({
                 'enabled': value,
                 if (value) ...{
-                  'content': gameFocusContentFromPreferences(
-                    model.localPreferences,
+                  'content': gameFocusContentForHost(
+                    gameFocusContentFromPreferences(model.localPreferences),
+                    object(settings['content']),
                   ),
                   'theme': gameFocusTheme(
                     model.localPreferences,

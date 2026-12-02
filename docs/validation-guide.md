@@ -1,6 +1,6 @@
 # 验证指南
 
-更新：2026-11-07。只把实际执行结果记为通过。Flutter 组件、真实 HTTP 隔离宿主、纯业务差分和原生受控测试各自证明不同边界；不互相替代。本文维护当前入口与证据要求，历史断言数量和某次本机结果留在对应验证记录中。
+从仓库根执行命令，先按[本地开发](local-development.md)准备锁定工具链。记录实际执行环境、输入和结果。组件布局、HTTP 宿主、纯业务差分、原生受控测试和真实游戏分别提供不同证据。
 
 ## 按改动选择
 
@@ -24,7 +24,7 @@
 
 游戏内专注显示另运行 `dotnet run --project tests/runtime-game-focus-overlay/RuntimeGameFocusOverlaySmoke.csproj -c Release -p:NuGetAudit=false`，以及构建正式契约宿主后运行 `dotnet tests/flutter-contracts/host/bin/Release/net6.0/FlutterContractsHost.dll --game-focus-overlay`。前者为托管UGUI模拟，验证图标缓存/分帧解码、紧凑卡片布局、永久输入穿透、外部位置尺寸和稳定帧开销；后者链接真实存储与订单投影，验证v2迁移、精确图片/颜色/内容过滤与身份隔离。两者均不连接游戏，不能代替真实游戏内绘制效果验收。
 
-新增功能按以下入口复核，完整命令与逐条断言以各测试工程为准：
+经营功能的隔离测试入口如下，完整命令和断言见相应工程。
 
 | 功能 | 隔离验证入口 |
 | --- | --- |
@@ -54,33 +54,15 @@ corepack pnpm audit:business
 
 公开仓库或没有私有引用的环境使用 `flutter:verify-unit`（排除 `production-http` 测试）与 `flutter:contracts-unit`。这是明确缩小的公共子集，不代表真实生产 HTTP、Mod 构建或原生平台已经验证。普通 CI 仅由 `.github/workflows/ci.yml` 的 `workflow_dispatch` 手动触发，推送或创建 PR 不会自动运行。
 
-真实HTTP宿主直接编译当前Mod reader/router/store，运行于.NET6，使用随机回环端口、独占临时目录与公开合成Token。游戏写入委托明确拒绝，不启动游戏。详情见[协议测试说明](../tests/flutter-contracts/README.md)。
+真实 HTTP 宿主编译生产 reader/router/store，在随机回环端口和独占目录中使用合成 Token；Unity 副作用由隔离环境拒绝。宿主运行库和离线恢复参数见[协议测试](../tests/flutter-contracts/README.md#执行)。额外检查恢复器事务时，将 `MYSTIA_BEPINEX_ARCHIVE` 指向锁定的原始 ZIP，运行 `pwsh -File tests/build-artifacts/bepinex-test-runtime-audit.ps1 -ArchivePath "$env:MYSTIA_BEPINEX_ARCHIVE"`。
 
-连接与诊断管理专项使用真实 BepInEx 配置保存。上述恢复脚本从锁定 #783 原始分发包验证整包及成员摘要，独立准备 `SemanticVersioning.dll`；正确缓存复用，错误缓存保留并报错。离线使用 `-ArchivePath <已下载原始ZIP>`，自定义目录使用 `-OutputDirectory` 并在宿主构建时传相同的 `-p:BepInExRuntimeDirectory`；完整发布构建入口自动调用恢复。具体约束见[协议测试说明](../tests/flutter-contracts/README.md#执行)。新包列举/删除、凭据更新及配置保存的正反向边界由完整 runner 一并执行。
-
-恢复脚本自身的隔离事务检查为 `pwsh -File tests/build-artifacts/bepinex-test-runtime-audit.ps1 -ArchivePath <锁定原始ZIP>`，覆盖空目录恢复、正确缓存复用、错误包拒绝、错误缓存保留和临时文件清理。该检查不运行发布 workflow、不清理用户工作区缓存；发布工作流与脚本策略另由 `node tests/github-actions/release-workflow-audit.mjs` 和 `node tests/flutter-release/release-policy-audit.mjs` 静态核对。
-
-Widget截图可设置 `MYSTIA_UI_FONT` 为本机中文字体文件、`MYSTIA_UI_EVIDENCE` 为临时输出目录；字体仅用于本机审阅，不打包。截图之外仍需断言命令次数、权限、焦点、滚动与状态边界。
-
-`audit:business` 还包含真实 DTO 的同次采集复用测试及聚合日志写入/轮换测试。人工大目录可用 `node tests/csharp-business-orders/benchmark.mjs --write-fixture` 准备，再运行 `node tests/csharp-business-orders/arrival-cache.mjs` 与 `dotnet tests/csharp-business-host/bin/Release/net6.0/CSharpBusinessHost.dll --load-stream --client-poll`。前者区分相同需求复用、无关客人变化和库存重算，后者在连续250/500ms输入中以750ms读取实际宿主；记录采样到的当前版本，不能据此声称测得Unity帧率。
-
-推荐搜索变更还运行 `tests/recommendation-pair-search`、`tests/native-evaluation` 和 `tests/runtime-koishi-rules`。分别验证精确 Top-K 对完整排序、已核实的原生评分与托管规则生命周期、实际字典读取器的完整性及异常撤销。旧 TypeScript 参考保持冻结；发生明确评分修正时，用独立原生期望适配对应入口，其余完整候选和 JSON 字段仍逐项比较，不允许把所有差异统称“预期变化”。
-
-`tests/recommendation-full-catalog` 允许以本机导出的完整运行时目录对冻结旧 DLL 和当前 DLL 使用同一个隔离宿主。游戏目录、资产和存档不提交测试仓；记录目录来源、完整性、输入及程序集摘要，逐场景保存结果、差异类别及独立原生校验。冷热缓存、库存/预算/偏好变更分开测量，正式性能在没有并行构建时多轮串行运行。累计托管分配、求解墙钟时间与游戏帧耗时分别表述。
-
-怪诞三阶段语义缓存与精确原点单过滤由 `tests/csharp-business-orders/wacky-phase-three-cache.mjs` 纳入默认门禁，覆盖身份重绑、重复ID、线索/映射/预算/资源失效。完整目录补充使用 `tests/recommendation-full-catalog/wacky-phase3.mjs`，要求提供显式旧新DLL和本机日志字段文件，逐项比较完整输出并独立检查目标标签、原点单、破盾条件及资源；日志没有提供的库存、预算和酒水必须标为构造数据。
-
-`tests/csharp-business-orders/food-cache-retention.mjs` 以32份旧最终投影填满真实缓存，再验证完整料理压缩驻留、冷/热可变树隔离、等价扣料、超容量拒绝与清空计数；`candidate-cache.mjs` 对比无缓存完整候选，区分酒水数量和食材零压力区间的等价变化，以及低库存、缺失字段、非数值、喜好、排除和规则变化。缓存节约不以缩减候选数量为代价。
-
-日志隔离宿主链接真实聚合服务，验证普通段落、自动化和监听事件在底层 Flush 已阻塞时仍可返回，另覆盖关闭/重配、已准入生产者、调用线程冻结、容量损失、FIFO、故障恢复和冻结回调重入。该探针可链接冻结旧源码得到确定性失败证据；它证明写盘隔离，不代表实机帧率测试。HTTP诊断导出在读取文件前显式排空，不把等待加入游戏动作。
-
-现有三项真实Harmony/MonoMod探针的锁定入口为 `corepack pnpm test:dotnet6-harmony`，需要锁定Docker环境。环境不可用时明确记录未执行，不能用普通net6单元测试冒充这三项结果。
-
-`audit:business`中的`ui-pinning-runtime`默认模式也会初始化真实Harmony，需要匹配的MonoMod运行依赖；仅有正式Mod编译引用不保证该测试运行库齐全。缺少依赖时完整门禁会失败，不能把此前已通过的项目记为整套通过。可另运行该工程已有的`--color-blocks-only`、`--beverage-targets`、`--list-order-context`等隔离模式及其余独立项目，逐项记录实际结果；这些补测不补足Harmony注入证据，也不应修改默认门禁以静默跳过。
-
-`audit:business` 同时运行窗口计时/帧间隔、Steam 子进程环境、订单高亮身份失效与座位投影的纯托管回归。八卡稳定场景比较真实生产维护代码的属性读取次数，座位测试比较纯托管投影分配；这些结果不换算为 Unity 帧率。实际用户复现时的五秒性能窗口及日志字段见[日志与诊断](observability.md)。
-
-冻结输入专项分别验证自动化与游戏辅助的新组件入口和原 JSON 入口完整等价、输出所有权及当前性门禁。`--warm-pipeline` 使用人工八种点单，覆盖捕获、绑定、编排、目标、发布、HTTP 整链的新旧分配对照和并发读写；必须先生成上述大目录夹具。方案物化专项使用固定 TypeScript 参考比较完整结果，保证任务提升发生在80/32项截断之前。这些专项已纳入串行业务门禁，累计分配与墙钟时间均不代表 Unity FPS。
+| 专项 | 输入和证据 |
+| --- | --- |
+| 推荐搜索和原生规则 | [无剪枝配对参考](../tests/recommendation-pair-search/README.md)、[原生评分](../tests/native-evaluation/README.md)和[恋的规则](../tests/runtime-koishi-rules/README.md)验证标签、评分、排序与候选空间。 |
+| 完整目录与计算进程 | [完整目录对照](../tests/recommendation-full-catalog/README.md)和[实际 Worker](../tests/companion-worker/README.md)使用同一目录和偏好的旧、新完整输出；分开记录构造订单、实取字段、冷热缓存及分配。 |
+| 订单和性能 | [经营订单回归](../tests/csharp-business-orders/README.md)覆盖快照、投影、缓存及有序结果；[性能说明](night-business-performance.md)区分离线计算、主线程及真实游戏帧。 |
+| Harmony/MonoMod | `corepack pnpm test:dotnet6-harmony` 使用锁定 Docker 环境；`audit:business` 中 `ui-pinning-runtime` 的真实 wrapper 还需[测试专用引用](../mods/bepinex/References/README.md#测试专用引用)。 |
+| 日志和图像 | [日志与诊断](observability.md)、[游戏图片](../tests/runtime-game-media/README.md)分别核验事实采集与存储边界。截图可通过 `MYSTIA_UI_FONT` 和 `MYSTIA_UI_EVIDENCE` 指定中文字体与独立输出目录；断言覆盖权限、焦点和操作次数。 |
 
 ## 独立 Windows 客户端验证
 
@@ -110,7 +92,7 @@ Widget截图可设置 `MYSTIA_UI_FONT` 为本机中文字体文件、`MYSTIA_UI_
 - `tests/csharp-business-package/manual-v131-upgrade.ps1` 使用精确公开 v1.3.1 ZIP 和待验证的实际新包，在人工游戏树执行手动替换及生产配置绑定。输入旧包只读，保护数据和 Token 为合成内容；不启动 Unity 或旧客户端。
 - HTTP 管理专项验证旧版更新接口已退役，旧地址返回 404。安装事务专项验证旧更新组件随整套程序替换移出活动目录。
 
-真实包测试须记录输入摘要、源码身份、执行入口与该次结果目录；合成新包只能证明事务分支，不能称为实际发布载荷验收。普通用户升级边界以[手动升级与数据保留](update-system.md#v131-手动首次升级)为准，开发测试不扩大安装、清理或游戏启动授权。
+真实包测试须记录输入摘要、源码身份、执行入口与该次结果目录；合成新包只能证明事务分支，不能称为实际发布载荷验收。普通用户升级边界以[手动升级与数据保留](update-system.md#v131-手动首次升级)为准，隔离升级测试只在人工游戏目录执行。
 
 ## 真实游戏边界
 
@@ -118,6 +100,6 @@ Widget截图可设置 `MYSTIA_UI_FONT` 为本机中文字体文件、`MYSTIA_UI_
 
 食材/酒水列表的回归夹具必须以继承 `Il2CppSystem.ValueType` 的托管类模拟键值对，并区分泛型引用参数和非泛型装箱参数的写入，避免CLR结构体掩盖原生封送缺陷。另以 `tests/runtime-ui-list-order/verify-interop-contract.ps1 -InteropAssemblies <实际安装及离线生成的Il2Cppmscorlib.dll路径数组> -CecilAssembly <Mono.Cecil.dll路径>` 只读核对真实DLL的类型、精确setter签名与CIL调用；该工具不执行游戏程序集。原生IList的类型检查、拆箱与赋值行为仍须和当前Native资料交叉核对，不能由托管替身单独证明。
 
-涉及 Unity 对象、Hook 或原生游戏副作用的最终行为需要对应游戏环境证明。离线构建、模拟经营、组件截图和用户提供的经营测试反馈应分别标注来源与范围，不据此推导未执行的平台或场景已经通过。只有文档整理或历史压缩时检查链接、命令、文件树与差异即可，不触发游戏测试、安装或发布。
+涉及 Unity 对象、Hook 或原生游戏副作用的最终行为需要对应游戏环境证明。离线构建、模拟经营、组件截图和用户提供的经营测试反馈应分别标注来源与范围，不据此推导未执行的平台或场景已经通过。仅修改文档时，核对链接、命令与差异。
 
-安装授权与测试授权分别确认；成套安装核对文件清单、哈希、备份及配置/存档保护，不自动启动游戏。真实 Harmony/MonoMod 的锁定容器、Windows 多 DPI、实体手柄、Android 系统版本及真实 LAN 切换等未执行项，要在当次报告明确列出。
+成套安装时核对文件清单、哈希、备份和配置/存档保护。真实 Harmony/MonoMod 的锁定容器、Windows 多 DPI、实体手柄、Android 系统版本及真实 LAN 切换等未执行项，要在当次报告明确列出。

@@ -47,6 +47,11 @@ public static partial class NormalTargetSelector
                     Object(("executionMode", progress ? "progress" : "refresh"), ("expectedFoodModifierTags", e["effectiveModifierTags"])));
             });
         }
+        // 挑战强制指定原菜的阶段经常会点到未摆放的锅类。原料或锅不满足时保留可汇总的原因，
+        // 同时尊重已上桌的菜；标签与酒水的阶段评价仍由下面的挑战路径解释。
+        if (foods.Length == 0 && !Bool(o["hasServedFood"]) && CookingBlock(
+            Object(("recipe", recipe), ("extraIngredients", new JsonArray())), context, data) is { } blocked)
+            return blocked;
         var details = new List<string>();
         if (foods.Length == 0) details.Add("原料理候选 0（可能未解锁、缺基础材料或厨具不可用）");
         if (beverages.Length == 0) details.Add($"原酒水 {BeverageLabel(o)} 候选 0（可能未持有、未解锁或被排除）");

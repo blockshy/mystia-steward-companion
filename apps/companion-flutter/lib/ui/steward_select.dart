@@ -7,10 +7,10 @@ import 'package:forui/forui.dart';
 import 'gamepad_navigation.dart';
 import 'steward_controls.dart';
 
-/// 单选控件及其弹层的统一目标宽度，推荐、预算、评分方向和动态标签共用。
-/// 三个控件加两段8px间距共472px，可放入Windows最窄窗口扣除侧栏和页边距后的
-/// 正文；更窄的手机或设置控制列仍由父约束收紧，不缩小字体或点击高度。
-const double stewardSelectWidth = 152;
+/// 紧凑选择框和名称搜索的目标宽度。弹层单独保留阅读宽度，长名称、数量
+/// 和带图条目不会被迫跟随窄工具栏的锚点宽度。
+const double stewardSelectWidth = 120;
+const double stewardSelectMenuWidth = 152;
 
 /// 工作台统一单选控件：普通选择和可搜索选择均使用 Forui 原生下拉弹层。
 ///
@@ -55,7 +55,7 @@ class StewardSelect<T> extends StatefulWidget {
 
   /// 可选的弹层目标宽度，不改变输入框宽度。长网卡名称等需要完整辨认的项目
   /// 可以使用更宽弹层；最终仍受当前视口安全边界约束，并由 Forui 相对锚点避让。
-  /// 未指定时严格保留原有 152px/窄锚点规则，普通业务选择器无需额外配置。
+  /// 默认弹层保留标准阅读宽度，显式宽度也受当前窗口安全边界约束。
   final double? popoverWidth;
 
   /// 仅控制候选项是否完整换行，已选输入仍保持标准单行几何。默认沿用 Forui
@@ -86,15 +86,24 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
   /// 触屏下拉默认不自动聚焦搜索，普通下拉甚至没有搜索框。弹层一经打开就
   /// 阻断背后的主/次导航，不能等用户输入后再依赖焦点域判断；隐藏与销毁时
   /// 撤回自己的 owner，避免保留页面或失效目录把其它页面永久锁住。
-  void _syncNavigationBlocker() =>
-      _navigation?.setNavigationBlocked(_navigationOwner, _shown && _visible);
+  void _syncNavigationBlocker() => _navigation?.registerSelectDismiss(
+    _navigationOwner,
+    _shown && _visible ? _dismissFromGamepad : null,
+  );
+
+  /// 取消只关闭菜单并恢复触发器；不经过业务回调，预设及库存等设置不会被写入。
+  void _dismissFromGamepad() {
+    if (!mounted || !_shown || !_visible) return;
+    _show(false);
+    _focus.requestFocus();
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final next = GamepadNavigationScope.maybeOf(context);
     if (!identical(next, _navigation)) {
-      _navigation?.setNavigationBlocked(_navigationOwner, false);
+      _navigation?.registerSelectDismiss(_navigationOwner, null);
       _navigation = next;
     }
     _visible = TickerMode.valuesOf(context).enabled;
@@ -147,15 +156,16 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
       _openingRevision = null;
     });
     _syncNavigationBlocker();
-    // 保留原生选择器的焦点语义：桌面继续键盘导航，触屏收起搜索软键盘。
-    switch (defaultTargetPlatform) {
-      case TargetPlatform.windows ||
-          TargetPlatform.macOS ||
-          TargetPlatform.linux:
-        _focus.requestFocus();
-      default:
-        _focus.unfocus();
-        FocusManager.instance.primaryFocus?.unfocus();
+    // 同一台 Android 设备既可能触屏也可能使用手柄。确认后让手柄继续从触发器
+    // 导航；触屏则保留选择后收起软键盘的习惯。桌面键盘同样保留触发器焦点。
+    if (_navigation?.active == true ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.linux) {
+      _focus.requestFocus();
+    } else {
+      _focus.unfocus();
+      FocusManager.instance.primaryFocus?.unfocus();
     }
     // 再次激活当前项仍关闭弹层，但不产生重复配置保存或推荐条件更新。
     if (value != widget.value) widget.onChanged(value);
@@ -163,33 +173,39 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
 
   @override
   void dispose() {
-    _navigation?.setNavigationBlocked(_navigationOwner, false);
+    _navigation?.registerSelectDismiss(_navigationOwner, null);
     _focus.dispose();
     _controller.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) => _buildField(context, constraints),
+  Widget build(BuildContext context) => Actions(
+    actions: {
+      OpenGamepadSelectIntent: CallbackAction<OpenGamepadSelectIntent>(
+        onInvoke: (_) {
+          if (!_enabled || !_visible || !_focus.hasPrimaryFocus || _shown)
+            return false;
+          _show(true);
+          return true;
+        },
+      ),
+    },
+    child: LayoutBuilder(
+      builder: (context, constraints) => _buildField(context, constraints),
+    ),
   );
 
   Widget _buildField(BuildContext context, BoxConstraints constraints) {
     final options = Map<T, String>.unmodifiable(_items);
     final control = FSelectControl<T>.managed(controller: _controller);
     final popover = FPopoverControl.lifted(shown: _shown, onChange: _show);
-    // 纯文字弹层跟随较窄锚点。带图片项目保留标准阅读宽度：三列筛选在窄窗口
-    // 会将锚点压到约82px，扣除Forui项目内边距与选中标记后，150%图片连同间距
-    // 已经放不下，更不能为文字留下空间。弹层可以比锚点宽，图像与字号无需缩小。
-    // 视口、键盘避让和长列表滚动仍交给Forui；这里只改变布局，不重建选择代次。
-    final defaultContentWidth = widget.itemLeading != null
-        ? stewardSelectWidth
-        : math.min(
-            stewardSelectWidth,
-            constraints.hasBoundedWidth
-                ? constraints.maxWidth
-                : stewardSelectWidth,
-          );
+    // 触发器收窄时减小左右留白，给名称保留更多字宽。弹层仍按独立宽度
+    // 排版，使长名称、图片和选中标记在手机上也有足够的阅读空间。
+    final style = stewardSelectStyle(
+      context,
+      compact: constraints.maxWidth < stewardSelectWidth,
+    );
     // 显式宽弹层可以超出较窄的输入锚点，但不能超出窗口。直接读取 View 的
     // 安全边界，避免外层 SafeArea 已消费 MediaQuery.padding 后低估系统遮挡；
     // 左右各留 8px，与 Forui 的锚点翻转/平移配合，而不是强行移动表单本身。
@@ -206,9 +222,10 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
           ) -
           16,
     );
-    final contentWidth = widget.popoverWidth == null
-        ? defaultContentWidth
-        : math.min(widget.popoverWidth!, availableWidth);
+    final contentWidth = math.min(
+      widget.popoverWidth ?? stewardSelectMenuWidth,
+      availableWidth,
+    );
     final contentConstraints = FPortalConstraints(
       minWidth: contentWidth,
       maxWidth: contentWidth,
@@ -244,7 +261,7 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
             // 避免旧 values 在新目录上重新解析，也清空旧条件的搜索草稿。
             key: ValueKey(_revision),
             control: control,
-            style: stewardSelectStyle(context),
+            style: style,
             textAlignVertical: TextAlignVertical.center,
             popoverControl: popover,
             contentConstraints: contentConstraints,
@@ -255,6 +272,8 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
             enabled: _enabled,
             autoHide: false,
             searchFieldProperties: FSelectSearchFieldProperties(
+              // 从手柄打开时先高亮订单筛选的当前选项，方向键即可浏览，不弹输入法。
+              autofocus: _navigation?.active == true ? false : null,
               hint: widget.searchHint ?? '搜索${widget.label}',
               textAlignVertical: TextAlignVertical.center,
             ),
@@ -275,7 +294,7 @@ class _StewardSelectState<T> extends State<StewardSelect<T>> {
         : FSelect<T>.rich(
             key: ValueKey(_revision),
             control: control,
-            style: stewardSelectStyle(context),
+            style: style,
             textAlignVertical: TextAlignVertical.center,
             popoverControl: popover,
             contentConstraints: contentConstraints,

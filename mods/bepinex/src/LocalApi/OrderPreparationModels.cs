@@ -53,6 +53,12 @@ internal sealed class OrderPreparationRequest
     public int? CookerGridX { get; init; }
     public int? CookerGridY { get; init; }
     public int? CookerGridZ { get; init; }
+    /// <summary>调度器预约的实物型号；只在历史请求中允许缺省。</summary>
+    public int? ExpectedCookerId { get; init; }
+    /// <summary>签发此次预约的制作规则，用于主线程拒绝过期推荐。</summary>
+    public string ExpectedNightCookingRuleSignature { get; init; } = "";
+    /// <summary>稀客选锅时桌上已送达的酒水 ID。-1 表示明确未上酒，null 表示旧请求未携带这一事实。</summary>
+    public int? ExpectedServedBeverageId { get; init; }
     public bool AutoCollectCooking { get; init; }
     public bool AutoDeliverFood { get; init; }
     public bool AutoCompleteOrder { get; init; }

@@ -18,7 +18,7 @@ internal static class Fixture
         ""specialBusiness"":{""active"":false,""challengeTypeAvailable"":true},
         ""recommendationState"":{""availableRecipeIds"":[11,12],""availableIngredientIds"":[1,2,3],""availableBeverageIds"":[21,22],
         ""ownedIngredientQty"":{""1"":99,""2"":99,""3"":99},""ownedBeverageQty"":{""21"":99,""22"":99},
-        ""placedCookerTypeIds"":[1],""placedCookers"":[{""controllerIndex"":0,""controllerIdentity"":""0x1000"",""gridPosition"":{""x"":0,""y"":0,""z"":0},""name"":""煮锅"",""typeIds"":[1],""typeNames"":[""煮锅""],""challengeLocked"":false,""couldOpen"":true,""automationAvailable"":true,""automationAvailability"":""StrictIdle""}],
+        ""placedCookerStatus"":""complete"",""placedCookerTypeIds"":[1],""placedCookers"":[{""controllerIndex"":0,""controllerIdentity"":""0x1000"",""gridPosition"":{""x"":0,""y"":0,""z"":0},""name"":""煮锅"",""typeIds"":[1],""typeNames"":[""煮锅""],""cookerId"":0,""source"":""fixture"",""challengeLocked"":false,""couldOpen"":true,""automationAvailable"":true,""automationAvailability"":""StrictIdle"",""automationAvailabilityDiagnostic"":""idle""}],
         ""placedCookerSnapshotComplete"":true,""placedCookerControllerCount"":1,""placedCookerEmptyControllerCount"":0,""placedCookerLockedControllerCount"":0,""placedCookerReadFailureCount"":0,
         ""popularityTagsAvailable"":true,""popularFoodTags"":[],""popularHateFoodTags"":[],""popularBeverageTags"":[],""popularHateBeverageTags"":[],""famousShopEnabled"":false}}")!.AsObject();
 

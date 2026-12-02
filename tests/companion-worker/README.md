@@ -1,7 +1,7 @@
 # 私有推荐进程验证
 
 本测试只使用合成目录和调用方明确提供的冻结目录，不连接游戏、HTTP或客户端，不修改安装与存档。
-使用分支锁定的 PowerShell 和共享开发入口，然后顺序构建，避免并发覆盖引用输出：
+按[本地开发与构建](../../docs/local-development.md)准备锁定工具链，从仓库根顺序构建，以免并发覆盖输出。
 
 ```powershell
 dotnet build apps/companion-worker/MystiaStewardCompanion.WorkerHost.csproj -c Release
@@ -20,18 +20,18 @@ dotnet tests/companion-worker/bin/Release/net6.0/CompanionWorkerSmoke.dll `
 
 ## 完整目录实际进程入口
 
-冻结旧目录及其 `baseline-fixtures`、`baseline-extra`、`baseline-arrival` 完整结果后，可运行：
+冻结旧目录及其 `baseline-fixtures`、`baseline-extra`、`baseline-arrival` 完整结果后，将 `MYSTIA_BASELINE_EVIDENCE` 指向该目录、`MYSTIA_WORKER_TEST_OUTPUT` 指向全新目录，再运行：
 
 ```powershell
-node tests/companion-worker/full-catalog.mjs <冻结证据目录> `
+node tests/companion-worker/full-catalog.mjs "$env:MYSTIA_BASELINE_EVIDENCE" `
   tests/companion-worker/bin/Release/net6.0/CompanionWorkerSmoke.dll `
   apps/companion-worker/bin/Release/net6.0/MystiaStewardCompanion.WorkerHost.dll `
-  <全新输出目录> fixtures,extra,arrival (Get-Command dotnet).Source
+  "$env:MYSTIA_WORKER_TEST_OUTPUT" fixtures,extra,arrival (Get-Command dotnet).Source
 ```
 
 入口先逐项核对原审计器构造的输入SHA，再串行调用真实子进程并保存每份完整gzip结果。
 严格比较全部字段、数组顺序和编码后SHA，没有以传输为由忽略结果字段；所有失败原件保留。
-套件数量从本轮实际输入和基线读取，不沿用历史报告总数。该长回归独立于日常 `audit:business`。
+套件数量由输入和基线决定。该长回归独立于日常 `audit:business`。
 
 在上述程序集后加入 `--jsonl`，后跟相同 WorkerHost.dll 与 dotnet.exe 参数。每个输入为单行 JSON：
 

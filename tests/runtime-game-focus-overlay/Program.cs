@@ -193,6 +193,16 @@ var longHeading = Active("OrderHeading").Single().Get<Text>();
 Check(longHeading.text.EndsWith("…") && !longHeading.text.Contains('\n'), "窄卡片长标题没有单行省略");
 Check(longHeading.preferredWidth <= Active("OrderHeading").Single().Get<RectTransform>().sizeDelta.x + .01f, "省略后的标题仍超过可用宽度");
 CheckVisibleText("窄布局重排", settings.FontSize, settings.ContentOpacity / 100f);
+// 同一身份只改变余额也应重排标题；长客名可以省略，十位数金额在足够宽的窄窗仍应完整。
+var budgetWindow = settings with { Layout = new(.2, .15, .32, .6) };
+foreach (var budget in new[] { "预算 2147483647", "预算 0", "预算未知" })
+{
+    runtime.Apply(budgetWindow, frame with { Rows = new[] { longName with { BudgetLabel = budget } } }); runtime.Tick();
+    var label = Active("OrderHeading").Single();
+    Check(label.Get<Text>().text.EndsWith(budget) && label.Get<Text>().preferredWidth <= label.Get<RectTransform>().sizeDelta.x + .01f,
+        "长客名挤掉余额、金额变化未更新或余额超出卡片。");
+    Near(Active("InfoGroup").First().Get<RectTransform>().anchoredPosition.y, firstGroupY, "标题增加余额导致正文跳动");
+}
 Check(Active("GuestAvatar").Count() == 1 && Active("ImagePlaceholder").Any(), "未知头像没有固定占位");
 runtime.Apply(settings, frame with { Rows = new[] { longName with { Heading = "1桌 · 灵梦", AvatarKeys = new[] { "rare-guest:1" },
     Badges = new[] { new GameFocusOverlayTag("稀客", GameFocusOverlayTone.Neutral), new GameFocusOverlayTag("已有酒水", GameFocusOverlayTone.Success) } } } }); runtime.Tick();
@@ -319,6 +329,85 @@ for (var tick = 0; tick < 220; tick++)
 Check(Active("OrderCard").Count() == 3, "分帧初始化没有最终展示全部订单");
 var unchangedHeading = Active("OrderHeading").First().Get<Text>();
 var unchangedReads = unchangedHeading.WidthReads;
+// 首张订单变化时先耗尽本帧视觉预算，直接查看实际 UGUI 子节点；当前订单及后续两单
+// 已经显示的亮条、卡高和位置应保持，缩到加载行或临时关闭任何一个活动父物体都会被发现。
+var bandGeometry = Active("OrderColorBand").Select(band => {
+    var rect = band.transform.Parent!.gameObject.Get<RectTransform>();
+    return (rect.anchoredPosition.y, rect.sizeDelta.y);
+}).ToArray();
+// 隐藏其中一张的顶部色条，不应撤回订单底色、打断正文、挪动其他卡片或等待下一轮排版。
+var bandOff = budgetRows.ToArray();
+bandOff[0] = bandOff[0] with { ShowColorBand = false };
+var originalBackground = Active("OrderCard").First().Get<Image>().color;
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = bandOff });
+Check(Active("OrderColorBand").Count() == 2 && budgetOverlay.PresentationDiagnostics.Contains("activeBands=2/2"),
+    "单笔关闭色条没有立即生效，或误改其他订单。");
+Near(Active("OrderCard").First().Get<Image>().color.r, originalBackground.r, "关闭色条改变了订单底色。");
+var midChange = bandOff.ToArray(); midChange[0] = midChange[0] with { Heading = "等待最新状态" };
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = midChange });
+for (var i = 0; i < 6; i++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Check(Active("OrderColorBand").Count() == 2, "正文刷新或重新应用样式恢复了已关闭的色条。");
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = budgetRows });
+Check(Active("OrderColorBand").Count() == 3, "再次启用没有立即恢复色条。");
+for (var i = 0; i < 12; i++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+var updatingFirst = budgetRows.ToArray();
+updatingFirst[0] = updatingFirst[0] with { Heading = "1桌 · 刷新中的订单" };
+// 主线程在获取视觉许可前，可能已依次接收「更新」「回到原值」。恢复后的最新行仍需
+// 重新激活被中间态撤下的字段，不能因它与上次完成排版的行逐值相同而永久隐藏。
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = updatingFirst });
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = budgetRows });
+for (var tick = 0; tick < 12; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Check(Active("OrderHeading").Count() == 3, "没有取得视觉许可时先变化后恢复，旧标题被永久隐藏");
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = updatingFirst });
+Check(Active("OrderColorBand").Count() == 3, "同一身份刷新当帧熄灭了游戏内色条");
+RuntimeVisualWorkBudget.BeginFrame();
+RuntimeVisualWorkBudget.TryTake(RuntimeVisualWorkBudget.Owner.Cooker);
+budgetOverlay.Tick();
+Check(Active("OrderColorBand").Select(band => {
+    var rect = band.transform.Parent!.gameObject.Get<RectTransform>();
+    return (rect.anchoredPosition.y, rect.sizeDelta.y);
+}).SequenceEqual(bandGeometry), "分帧预算竞争改变了后续已确认订单的可见性或位置");
+for (var tick = 0; tick < 100; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+// 真实等待帧已经撤回旧菜酒；按当前内容画等待标签，在新结果抵达前保留卡高和色条。
+// 新结果明确只有短阻断说明后必须正常收拢，不能重新引入过去「曾等待即永久撑高」的问题。
+var pendingGroups = new[] { new GameFocusOverlayGroup("方案", new[] { new GameFocusOverlayTag("加载中…", GameFocusOverlayTone.Neutral) }) };
+var pendingRows = budgetRows.ToArray();
+pendingRows[0] = budgetRows[0] with { Groups = pendingGroups, KeepHeightWhileRefreshing = true };
+var firstCardNode = Active("OrderCard").First();
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = pendingRows });
+for (var tick = 0; tick < 20; tick++)
+{
+    RuntimeVisualWorkBudget.BeginFrame();
+    budgetOverlay.Tick();
+    Check(budgetOverlay.PresentationDiagnostics.Contains("activeBands=3/3"), "同一订单进入等待时色条消失或写入错误颜色");
+    Near(firstCardNode.Get<RectTransform>().sizeDelta.y, bandGeometry[0].Item2, "等待帧覆盖了之前已确认的卡高");
+}
+Check(Active("TagLabel").Any(node => node.Get<Text>().text == "加载中…"), "更新期间未展示真实等待状态");
+// 与 Flutter 同为三秒实际时间。订单仍在、Worker 不再回包，暂停游戏时 Unity Update
+// 仍能读到单调时钟并收拢；它不依赖新的 Apply，重复的等待行也不得刷新期限。
+var waitStarted = Time.realtimeSinceStartup;
+Time.timeScale = 0;
+Time.realtimeSinceStartup = waitStarted + 2.5f;
+var repeatedWait = pendingRows.ToArray();
+repeatedWait[0] = repeatedWait[0] with { BudgetLabel = "预算 44" };
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = repeatedWait });
+for (var tick = 0; tick < 8; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Near(firstCardNode.Get<RectTransform>().sizeDelta.y, bandGeometry[0].Item2, "未超时的更新提示提前收拢");
+Time.realtimeSinceStartup = waitStarted + 3.01f;
+for (var tick = 0; tick < 12; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Check(firstCardNode.Get<RectTransform>().sizeDelta.y < bandGeometry[0].Item2 &&
+    budgetOverlay.PresentationDiagnostics.Contains("activeBands=3/3"), "业务停止回包时没有自动收起临时高度，或连带关闭了订单色条");
+Time.timeScale = 1;
+var blockedRows = pendingRows.ToArray();
+blockedRows[0] = pendingRows[0] with { KeepHeightWhileRefreshing = false, Groups = new[] {
+    new GameFocusOverlayGroup("阻断", new[] { new GameFocusOverlayTag("缺少蒸锅", GameFocusOverlayTone.Warning) }) } };
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = blockedRows });
+for (var tick = 0; tick < 16; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+Check(firstCardNode.Get<RectTransform>().sizeDelta.y < bandGeometry[0].Item2 && Active("TagLabel").Any(node => node.Get<Text>().text == "缺少蒸锅"),
+    "已确定的短阻断提示没有收拢到真实内容高度");
+budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = budgetRows });
+for (var tick = 0; tick < 100; tick++) { RuntimeVisualWorkBudget.BeginFrame(); budgetOverlay.Tick(); }
+unchangedReads = unchangedHeading.WidthReads;
 var changedBudgetRows = budgetRows.ToArray();
 changedBudgetRows[2] = changedBudgetRows[2] with { Heading = "3桌 · 更新后的第三笔" };
 budgetOverlay.Apply(settings, frame with { Generation = 11, Rows = changedBudgetRows });
@@ -438,6 +527,9 @@ using var lateOverlay = new RuntimeGameFocusOverlay((_, _) => {
     Interlocked.Increment(ref lateImageReads); lateImageGate.Wait(); return Png();
 }, failures.Add);
 lateOverlay.Apply(settings, frame with { Generation = 12, Rows = new[] { Row("late-image") } });
+// 当前行的配色在 Apply 就已确定；首帧尚未创建自有图形，不得提前把投影计成成功绘制。
+Check(lateOverlay.PresentationDiagnostics.Contains("activeBands=0/1", StringComparison.Ordinal),
+    "色条诊断不能区分已分配颜色和仍未创建的节点");
 for (var tick = 0; tick < 220; tick++)
 {
     RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); Probe.UnloadUnusedFonts();
@@ -445,6 +537,8 @@ for (var tick = 0; tick < 220; tick++)
 }
 Check(Active("OrderCard").Count() == 1 && Active("ImagePlaceholder").Any() && !Active("EntityImage").Any(),
     "图片未到达时应保留完整文字与占位，不得阻塞卡片创建");
+Check(lateOverlay.PresentationDiagnostics.Contains("activeBands=1/1", StringComparison.Ordinal),
+    "色条已有正确颜色、矩形和可见节点后仍未进入诊断");
 lateImageGate.Set();
 Pump(() => {
     RuntimeVisualWorkBudget.BeginFrame(); lateOverlay.Tick(); Probe.UnloadUnusedFonts();
@@ -562,7 +656,9 @@ using (var identityOverlay = new RuntimeGameFocusOverlay((_, _) => null, failure
         && ReferenceEquals(IdentityCard(rowD.Heading), cardB), "新行抢走后续存活身份的卡片，或未复用空闲卡片");
     Check(Probe.Created == createdBeforeMove && Probe.Destroyed == destroyedBeforeMove, "插入新身份没有使用有界空闲卡片");
     identityOverlay.Apply(identitySettings, identityFrame with { Rows = new[] { rowC, rowA with { Heading = "identity-A-updated" }, rowD } });
-    Check(!cardA.Active && cardC.Active && cardB.Active, "仅正文改变撤回了其它未改变身份，或未隐藏旧正文");
+    Check(cardA.Active && cardC.Active && cardB.Active &&
+        !Active("OrderHeading").Any(node => node.Get<Text>().text == "identity-A"),
+        "仅标题变化时应保留各卡的外框与位置，并及时撤回旧标题");
     identityOverlay.Tick();
     Check(ReferenceEquals(IdentityCard("identity-A-updated"), cardA), "同一身份正文变化重新创建卡片");
     var duplicate = IdentityRow("duplicate");

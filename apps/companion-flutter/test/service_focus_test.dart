@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -209,7 +210,7 @@ void main() {
               // 产品将状态放到页头；隔离页面夹具显式提供相同入口，避免退回Tab栏。
               builder: (_, _) => Column(
                 children: [
-                  ServiceAutomationHeader(model),
+                  ServiceBarrierAction(model),
                   Expanded(child: ServicePage(model)),
                 ],
               ),
@@ -276,15 +277,15 @@ void main() {
       '主方案酒水',
       '特殊执行料理',
       '特殊执行酒水',
-      '豆腐|未知',
-      '海苔|未知',
-      '竹笋|未知',
+      '豆腐 | 未知',
+      '海苔 | 未知',
+      '竹笋 | 未知',
     ]) {
       await revealFocus(tester, focusText(text));
       expect(focusText(text), findsOneWidget);
     }
-    await revealFocus(tester, focusText('蘑菇|3').first);
-    expect(focusText('蘑菇|3'), findsNWidgets(2));
+    await revealFocus(tester, focusText('蘑菇 | 3').first);
+    expect(focusText('蘑菇 | 3'), findsNWidgets(2));
     expect(focusText('不可误用的备选酒水'), findsNothing);
     expect(focusText('不可误用的独立酒水候选'), findsNothing);
     await revealFocus(tester, focusText('阻断 · 食材不足'));
@@ -311,6 +312,62 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('窄屏长客名与大额预算同行，零元和未知分别展示', (tester) async {
+    final model = _FocusModel(touch: true);
+    addTearDown(model.dispose);
+    const guest = '同行聚餐的非常长姓名以及随行的其他客人';
+    final rare = records(model.recommendations['recommendations']);
+    object(rare[0]['order']).addAll({'guestName': guest, 'fund': 2147483647});
+    object(rare[1]['order'])['fund'] = 0;
+    await open(tester, model, width: 380);
+    await focus(tester);
+    final guestText = focusText('1 桌 · $guest');
+    final budget = focusText('预算 2147483647');
+    await revealFocus(tester, guestText);
+    // 真实组件经过字体布局后同排、不重叠；极长客名可省略，金额仍可完整阅读。
+    final guestRect = tester.getRect(guestText);
+    final budgetRect = tester.getRect(budget);
+    expect((guestRect.center.dy - budgetRect.center.dy).abs(), lessThan(2));
+    expect(guestRect.right, lessThanOrEqualTo(budgetRect.left));
+    expect(guestRect.width, greaterThan(0));
+    final budgetText = tester.renderObject<RenderParagraph>(budget);
+    expect(budgetText.didExceedMaxLines, isFalse);
+    for (final amount in ['预算 0', '预算未知']) {
+      await revealFocus(tester, focusText(amount));
+      expect(focusText(amount), findsOneWidget);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('专注可隐藏实物锅基准耗时，切回稀客页继续显示', (tester) async {
+    final model = _FocusModel();
+    addTearDown(model.dispose);
+    final plans = servicePlanFixture();
+    records(plans.first['variants']).first.addAll({
+      'cookerModelId': 501,
+      'cookerDisplayName': '测试蒸锅',
+      'estimatedBaseCookSeconds': 6.5,
+    });
+    records(model.recommendations['recommendations']).first['displayPlans'] =
+        plans;
+    await open(tester, model);
+    await focus(tester);
+    const withTime = '测试蒸锅 | 约6.5秒';
+    await revealFocus(tester, focusText(withTime));
+    await preferences(tester);
+    final control = toggle('serviceFocusShowCookTime');
+    await tester.ensureVisible(control);
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    await revealFocus(tester, focusText('测试蒸锅'));
+    expect(focusText(withTime), findsNothing);
+    expect(model.localWrites.last, {'serviceFocusShowCookTime': false});
+    await tester.tap(serviceTab('稀客'));
+    await tester.pumpAndSettle();
+    expect(find.text(withTime), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('专注隐藏库存只撤去库存后缀，重复材料及已发布方案仍按原顺序保留', (tester) async {
     final model = _FocusModel();
     addTearDown(model.dispose);
@@ -318,14 +375,14 @@ void main() {
         servicePlanFixture();
     await open(tester, model);
     await focus(tester);
-    expect(focusText('基础配料1|3'), findsOneWidget);
+    expect(focusText('基础配料1 | 3'), findsOneWidget);
     expect(focusText('方案1'), findsNothing);
     await preferences(tester);
     await tester.ensureVisible(toggle('serviceFocusShowStock'));
     await tester.tap(toggle('serviceFocusShowStock'));
     await tester.pumpAndSettle();
     await revealFocus(tester, focusText('基础配料1'));
-    expect(focusText('基础配料1|3'), findsNothing);
+    expect(focusText('基础配料1 | 3'), findsNothing);
     expect(focusText('基础配料1'), findsOneWidget);
     expect(focusText('方案1'), findsNothing);
     expect(model.localWrites.last, {'serviceFocusShowStock': false});
@@ -461,6 +518,33 @@ void main() {
     expect(model.writes, isEmpty);
   });
 
+  testWidgets('专注只看加料时显示首选的真实空加料和未知状态', (tester) async {
+    final model = _FocusModel();
+    addTearDown(model.dispose);
+    for (final key in [
+      'serviceFocusShowFood',
+      'serviceFocusShowCooker',
+      'serviceFocusShowIngredients',
+      'serviceFocusShowBeverage',
+      'serviceFocusShowNormal',
+    ]) {
+      model.localPreferences[key] = false;
+    }
+    final plans = servicePlanFixture().take(1).toList();
+    final method = records(plans.first['variants']).first;
+    method['extraIngredients'] = <DataMap>[];
+    records(model.recommendations['recommendations']).first['displayPlans'] =
+        plans;
+    await open(tester, model);
+    await focus(tester);
+    expect(focusText('不加料'), findsOneWidget);
+    method.remove('extraIngredients');
+    model.publish();
+    await tester.pump();
+    expect(focusText('加料未知'), findsOneWidget);
+    expect(focusText('不加料'), findsNothing);
+  });
+
   testWidgets('专注只显示酒水也能定位做法，同名的不同酒水按真实身份保留', (tester) async {
     final model = _FocusModel();
     addTearDown(model.dispose);
@@ -523,7 +607,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('专注切换保留已提交筛选草稿、选择区和执行状态页签', (tester) async {
+  testWidgets('专注切换保留筛选草稿、选择区和经营订单列表', (tester) async {
     final model = _FocusModel();
     addTearDown(model.dispose);
     await open(tester, model);
@@ -539,10 +623,7 @@ void main() {
     tester.testTextInput.updateEditingValue(draft);
     await tester.pump();
     final controller = tester.widget<EditableText>(input).controller;
-    await tester.tap(find.text('自动化状态'));
-    await tester.pumpAndSettle();
-    // 文字和选择区在普通子页签切换时仍完整；记录隐藏输入之前的基准，随后
-    // 专注页的 ExcludeFocus 会按 Flutter 的正常失焦规则提交 composing。
+    // 记录隐藏输入之前的基准，随后专注页会按 Flutter 的正常失焦规则提交 composing。
     expect(controller.text, draft.text);
     expect(controller.selection, draft.selection);
     final beforeFocus = controller.value;
@@ -554,12 +635,7 @@ void main() {
     // 专注页隐藏旧输入后 ExcludeFocus 正常提交组合文本；仍精确保留字词与选择区，
     // 不能要求隐藏输入继续维持与系统输入法关联的 composing 区间。
     expect(controller.value, beforeFocus.copyWith(composing: TextRange.empty));
-    expect(
-      tester
-          .widget<WorkspaceTabs<bool>>(find.byType(WorkspaceTabs<bool>))
-          .value,
-      isTrue,
-    );
+    expect(find.byType(WorkspaceTabs<bool>), findsNothing);
     expect(tester.state(find.byType(DenseListDetail)), same(originalList));
     expect(model.writes, isEmpty);
   });

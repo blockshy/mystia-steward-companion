@@ -28,9 +28,13 @@ print(value)
 PY
 }
 
-ida_install=${3:-$(lock_value tools.ida.defaultInstallDirectory)}
-ida_install=$(realpath "$ida_install")
-ida_batch="$ida_install/idat"
+# IDA 的版本属于公共工具锁，安装位置由运行者指定；第三个参数优先于环境变量和 PATH。
+if [[ -n ${3:-${IDA_HOME:-}} ]]; then
+  ida_batch=$(realpath "${3:-$IDA_HOME}/idat")
+elif ! ida_batch=$(command -v idat); then
+  echo "Supply an IDA installation directory, set IDA_HOME, or put idat on PATH." >&2
+  exit 2
+fi
 game_assembly="$game_root/GameAssembly.dll"
 game_data="$game_root/Touhou Mystia Izakaya_Data"
 global_metadata="$game_data/il2cpp_data/Metadata/global-metadata.dat"
@@ -274,9 +278,12 @@ set -e
 report_arguments=(
   --game-root "$game_root"
   --analysis-root "$output_root"
-  --legacy-root "$output_root/../backup/legacy-analysis-20260608"
   --toolchain-lock "$lock_file"
 )
+# 仅比较调用方明确提供的历史导出，避免从相邻的私人资料目录误读另一游戏版本。
+if [[ -n ${MYSTIA_LEGACY_ANALYSIS_ROOT:-} ]]; then
+  report_arguments+=(--legacy-root "$MYSTIA_LEGACY_ANALYSIS_ROOT")
+fi
 if [[ -f "$steam_appmanifest" ]]; then
   report_arguments+=(--steam-appmanifest "$steam_appmanifest")
 fi

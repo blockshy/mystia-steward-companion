@@ -62,6 +62,10 @@ internal static partial class RuntimeOrderPreparationService
     /// <param name="cookerGridX">同一快照中的厨具网格 X 坐标。</param>
     /// <param name="cookerGridY">同一快照中的厨具网格 Y 坐标。</param>
     /// <param name="cookerGridZ">同一快照中的厨具网格 Z 坐标。</param>
+    /// <param name="expectedCookerId">推荐允许且已预约的真实厨具型号。</param>
+    /// <param name="expectedRuleSignature">签发预约时的 BUFF 和制作限制签名。</param>
+    /// <param name="expectedServedBeverageId">签发稀客预约时桌上的酒水，-1 为明确未上酒，旧请求可不提供。</param>
+    /// <param name="rareRuntimeOrder">当前主线程调用内已绑定的稀客订单，用于扣料前读回最终送达字段。</param>
     /// <param name="collectionTarget">开锅前已经绑定精确订单生命周期的直接送达或人工交接目标。</param>
     /// <returns>开火结果以及原生 QTE 处理状态。</returns>
     /// <remarks>
@@ -77,7 +81,8 @@ internal static partial class RuntimeOrderPreparationService
         int? cookerGridX,
         int? cookerGridY,
         int? cookerGridZ,
-        CookingCollectionTarget collectionTarget)
+        CookingCollectionTarget collectionTarget, int? expectedCookerId = null, string expectedRuleSignature = "",
+        int? expectedServedBeverageId = null, RuntimeOrderMatch? rareRuntimeOrder = null)
     {
         // 四段只划分同步调用栈和诊断范围，不建立跨帧续接；ref struct 禁止工作帧本身逃逸到堆或任务。
         // 其中的原生 wrapper 仅供下列同步 helper 借用，不得另存到缓存、闭包或异步操作中。
@@ -91,6 +96,10 @@ internal static partial class RuntimeOrderPreparationService
             CookerGridX = cookerGridX,
             CookerGridY = cookerGridY,
             CookerGridZ = cookerGridZ,
+            ExpectedCookerId = expectedCookerId,
+            ExpectedRuleSignature = expectedRuleSignature,
+            ExpectedServedBeverageId = expectedServedBeverageId,
+            RareRuntimeOrder = rareRuntimeOrder,
             CollectionTarget = collectionTarget,
         };
         CookingStartResult? earlyResult;
@@ -119,6 +128,10 @@ internal static partial class RuntimeOrderPreparationService
         public int? CookerGridX;
         public int? CookerGridY;
         public int? CookerGridZ;
+        public int? ExpectedCookerId;
+        public string? ExpectedRuleSignature;
+        public int? ExpectedServedBeverageId;
+        public RuntimeOrderMatch? RareRuntimeOrder;
         public CookingCollectionTarget? CollectionTarget;
 
         // 以下值只有前一段成功后才写入并被下一段读取；失败立即原样返回，不保存半完成工作。
@@ -135,6 +148,8 @@ internal static partial class RuntimeOrderPreparationService
         public nint RecipePointer;
         public string? CookerValidationMessage;
         public int[]? IngredientIds;
+        // 同步事务专用。计次与伪随机只在提交阶段消耗，快照和预检只能读取。
+        public CookingPayment? Payment;
         public long SpecialFoodTargetRevision;
     }
 
@@ -214,6 +229,10 @@ internal static partial class RuntimeOrderPreparationService
             return CookingStartResult.WaitForCooker(message);
         }
 
+        // 先对账既有 job，再检查新锅许可。签名与锁料使用同一次实时读取，在提交前共同复核。
+        if (frame.ExpectedCookerId.HasValue && string.IsNullOrEmpty(frame.ExpectedRuleSignature))
+            return CookingStartResult.WaitForCooker("预约缺少制作规则签名，等待与现场一致的推荐。");
+        cookerReservation = cookerReservation with { ExpectedCookerId = frame.ExpectedCookerId };
         var recipeCookerType = ToInt(ReadMember(recipe, "cookerType"), -1);
         var cookerSelection = TryGetCookerFromCookSystem(
             recipeCookerType,
@@ -235,6 +254,8 @@ internal static partial class RuntimeOrderPreparationService
         var cooker = cookerSelection.ControllerState.Cooker;
 
         var baseIngredientIds = ReadRecipeIngredientIds(recipe);
+        if (baseIngredientIds.Any(id => id < 0) || extraIngredientIds.Any(id => id < 0))
+            return CookingStartResult.Failed("配方或加料槽位出现无效食材 ID，已取消开锅。");
         if (baseIngredientIds.Length + extraIngredientIds.Count > MaxFoodIngredientCount)
         {
             AppendAutomationLog("start-failed", collectionTarget, $"{recipeName}: too many ingredients base={baseIngredientIds.Length}; extra={extraIngredientIds.Count}");
@@ -352,7 +373,10 @@ internal static partial class RuntimeOrderPreparationService
             for (var i = 0; i < extraIngredientIds.Count; i++)
                 ingredientIds[baseIngredientIds.Length + i] = extraIngredientIds[i];
         }
-        if (!HasEnoughIngredients(ingredientIds, out var missingIngredientId))
+        if (!TryPrepareCookingPayment(frame.RecipeId, recipe, finalFood, ingredientIds, frame.ExpectedRuleSignature ?? "",
+                out var payment, out var paymentError))
+            return CookingStartResult.WaitForCooker(paymentError);
+        if (!HasEnoughIngredients(ingredientIds, baseIngredientIds.Length, payment!, out var missingIngredientId))
         {
             // 此处尚未调用扣料或SetCook，可明确等待新的库存/推荐；不能将同一临时资源
             // 不足重复计为失败，更不能沿用旧方案不断重试。扣料后的异常仍走下方安全屏障。
@@ -400,12 +424,50 @@ internal static partial class RuntimeOrderPreparationService
         }
 
 
+        // 必须等到已有 job 对账之后，避免酒水变化掩盖已经开锅的回执。此处位于最后一个
+        // 同步预检点，空杯变上酒、已上酒被替换或精确字段不可读，均返回可恢复等待。
+        if (frame.ExpectedServedBeverageId is int expectedBeverage
+            && !TryValidateCookingServedBeverage(target, frame.RareRuntimeOrder, expectedBeverage, out var beverageError))
+            return CookingStartResult.WaitForCooker(beverageError);
+
         frame.ControllerPointer = controllerPointer;
         frame.RecipePointer = recipePointer;
         frame.CookerValidationMessage = cookerValidationMessage;
         frame.IngredientIds = ingredientIds;
+        frame.Payment = payment;
         frame.SpecialFoodTargetRevision = specialFoodTargetRevision;
         return null;
+    }
+
+    /// <summary>确认送达字段仍属于同一原生订单与客人。本门禁仅核验已上桌的酒水，不将待送达动画当成实物。</summary>
+    private static bool TryValidateCookingServedBeverage(CookingCollectionTarget target, RuntimeOrderMatch? current,
+        int expected, out string diagnostic)
+    {
+        diagnostic = "无法确认选锅时绑定的稀客订单及实际酒水，等待当前订单重新推荐。";
+        if (expected < -1 || current?.Order == null || current.Controller == null) return false;
+        try
+        {
+            if (!TryMatchRuntimeOrderBinding(target.OrderBinding, current.Order, current.Controller, out _)
+                || !TryReadOrderServedItem(current.Order, RuntimeDeliveryItemKind.Beverage, out var served, out _))
+                return false;
+            if (served == null)
+            {
+                if (expected == -1) return true;
+            }
+            else
+            {
+                // Sellable.Type 原生酒水为 1，ID 从真实对象读取，不能沿用订单请求标签、库存或拟送酒水。
+                if (!TryReadSellableIdentity(served, out var type, out var id) || type != 1) return false;
+                if (id == expected) return true;
+            }
+            diagnostic = "稀客已经上桌的酒水与选锅时不同，等待按实际酒水重新推荐。";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            diagnostic += ex.GetBaseException().Message;
+            return false;
+        }
     }
 
     /// <summary>执行不可跨帧拆开的提交链；扣料后任一不确定结果沿用原有安全屏障，禁止自动重试。</summary>
@@ -423,26 +485,23 @@ internal static partial class RuntimeOrderPreparationService
         var cooker = frame.Cooker!;
         var ingredientIds = frame.IngredientIds!;
         var target = collectionTarget;
-        if (ingredientIds.Length > 0)
+        var payment = frame.Payment!;
+        var paymentAudit = CookingPaymentAudit.Begin(ingredientIds);
+        bool couldReturnIngredients;
+        try
         {
-            try
-            {
-                using var deductionScope = RuntimePerformanceDiagnostics.MeasureStage("action.cook.deduct");
-                foreach (var ingredientId in ingredientIds)
-                {
-                    InvokeRuntimeStorageOut("IngredientOut", ingredientId);
-                }
-            }
-            catch (Exception ex)
-            {
-                var message = ex.GetBaseException().Message;
-                AppendAutomationLog("start-unowned", collectionTarget, $"{recipeName}: ingredient deduction became uncertain: {message}");
-                return BlockCookingStartUnowned(
-                    target,
-                    $"扣除料理材料时游戏入口执行异常，当前库存结果无法安全确认；为避免重复扣料，自动化已暂停：{message}");
-            }
+            using var deductionScope = RuntimePerformanceDiagnostics.MeasureStage("action.cook.deduct");
+            couldReturnIngredients = CommitCookingPayment(payment, ingredientIds, frame.BaseIngredientIds!.Length, paymentAudit);
+        }
+        catch (Exception ex)
+        {
+            var message = ex.GetBaseException().Message;
+            paymentAudit?.Finish(ref frame, payment, settled: false);
+            AppendAutomationLog("start-unowned", collectionTarget, $"{recipeName}: cooking cost/count became uncertain: {message}");
+            return BlockCookingStartUnowned(target, $"本锅材料、返还或效果次数的提交结果无法确认，已暂停以免重复结算：{message}");
         }
 
+        paymentAudit?.Finish(ref frame, payment, settled: true);
         if (!TryRevalidateCookerBeforeStart(
                 cookerReservation,
                 cookController,
@@ -458,7 +517,7 @@ internal static partial class RuntimeOrderPreparationService
                 + finalCookerValidationMessage);
             return BlockCookingStartUnowned(
                 target,
-                "材料已扣除，但精确预约的厨具身份、位置或挑战锁定状态在开火前发生变化；"
+                "本锅费用已结算，但精确预约的厨具身份、位置或挑战锁定状态在开火前发生变化；"
                 + "Mod 未调用 SetCook，自动化已暂停以避免重复扣料："
                 + finalCookerValidationMessage);
         }
@@ -474,7 +533,7 @@ internal static partial class RuntimeOrderPreparationService
                 $"{recipeName}: topology changed after ingredient deduction: {preSetCookTopologyDiagnostic}");
             return BlockCookingStartUnowned(
                 target,
-                "材料已扣除，但血池地狱厨具拓扑在 SetCook 前发生变化；"
+                "本锅费用已结算，但血池地狱厨具拓扑在 SetCook 前发生变化；"
                 + "Mod 未调用 SetCook，自动化已暂停以避免重复扣料："
                 + preSetCookTopologyDiagnostic);
         }
@@ -490,7 +549,7 @@ internal static partial class RuntimeOrderPreparationService
                 $"{recipeName}: order lifecycle changed after ingredient deduction: {preSetCookOrderDiagnostic}");
             return BlockCookingStartUnowned(
                 target,
-                "材料已扣除，但目标订单 lifecycle 在 SetCook 前已结束或被替换；"
+                "本锅费用已结算，但目标订单 lifecycle 在 SetCook 前已结束或被替换；"
                 + "Mod 未调用 SetCook，自动化已暂停以避免重复扣料："
                 + preSetCookOrderDiagnostic);
         }
@@ -498,7 +557,7 @@ internal static partial class RuntimeOrderPreparationService
         try
         {
             using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.setCook"))
-                InvokeInstance(cookController, "SetCook", new object?[] { finalFood, recipe, true });
+                InvokeInstance(cookController, "SetCook", new object?[] { finalFood, payment.Quick ? null : recipe, couldReturnIngredients });
         }
         catch (Exception ex)
         {
@@ -506,7 +565,7 @@ internal static partial class RuntimeOrderPreparationService
                 AppendAutomationLog("start-unowned", collectionTarget, $"{recipeName}: SetCook failed after material deduction: {message}; cooker={DescribeCookController(cookController)}");
                 return BlockCookingStartUnowned(
                     target,
-                    $"材料已扣除，但游戏开火入口执行异常；为避免重复扣料和重复开锅，自动化已暂停并保留厨具当前状态：{message}");
+                    $"本锅费用已结算，但游戏开火入口执行异常；为避免重复扣料和重复开锅，自动化已暂停并保留厨具当前状态：{message}");
         }
 
         if (!RuntimeCookingGenerationTracker.TryGetOwnershipSnapshot(
@@ -526,6 +585,11 @@ internal static partial class RuntimeOrderPreparationService
                 $"料理已经写入厨具，但未能立即取得本次 SetCook 的安全所有权，"
                 + $"已交还玩家手动处理且不会自动操作该厨具：{ownershipDiagnostic}");
         }
+
+        // 快煮原生用空配方得到 0.01 秒且跳过普通锅型时间回调。倒计时与所有权轮询均需要
+        // 精确配方；仅在确认刚提交的这一锅仍为原生快煮初态时补回本次配方，不重做 SetCook。
+        if (payment.Quick && !TryBindQuickCookingRecipe(cookController, finalFood, recipe, ownershipSnapshot, out var quickError))
+            return BlockCookingStartUnowned(target, quickError);
 
         CookingQteResult qteResult;
         using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.qte")) qteResult = TryHandleCookingQte();
@@ -563,14 +627,8 @@ internal static partial class RuntimeOrderPreparationService
                     $"料理已经写入厨具，但游戏倒计时入口执行异常；自动化已暂停并保留该厨具供玩家处理：{message}");
         }
 
-        var cookSystem = RuntimeCookerReflection.GetCookSystemManager();
-        if (cookSystem != null)
-        {
-            using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.callback"))
-                TryInvokeInstance(cookSystem, "CallCookerStartCallback", new object?[] { finalFood, recipe });
-        }
-
-
+        // 原生 StartCookCountDown（0x526BF0）已在同栈通知 OnCookerStartCookCallback。
+        // 此处再次调用会让瑞灵等订阅者对同一锅收到两次事件。
         // 此处只是同步方法边界，不是事务结束；原生回调后的复核和登记仍必须紧接执行。
         using (RuntimePerformanceDiagnostics.MeasureStage("action.cook.register"))
             return CompleteCookingStartRegistration(ref frame, ownershipSnapshot, ownershipDiagnostic, qteResult);
@@ -2301,6 +2359,10 @@ internal static partial class RuntimeOrderPreparationService
                 + $"（{stateStatus}；{controllerStatus}；{lockedStatus}）。");
         }
 
+        // 初选与扣料前的二次重读都经过此处。先排除空格与锁位，避免解引用已撤走的厨具。
+        if (reservation.ExpectedCookerId is int expected &&
+            (ReadMember(controllerState.Cooker, "Id") is not int actual || actual != expected))
+            return (false, true, null, null, "预约厨具的实物型号已变化，等待重新调度。");
         var cookerTypeName = RuntimeCookerReflection.ResolveCookerTypeName(recipeCookerType);
         if (!controllerState.TypeIds.Contains(recipeCookerType))
         {
@@ -2445,19 +2507,23 @@ internal static partial class RuntimeOrderPreparationService
     /// <remarks>
     /// 相同材料会先聚合数量再比较库存，避免重复材料配方被误判为只需一份材料。
     /// </remarks>
-    private static bool HasEnoughIngredients(int[] ingredientIds, out int missingIngredientId)
+    private static bool HasEnoughIngredients(int[] ingredientIds, int baseSlots, CookingPayment payment, out int missingIngredientId)
     {
         // 原生料理上限为五槽。直接在本单的短数组中统计同种材料，首次遇到时读取一次
-        // 当场库存；沿用原来的首遇顺序、负 ID 跳过和负库存无限供应约定。
-        for (var i = 0; i < ingredientIds.Length; i++)
+        // 当场库存。-1 表示无限供应，其他负库存视为无法确认。
+        // 原生已解锁的当日菜单配方可在免费状态直接导入，cookCount 为零也能带入基础料。
+        // 手选食材区的数据源为 InStorageOnly。菜单外未确认固定配方时，按可手选的事实核对。
+        var firstSlot = payment.Free && payment.OnMenu ? baseSlots : 0;
+        for (var i = firstSlot; i < ingredientIds.Length; i++)
         {
             var ingredientId = ingredientIds[i];
-            if (ingredientId < 0 || Array.IndexOf(ingredientIds, ingredientId, 0, i) >= 0) continue;
+            if (Array.IndexOf(ingredientIds, ingredientId, firstSlot, i - firstSlot) >= 0) continue;
             var count = 1;
             for (var j = i + 1; j < ingredientIds.Length; j++)
                 if (ingredientIds[j] == ingredientId) count++;
             var current = GetIngredientQuantity(ingredientId);
-            if (current >= 0 && current < count)
+            // 免费制作可重用已持有的食材；即使免耗也不把未解锁/无库存的加料虚构成拥有。
+            if (current < -1 || current >= 0 && current < (payment.Free ? 1 : count * payment.IngredientMultiplier))
             {
                 missingIngredientId = ingredientId;
                 return false;
@@ -2471,7 +2537,8 @@ internal static partial class RuntimeOrderPreparationService
     private static int GetIngredientQuantity(int ingredientId)
     {
         var value = InvokeStatic(RuntimeStorageTypeName, "GetIngredientCountById", new object?[] { ingredientId });
-        return ToInt(value);
+        // 原生签名返回 int。未知值使用 -2，准入时仍拒绝，费用诊断可以区分未知、零和无限供应。
+        return ToInt(value, -2);
     }
 
     private static IEnumerable<object> BuildIntArrayArgumentCandidates(Type parameterType, IReadOnlyList<int> ids)

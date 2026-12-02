@@ -12,6 +12,7 @@ import 'package:mystia_steward_companion/ui/entity_image.dart';
 import 'package:mystia_steward_companion/ui/menu_item_content.dart';
 
 import 'support/fixture_model.dart';
+import 'support/select_option.dart';
 
 const _recipe = <String, Object?>{
   'id': 10,
@@ -463,7 +464,11 @@ void main() {
           scale: scale,
           id: 10,
         );
-        await tap(tester, '酒水');
+        await chooseSelectOption(
+          tester,
+          'recommendation-result-category',
+          '酒水',
+        );
         expect(outer(tester).item.kind, MenuItemKind.beverage);
         expect(outer(tester).item.stock, '4');
         entityNames(
@@ -474,12 +479,24 @@ void main() {
           id: 30,
         );
         await tap(tester, '稀客');
-        await tap(tester, '酒水参考');
+        await chooseSelectOption(
+          tester,
+          'recommendation-result-category',
+          '酒水参考',
+        );
         expect(_facts(outer(tester).item)['酒水点单'], '满足');
-        await tap(tester, '料理参考');
+        await chooseSelectOption(
+          tester,
+          'recommendation-result-category',
+          '料理参考',
+        );
         expect(outer(tester).item.extras!.single.name, '蘑菇');
         expect(_facts(outer(tester).item)['加料成本'], '6');
-        await tap(tester, '酒水参考');
+        await chooseSelectOption(
+          tester,
+          'recommendation-result-category',
+          '酒水参考',
+        );
         await tap(tester, '自定义配方');
         // 新版以客人/料理分组，窄屏先进入该主体的绑定名单，完整菜品组件位于组内。
         if (width < 900) {
@@ -500,7 +517,7 @@ void main() {
     final model = _RecommendationModel();
     await open(tester, model, width: 390, scale: 150);
     await tap(tester, '稀客');
-    await tap(tester, '料理参考');
+    await chooseSelectOption(tester, 'recommendation-result-category', '料理参考');
     final cooker = find.byWidgetPredicate(
       (widget) =>
           widget is EntityImage && widget.kind == EntityImageKind.cooker,
@@ -550,7 +567,7 @@ void main() {
       findsNothing,
       reason: '详情保持增量，不复制整张外层卡片',
     );
-    await tap(tester, '酒水');
+    await chooseSelectOption(tester, 'recommendation-result-category', '酒水');
     entityNames(tester, food: false, count: 1, scale: 150);
     await tap(tester, '合成酒水');
     entityNames(tester, food: false, count: 1, scale: 150);

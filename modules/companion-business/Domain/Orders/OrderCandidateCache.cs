@@ -87,12 +87,31 @@ public sealed class OrderCandidateCache
         // 写入recipe/extraIngredients目录节点。可用/排除集合与目录原文仍完整进入键。
         // 不修改真实context，也不对酒水候选或最终配对的精确酒水库存做任何归一。
         keyContext.Remove("ownedBeverageQty");
+        RemoveTiming(keyContext);
         OrderRecommendationService.NormalizeProjectionIngredientPressure(keyContext);
         return Key("food", data, CandidateDemand(demand, "requiredBeverageTag"), keyContext, options);
     }
-    /// <summary>酒水候选同样只排除顶层料理点单标签，不排除顾客、特殊目标或任何上下文字段。</summary>
-    public JsonArray Beverage(JsonObject data, JsonObject demand, JsonObject context) =>
-        (JsonArray)Get(Key("beverage", data, CandidateDemand(demand, "requiredFoodTag"), context), () => RecommendationEngine.BuildRareBeverageCandidates(data, demand, context));
+    /// <summary>酒水候选不读料理点单标签和开锅耗时；两者仍参与完整的整单推荐键。</summary>
+    public JsonArray Beverage(JsonObject data, JsonObject demand, JsonObject context)
+    {
+        var keyContext = context;
+        if (context.ContainsKey("nightTimeModifiers") || context.ContainsKey("nightQuickCooking") || context.ContainsKey("nightCookTimeWeight"))
+        {
+            keyContext = RecommendationJson.Obj(RecommendationJson.Clone(context));
+            RemoveTiming(keyContext);
+        }
+        return (JsonArray)Get(Key("beverage", data, CandidateDemand(demand, "requiredFoodTag"), keyContext),
+            () => RecommendationEngine.BuildRareBeverageCandidates(data, demand, context));
+    }
+
+    /// <summary>时间只影响合格做法的排序。妖梦生效或结束时复用原来的食材组合与酒水，
+    /// 让后续配对按新的厨时重排；许可、库存、标签和产物门禁仍完整保留在候选键内。</summary>
+    private static void RemoveTiming(JsonObject context)
+    {
+        context.Remove("nightTimeModifiers");
+        context.Remove("nightCookTimeWeight");
+        context.Remove("nightQuickCooking");
+    }
 
     /// <summary>
     /// 只规范私有候选键；真正求解仍接收未经改写的完整原始需求。料理全链只读取料理标签，
@@ -139,7 +158,11 @@ public sealed class OrderCandidateCache
         {
             var result = build(); var target = result["target"] as JsonObject;
             var hasAlternatives = result.ContainsKey("displayGroups");
-            if (result.Count != (hasAlternatives ? 4 : 2) || !result.ContainsKey("target") || !result.ContainsKey("message")
+            // 无目标时允许缓存同一经营条件的短阻断原因，内容不含桌号或订单身份。
+            var hasBlockReason = result.ContainsKey("blockReason");
+            if (result.Count != (hasAlternatives ? 4 : 2) + (hasBlockReason ? 1 : 0)
+                || hasBlockReason && (target != null || hasAlternatives || string.IsNullOrWhiteSpace(RecommendationJson.Str(result["blockReason"])))
+                || !result.ContainsKey("target") || !result.ContainsKey("message")
                 || (hasAlternatives && (!includeAlternatives || target == null || result["displayGroups"] is not JsonArray { Count: >= 1 and <= 3 }
                     || result["displayPlans"] is not JsonArray { Count: >= 1 and <= OrderDisplayPlans.Limit }))
                 || (result["target"] != null && target == null)

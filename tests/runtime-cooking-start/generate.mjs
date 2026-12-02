@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const save = path.join(repository, 'mods/bepinex/src/Save');
 const source = fs.readFileSync(path.join(save, 'RuntimeOrderPreparationService.Cooking.cs'), 'utf8');
+const payment = fs.readFileSync(path.join(save, 'RuntimeOrderPreparationService.CookingPayment.cs'), 'utf8');
 
 // 这些生产方法内的插值字符串/注释的花括号均成对；缺少精确声明立即失败，不能悄悄测旧副本。
 function extract(text, signature) {
@@ -80,11 +81,24 @@ for (const [file, name, guard, args] of [
 function wrap(name, text, split) {
   const selected = split ? declarations : [declarations[0], declarations.at(-1)];
   return `internal static class ${name}\n{\n${selected.map(s => extract(text, s)).join('\n')}\n`
-    + `public static CookingStartResult Run() => TryStartCooking(42, "fixture", Configuration.Extras, 2, "native:202", 1, 2, 3, new CookingCollectionTarget(Configuration.Bound));\n}\n`;
+    + (split ? [extract(text, 'private static bool TryValidateCookingServedBeverage('),
+      extract(payment, 'private sealed class CookingPaymentAudit'),
+      extract(payment, 'private static bool TryPrepareCookingPayment('), extract(payment, 'private static bool CommitCookingPayment('), extract(text, 'private static bool HasEnoughIngredients('),
+      extract(payment, 'private static void ApplyCookingIngredientRange('), extract(payment, 'private static bool RollNativeCookingRefund('),
+      extract(payment, 'private static void DeductCookingCharge('), extract(payment, 'private static bool TryBindQuickCookingRecipe(')].join('\n') : '')
+    + `\npublic static CookingStartResult Run() => TryStartCooking(42, "fixture", Configuration.Extras, 2, "native:202", 1, 2, 3, new CookingCollectionTarget(Configuration.Bound)${split ? ', Configuration.ExpectedCookerId, Configuration.ExpectedRules, Configuration.ExpectedBeverage, new RuntimeOrderMatch()' : ''});\n}\n`;
 }
 
-let output = 'using System.Runtime.CompilerServices;\nusing static CookingTestRuntime;\n';
+let output = 'using System.Reflection;\nusing System.Runtime.CompilerServices;\nusing static CookingTestRuntime;\n';
+// 使用生产事务记录和提交主体；边界替身只负责记录真实扣库/扣次入口和读写锅次属性。
+output += extract(payment, 'private sealed record CookingPayment(').replace('private sealed', 'internal sealed') + '\n';
 output += wrap('CookingStartProbe', source, true);
+// 常规送酒直送复用尤魔路径已验证的免费/倍耗计算，单独提取两段生产方法证明实际接线。
+const direct = fs.readFileSync(path.join(save, 'RuntimeOrderPreparationService.DirectDelivery.cs'), 'utf8');
+const settlement = fs.readFileSync(path.join(save, 'RuntimeOrderPreparationService.YuumaSettlement.cs'), 'utf8');
+output += 'internal static partial class BeverageCostProbe\n{\n'
+  + extract(direct, 'private static (bool Ok, string Message, string Code) TryDeliverOrderBeverage(')
+  + '\n' + extract(settlement, 'private static void ApplyYuumaBeverageCostPolicy(') + '\n}\n';
 // 直接执行三个真实 guard；Core 在此用访问探针代替，其全部原有正文已由可选冻结对照逐字核验。
 output += `internal static class DiagnosticGuardProbe
 {

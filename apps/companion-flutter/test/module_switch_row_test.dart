@@ -6,14 +6,17 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart' as material;
-import 'package:mystia_steward_companion/features/extension_modules.dart';
+import 'package:mystia_steward_companion/features/extension_modules.dart'
+    show extensionModules;
 import 'package:mystia_steward_companion/features/tools.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/module_switch_row.dart';
 import 'package:mystia_steward_companion/ui/page_toolbar.dart';
+import 'package:mystia_steward_companion/ui/steward_select.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
+import 'support/select_option.dart';
 import 'support/text_geometry.dart';
 
 /// 使用真实主题和扩展页验证模块布局；合成模型仅记录配置与读取，不连接游戏。
@@ -64,7 +67,7 @@ void main() {
 
   for (final dark in [false, true]) {
     for (final width in [262.0, 342.0, 1184.0]) {
-      testWidgets('五模块在 $width px/150% dark=$dark 总开关同起点同宽且无重复标题', (
+      testWidgets('各扩展模块在 $width px/150% dark=$dark 总开关同起点同宽且无重复标题', (
         tester,
       ) async {
         final model = FixtureModel(desktop: width != 342);
@@ -150,7 +153,7 @@ void main() {
     }
   }
 
-  testWidgets('工具搜索同排有界，横滚页签可点且缩放保留输入法与焦点', (tester) async {
+  testWidgets('扩展下拉与搜索紧凑排列，缩放换行保留输入法与焦点', (tester) async {
     final model = FixtureModel()
       ..localPreferences = {'rareGuestInvitationModuleEnabled': true};
     addTearDown(model.dispose);
@@ -170,7 +173,7 @@ void main() {
     await tester.pumpAndSettle();
     final toolbar = find.byType(PageToolbar);
     final input = find.descendant(
-      of: toolbar,
+      of: find.byType(StewardField),
       matching: find.byType(EditableText),
     );
     await tester.enterText(input, '博丽');
@@ -193,18 +196,22 @@ void main() {
       );
       final navigation = find.descendant(
         of: toolbar,
-        matching: find.byType(WorkspaceTabs<String>),
+        matching: find.byType(StewardSelect<String>),
       );
       final refresh = find.byKey(const ValueKey('extension-refresh'));
       final searchRect = tester.getRect(field);
       final tabRect = tester.getRect(navigation);
       final refreshRect = tester.getRect(refresh);
-      expect(tabRect.width, greaterThanOrEqualTo(70));
-      expect(searchRect.width, lessThanOrEqualTo(152));
-      expect(searchRect.width, greaterThanOrEqualTo(104));
-      expect(searchRect.center.dy, closeTo(refreshRect.center.dy, .01));
-      expect(tabRect.right, lessThan(searchRect.left));
-      expect(searchRect.right, lessThan(refreshRect.left));
+      expect(tabRect.width, closeTo(searchRect.width, .01));
+      expect(searchRect.width, inInclusiveRange(78.0, stewardSelectWidth));
+      // 这三种正文宽度都能容纳两个字段和刷新按钮，同时核对垂直中心和横向间距。
+      expect(searchRect.center.dy, closeTo(tabRect.center.dy, .01));
+      expect(refreshRect.center.dy, closeTo(tabRect.center.dy, .01));
+      expect(searchRect.overlaps(refreshRect), isFalse);
+      expect(tabRect.overlaps(searchRect), isFalse);
+      expect(tabRect.overlaps(refreshRect), isFalse);
+      expect(searchRect.left - tabRect.right, closeTo(pageToolbarGap, .01));
+      expect(refreshRect.left - searchRect.right, closeTo(pageToolbarGap, .01));
       expect(tester.widget<EditableText>(input).controller, same(original));
       expect(tester.widget<EditableText>(input).focusNode, same(focus));
       expect(focus.hasFocus, isTrue);
@@ -213,16 +220,11 @@ void main() {
     }
     tester.view.physicalSize = const Size(262, 920);
     await tester.pumpAndSettle();
-    final allMaps = find.descendant(of: toolbar, matching: find.text('全部地图'));
-    await tester.ensureVisible(allMaps);
-    await tester.pumpAndSettle();
-    expect(allMaps.hitTestable(), findsOneWidget);
-    await tester.tap(allMaps);
-    await tester.pumpAndSettle();
-    final navigation = tester.widget<WorkspaceTabs<String>>(
+    await chooseSelectValue(tester, 'invitation-scope-select', 'all');
+    final navigation = tester.widget<StewardSelect<String>>(
       find.descendant(
         of: toolbar,
-        matching: find.byType(WorkspaceTabs<String>),
+        matching: find.byType(StewardSelect<String>),
       ),
     );
     expect(navigation.value, 'all');

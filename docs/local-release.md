@@ -1,12 +1,10 @@
 # 发布流程
 
-更新日期：2026-11-08
-
 本文是稳定版和预览版发布的唯一操作手册，负责 GitHub 配置、审批、资产事务和失败处理。本地工具安装与常规构建见[本地开发与构建](local-development.md)，Android 环境与签名见[Android 开发](android-development.md)，发布前测试选择见[验证指南](validation-guide.md)。
 
 ## 发布边界
 
-- 发布主线约定为 `dev` → `main`；功能分支可以本地开发和构建，但整理提交历史本身不代表合入这两个分支或取得发布授权。
+- 发布主线约定为 `dev` → `main`；功能分支可以独立开发和构建。
 - 正式稳定版只允许从 `main` 手动触发 `.github/workflows/release.yml`。
 - workflow 不改版本、不提交、不合并，也不响应 push、tag、pull request 或 schedule。
 - 正式 tag 由发布事务在所有构建和两道审批完成后创建；不要预先创建或推送 tag。
@@ -15,9 +13,7 @@
 
 ## 隔离宿主测试依赖
 
-`build-release.ps1` 在构建真实 HTTP 宿主前自动调用 `scripts/restore-bepinex-test-runtime.ps1`。脚本按 `references.lock.json` 中的固定版本下载 BepInEx 原始分发包，验证整包 SHA-256，再按 `tests/flutter-contracts/host/BepInExRuntime.props` 的唯一成员路径、长度及摘要提取 `SemanticVersioning.dll` 到 `temp/flutter-mod-host-runtime`。已有正确文件可复用；已有文件不匹配时保留并停止，不静默覆盖。宿主编译还会再次核验摘要。
-
-该运行库不属于私有编译引用的 7-DLL bundle，也不进入 Mod 成套包。恢复脚本在退出时清理本次下载与提取临时文件；发布 workflow 无论构建成败均清理隔离运行库目录，删除前核对 checkout 内的绝对路径与重解析点。离线环境可以先显式提供同一原始 ZIP，详见[契约测试前置条件](../tests/flutter-contracts/README.md#执行)。这一步只准备测试依赖，不跳过真实 HTTP 验证，也不代替完整发布 workflow 的实际执行证据。
+完整构建自动从 BepInEx #783 原始分发包恢复隔离宿主的 `SemanticVersioning.dll`，按锁核对归档、成员长度和 SHA-256；已有错误文件时停止。私有编译引用与测试专用运行库的来源、离线恢复和宿主构建步骤见[编译引用](../mods/bepinex/References/README.md)与[契约测试](../tests/flutter-contracts/README.md#执行)。发布 workflow 的清理步骤在成功或失败时都仅清理 checkout 内核对过的隔离运行库目录。
 
 ## ReadyToRun Mod 分发
 
@@ -85,10 +81,10 @@ workflow 每次把 token 继续限制到单仓库、单权限。创建 Release �
 
 ### 1. 准备版本提交
 
-在已经准备发布的 `dev` 提交上执行：
+在准备发布的 `dev` 提交上，将 `MYSTIA_RELEASE_VERSION` 设为要发布的 `X.Y.Z`、`MYSTIA_ANDROID_BUILD_NUMBER` 设为比当前版本更高的整数后执行：
 
 ```powershell
-pwsh -File mods/bepinex/tools/set-version.ps1 -Version X.Y.Z -AndroidBuildNumber <递增整数>
+pwsh -File mods/bepinex/tools/set-version.ps1 -Version "$env:MYSTIA_RELEASE_VERSION" -AndroidBuildNumber "$env:MYSTIA_ANDROID_BUILD_NUMBER"
 ```
 
 脚本同时更新以下三处。产品语义版本使用 canonical `X.Y.Z`，Flutter `pubspec.yaml` 保存 `X.Y.Z+AndroidBuildNumber`，不能把 Android 构建号删掉：
@@ -164,23 +160,18 @@ Release 必须恰好包含：
 
 ### v1.3.1 首次升级提示
 
-Release 正文说明手动替换完整 Mod 包、便携客户端和 APK 的步骤，以便跳过多个版本的玩家正确保留个人数据。
-
-Release 正文可使用以下提示；发布前人工核对它与本次包、用户说明一致。发布脚本验证清单协议和正文文件完整性，不对自然语言提示作语义判定，也不会自动改写用户提供的正文：
-
-> **v1.3.1 首次升级须手动操作。** 请保存进度并退出游戏、旧托盘客户端及更新程序。保留整个 `BepInEx/config`；若插件目录内有自行保存的资料，先移出，然后只删除 `BepInEx/plugins/mystia-steward-companion`，再将新版完整 Mod 包解压到该位置。新版首次启动会备份并迁移旧主配置，验证成功后清理旧位置的 CFG。其他电脑的 Windows 客户端须分别使用配套完整客户端 ZIP，保留包内独立文件夹并运行其中的便携 EXE，不能只复制 EXE；以后更新便携客户端时保留 `client-data/`。首次导入旧 Flutter 数据不会复制设备身份；共享配置接管请先同步、等待保存确认，再设为主设备。
+Release 正文应指明旧版用户需要退出客户端和更新器、完整替换插件目录并保留配置与个人资料。兼容流程、首启迁移和不同设备的保留范围由[手动更新说明](update-system.md#v131-手动首次升级)维护。发布脚本核验正文文件的来源和完整性，发布者负责复核安装提示。
 
 ## 本地预览版发布
 
-预览版通过同一版本脚本设置 `X.Y.Z-preview.N` 和递增 Android 构建号；`pubspec` 仍保留 `+构建号`。提交并推送 `dev` 后，准备 UTF-8、无 BOM 的 Release Note 文件；不要手工创建 tag。显式设置 `MYSTIA_FLUTTER_SDK_ROOT`；涉及 Android 时还须设置锁定 JDK 的 `JAVA_HOME`。离线构建先按[隔离宿主测试依赖](#隔离宿主测试依赖)准备已核验运行库，在线构建由入口自动恢复。
+预览版通过同一版本脚本设置 `X.Y.Z-preview.N` 和递增 Android 构建号；`pubspec` 仍保留 `+构建号`。提交并推送 `dev` 后，准备 UTF-8、无 BOM 的 Release Note 文件；不要手工创建 tag。设置 `MYSTIA_FLUTTER_SDK_ROOT`、`MYSTIA_PREVIEW_TAG` 和 `MYSTIA_RELEASE_NOTES_FILE`，后两者分别指向要发布的预览标签与已准备的发布说明文件。涉及 Android 时按[签名说明](android-development.md#正式签名)准备其余变量。离线构建先按[隔离宿主测试依赖](#隔离宿主测试依赖)准备已核验运行库，在线构建由入口自动恢复。
 
 ```powershell
-$tag = "vX.Y.Z-preview.N"
+$tag = $env:MYSTIA_PREVIEW_TAG
 $target = (git rev-parse HEAD).Trim().ToLowerInvariant()
-$notesFile = Join-Path $env:TEMP "mystia-release-notes.md"
-[IO.File]::WriteAllText($notesFile, "预览版说明", [Text.UTF8Encoding]::new($false))
+$notesFile = (Resolve-Path -LiteralPath $env:MYSTIA_RELEASE_NOTES_FILE).Path
 
-pwsh -ExecutionPolicy Bypass -File mods\bepinex\tools\publish-release.ps1 `
+pwsh -File mods\bepinex\tools\publish-release.ps1 `
   -Tag $tag `
   -Title $tag `
   -NotesFile $notesFile `
@@ -217,20 +208,18 @@ pwsh -ExecutionPolicy Bypass -File mods\bepinex\tools\publish-release.ps1 `
 
 产品入口为 `apps/companion-flutter`。构建前显式设置 `MYSTIA_FLUTTER_SDK_ROOT`，构建 Android 时另设置锁定 JDK 的 `JAVA_HOME`；Flutter/Dart、VS/MSVC/CMake、Gradle/AGP/Kotlin/SDK/NDK 均由 `toolchain.lock.json` 校验。Windows 独立资产是完整运行树 ZIP，不能只分发一个 EXE。
 
-Windows 树必须包含与 EXE 同级的三个小写 VC DLL：`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`，以及 `THIRD-PARTY-NOTICES.txt`。构建从精确锁定的 VS Redist x64 目录补齐并验证签名、实际版本和 SHA-256；打包只读复核，遗漏或与来源不同即失败。详细来源与命令见[本地开发](local-development.md)，许可来源见根 [NOTICE](../NOTICE) 和微软 [2026](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)/[2022](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution) 可分发代码清单。
+Windows 树必须包含与 EXE 同级的三个小写 VC DLL：`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`，以及 `THIRD-PARTY-NOTICES.txt`。构建从精确锁定的 VS Redist x64 目录补齐并验证签名、实际版本和 SHA-256；打包只读复核，遗漏或与来源不同即失败。实际校验可设置 `MYSTIA_WINDOWS_RELEASE_DIR` 指向完整输入树后运行 `node scripts/windows-runtime.mjs verify "$env:MYSTIA_WINDOWS_RELEASE_DIR"`；许可来源见根 [NOTICE](../NOTICE) 和微软 [2026](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)/[2022](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution) 可分发代码清单。
 
-`pwsh -File mods/bepinex/tools/build-release.ps1 -FlutterSdkRoot <绝对SDK路径>` 依次验证参考包、格式与Pigeon生成一致性，恢复并核验测试运行库，发布固定.NET 6.0.36/win-x64自包含Worker，构建真实HTTP与子进程宿主并运行完整Flutter/Dart契约测试，最后构建Flutter Windows 及四个根 C# DLL并事务打包。打包阶段以最终Mod共享库统一worker内的对应字节，保留完整依赖与许可文件；不裁剪或单文件发布。Android正式签名另加 `-BuildAndroidApk`；缺少现有正式密钥材料会失败，不生成debug签名替代品。
+Windows 完整构建命令及输入条件见[本地开发](local-development.md#独立-windows-客户端开发)；构建以同套共享程序集生成 Mod 和自包含 Worker，并验证两者字节一致。需同时生成 Android 正式包时增加 `-BuildAndroidApk`。
 
 公共 CI 和发布前无密钥验证显式运行 `flutter:verify-unit` 与 `flutter:contracts-unit`；`production-http` 标签测试由受保护 Windows 构建的完整验证执行，私有编译引用由 workflow 恢复，额外测试运行库由构建入口恢复。发布仍要求原有两道环境审批和五个精确资产，不因 Flutter 迁移降低来源校验。
 
 Mod 包内 `package-manifest.json` 是安装器的唯一载荷清单，包含所有受管理 DLL、Flutter data 与插件、大小和 SHA-256，以及 sourceCommit、sourceDigest、toolchainSha256、businessProtocolVersion=1 和 clientProtocolVersion=3。便携标记只约束独立客户端目录，不能代替此安装清单；旧五文件清单不再作为新包格式接受。
 
-版本修改统一使用上文的 `set-version.ps1`，不要分别手改版本字段。首次 Flutter APK 构建号为 1003002；新版本按当前值递增。
-
 ## Windows 工具链与运行平台核验范围
 
-Flutter 3.47 的官方部署支持 Windows 10/11；本项目实际生成 x64 runner，manifest 同样声明 Windows 10/11。没有执行 Windows 10 各功能版本或 ARM64 设备验收，支持范围以 Flutter 官方平台说明为准。参见 [Flutter 官方支持平台](https://docs.flutter.dev/reference/supported-platforms)。
+Flutter 3.47 的官方部署支持 Windows 10/11；本项目实际生成 x64 runner，manifest 同样声明 Windows 10/11。目标平台与特定系统版本实测分别记录。参见 [Flutter 官方支持平台](https://docs.flutter.dev/reference/supported-platforms)。
 
-CI 使用 `windows-2022` 构建主机，目标配置为根锁 `flutterWindows.profiles` 中的 `vs2022-ci`；本机可使用另一个明确锁定的配置。实际 VS、cl.exe、CMake、Windows SDK 和 VCRedist 身份仍由构建时探针逐项确认，不能以某日公开镜像清单或本机构建结果推定当前 CI 环境已经通过。
+CI 使用 `windows-2022` 构建主机，目标配置为根锁 `flutterWindows.profiles` 中的 `vs2022-ci`；本机可使用另一个明确锁定的配置。实际 VS、cl.exe、CMake、Windows SDK 和 VCRedist 身份仍由构建时探针逐项确认，以对应 CI run 的探针记录核对实际身份。
 
 `windows-2022` 是滚动镜像标签。后续镜像升级造成精确身份漂移时，脚本会拒绝构建，应审查实际探针后更新根锁，不能绕过检查或自动接受最新工具链。

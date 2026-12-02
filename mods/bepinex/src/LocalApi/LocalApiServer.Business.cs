@@ -277,7 +277,7 @@ internal sealed partial class LocalApiServer
                 using (RecommendationDiagnostics.Attach(_businessLoopDiagnostics.Enabled ? _businessLoopDiagnostics : null))
                     ExecuteOnePageQuery(frame);
                 using (_businessLoopDiagnostics.Measure(BusinessLoopStage.Commands))
-                    foreach (var command in J.Objects(automation["commands"])) ExecuteBusinessCommand(frame, command);
+                    foreach (var command in J.Objects(automation["commands"])) ExecuteBusinessCommand(frame, command, result, normalTargets);
             }
             catch (OperationCanceledException) when (_businessStop.IsCancellationRequested) { break; }
             catch (Exception exception)
@@ -495,7 +495,7 @@ internal sealed partial class LocalApiServer
         }
     }
 
-    private void ExecuteBusinessCommand(BusinessFrame frame, JsonObject command)
+    private void ExecuteBusinessCommand(BusinessFrame frame, JsonObject command, JsonObject result, JsonArray normalTargets)
     {
         var requestId = (long)J.Num(command["requestId"]);
         var authority = BuildBusinessAutomationAuthority(frame);
@@ -515,10 +515,44 @@ internal sealed partial class LocalApiServer
         // 许可闭包只读不可变截止时间与托管版本，不能获取 authority/lease 锁，避免与主线程 fence 反锁。
         var leaseExpiresAtUnixMs = (long)J.Num(authority["leaseExpiresAtUnixMs"]);
         // 共用原有请求解析与游戏适配委托；epoch 和输入许可由宿主注入，客户端无法自行提供。
-        var response = BuildOrderActionJson(ToBusinessQuery(J.Obj(command["payload"])), handler,
+        var payload = J.Obj(command["payload"]);
+        var responseJson = BuildOrderActionJson(ToBusinessQuery(payload), handler,
             (long)J.Num(authority["automationEpoch"]), () => IsBusinessFrameCurrent(frame) && IsBusinessNightRuntimeCurrent(frame)
                 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() < leaseExpiresAtUnixMs);
-        _businessCoordinator.Complete(requestId, JsonNode.Parse(response)!.AsObject(), BusinessNow);
+        var response = JsonNode.Parse(responseJson)!.AsObject();
+        _businessCoordinator.Complete(requestId, response, BusinessNow);
+        if (AggregateModLogService.Enabled && J.Bool(payload["autoStartCooking"]) && payload["expectedCookerId"] != null)
+            LogCookerChoice(frame, payload, action, requestId, response, result, normalTargets);
+    }
+
+    /// <summary>将发出命令时的型号偏好、实物空闲状态与该请求的实际回执放在同条记录中。
+    /// 请求编号区分同一订单的多次预约，订单追踪号和锅次编号可以关联到原生 start-ok。</summary>
+    private static void LogCookerChoice(BusinessFrame frame, JsonObject payload, string action, long requestId,
+        JsonObject response, JsonObject result, JsonArray normalTargets)
+    {
+        try
+        {
+            var trace = J.Str(payload["traceId"]);
+            var sequence = J.Num(payload["orderLifecycleSequence"]);
+            var plan = action == "complete-normal"
+                ? J.Objects(normalTargets).FirstOrDefault(row => J.Str(row["orderKey"]) == OrderIdentityAndSorting.NormalKey(payload))?["target"]
+                : J.Objects(J.Objects(result["recommendations"]).FirstOrDefault(row => J.Str(row["order"]?["traceId"]) == trace
+                    && J.Num(row["order"]?["orderLifecycleSequence"]) == sequence)?["executionPlans"]).FirstOrDefault();
+            var candidates = J.Numbers(plan?["eligibleCookerIds"]).ToArray();
+            var slots = J.Objects(frame.Snapshot["recommendationState"]?["placedCookers"])
+                .Where(slot => candidates.Contains(J.Num(slot["cookerId"], -1))).Take(32)
+                .Select(slot => J.Object(("slot", slot["controllerIndex"]), ("model", slot["cookerId"]),
+                    ("available", slot["automationAvailable"])));
+            // 传输异常可能只返回基础错误字段。保留缺失值，避免把未知的提交结果写成已确认等待。
+            var receipt = response["automation"] as JsonObject;
+            AggregateModLogService.AppendSection("automation", "Cooker reservation",
+                J.Object(("trace", trace), ("lifecycle", sequence), ("requestId", requestId), ("action", action),
+                    ("outcome", receipt?["outcome"]), ("stage", receipt?["stage"]),
+                    ("reasonCode", receipt?["reasonCode"]), ("jobId", receipt?["jobId"]), ("priority", J.Array(candidates)),
+                    ("selectedModel", payload["expectedCookerId"]), ("selectedSlot", payload["cookerControllerIndex"]),
+                    ("slots", J.Array(slots))).ToJsonString());
+        }
+        catch { /* 诊断丢失不影响已提交的动作及其回执。 */ }
     }
 
     /// <summary>
@@ -589,8 +623,11 @@ internal sealed partial class LocalApiServer
         var featuresByKind = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         foreach (var kind in new[] { "rare", "normal" })
         {
-            var features = J.Object(("listPinningEnabled", preferences[kind + "GameUiPinningEnabled"]),
-                ("recipeVariantEnabled", preferences[kind + "RecipeVariantEnabled"]),
+            // 配方变体由置顶目标提供原配方与加料身份。保存的子偏好可为开，但旧配置或
+            // 其他主设备关闭置顶后，本帧只能撤回变体，不能令整轮业务因目标构造异常而中止。
+            var pinning = J.Bool(preferences[kind + "GameUiPinningEnabled"]);
+            var features = J.Object(("listPinningEnabled", pinning),
+                ("recipeVariantEnabled", pinning && J.Bool(preferences[kind + "RecipeVariantEnabled"])),
                 ("cookerHighlightEnabled", preferences[kind + "CookerHighlightEnabled"]),
                 ("seatHighlightEnabled", preferences[kind + "SeatHighlightEnabled"]),
                 ("orderHighlightEnabled", preferences[kind + "OrderHighlightEnabled"]));
@@ -612,11 +649,8 @@ internal sealed partial class LocalApiServer
         // 捕获异常产生的空数组并不证明订单已结束；分配器只在各类订单明确完整时释放旧槽。
         // 未知状态的旧槽仅保留身份，不生成可见目标，也不扩大游戏操作许可。
         // 调度状态不完整与“确定全部暂停”不同：只隐藏目标，保留已提交颜色以供恢复。
-        var rareCandidatesComplete = RareOrderParticipationProjection.TryReadPositions(frame.Snapshot, preferences, out _);
         var pendingAssignments = _orderHighlightAssignments.Fork();
-        var colors = pendingAssignments.ProjectSnapshot((long)J.Num(frame.Snapshot["nightBusinessGeneration"]),
-            frame.Snapshot["nightBusiness"], frame.Snapshot["normalBusiness"],
-            frame.Preferences, candidates["rare"], candidates["normal"], rareCandidatesComplete);
+        var colors = pendingAssignments.ProjectBusinessFrame(frame.Snapshot, preferences, candidates["rare"], candidates["normal"]);
         slots["orderColors"] = colors;
         var assignments = J.Objects(colors).ToDictionary(color => OrderHighlightAssignmentService.ExactKey(J.Str(color["kind"]), color)!, StringComparer.Ordinal);
         var targets = new List<RuntimeUiTargetSnapshot>();
@@ -649,6 +683,8 @@ internal sealed partial class LocalApiServer
                     var color = J.Str(target["color"]);
                     if (color.Length != 7 || color[0] != '#') throw new FormatException("订单颜色必须使用 #RRGGBB 格式。");
                     wire["target0Color"] = color[1..];
+                    if (target.ContainsKey("eligibleCookerIds"))
+                        wire["target0EligibleCookerIds"] = J.Clone(target["eligibleCookerIds"]);
                     wire["target0Revision"] = J.Clone(target["targetRevision"]);
                     foreach (var field in features) wire["target0" + char.ToUpperInvariant(field.Key[0]) + field.Key[1..]] = J.Clone(field.Value);
                     targets.Add(ReadUiPinningTarget(ToBusinessQuery(wire), 0));

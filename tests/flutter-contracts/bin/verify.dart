@@ -140,9 +140,119 @@ void validatePopularitySourceContext() {
     '完整流行标签集合的顺序及重复项不应改变来源。',
   );
   check(context({}).key != context(rules).key, '旧快照不能被当作已完整采集规则。');
+  // 两端沿用同一协议形状。热锅变化和等价摆放可保留只读结果；真正的评价来源变化须撤回。
+  final cooker = <String, Object?>{
+    'cookerId': 6,
+    'couldOpen': true,
+    'typeNames': ['煮锅'],
+  };
+  final night = <String, Object?>{
+    ...rules,
+    'nightCookingRules': {'signature': 'v1|ready|24'},
+    'placedCookerSnapshotComplete': true,
+    'placedCookers': [cooker],
+  };
+  final source = context(night);
+  final snapshot = jsonMap(source.json['snapshot']);
+  check(
+    canonicalJson(snapshot['nightCooking']) ==
+        canonicalJson({
+          'rules': 'v1|ready|24',
+          'complete': true,
+          'models': {
+            '煮锅': [6],
+          },
+        }),
+    'Flutter 的现场签名与型号集合不符合跨端约定',
+  );
+  check(
+    !jsonMap(context(rules).json['snapshot']).containsKey('nightCooking'),
+    '老宿主的展示匹配键不能新增空字段',
+  );
+  check(
+    source.key ==
+        context({
+          ...night,
+          'placedCookers': [
+            {...cooker, 'automationAvailable': false},
+            cooker,
+          ],
+        }).key,
+    '同型号的忙闲与重复摆放使展示失效',
+  );
+  for (final update in <JsonMap>[
+    {
+      'nightCookingRules': {'signature': 'v1|ready|62'},
+    },
+    {'placedCookerSnapshotComplete': false},
+    {
+      'placedCookers': [
+        {...cooker, 'cookerId': 7},
+      ],
+    },
+    {
+      'placedCookers': [
+        {...cooker, 'challengeLocked': true},
+      ],
+    },
+  ]) {
+    check(
+      source.key != context({...night, ...update}).key,
+      '规则、型号、完整度或挑战锁改变时必须撤回旧结果',
+    );
+  }
+  // 同型号两台仅切换占用，不改变可达的效果。类型次序和原生浮点整数写法也不改变作用域。
+  final native = {
+    ...cooker,
+    'typeIds': [2, 1],
+    'nativeEffect': {
+      'behavior': 'DefaultSeries',
+      'baseReorderBonus': .30,
+      'baseTimeMultiplier': 1.0,
+    },
+  };
+  BusinessSourceContext fromPots(List<JsonMap> pots) =>
+      context({...night, 'placedCookers': pots});
+  final originalPots = fromPots([native]);
+  check(
+    canonicalJson(
+          jsonMap(
+            jsonMap(originalPots.json['snapshot'])['nightCooking'],
+          )['profiles'],
+        ) ==
+        canonicalJson({
+          '6': {
+            'behavior': 'DefaultSeries',
+            'baseTimeMultiplier': 1,
+            'baseReorderBonus': .30,
+            'types': [1, 2],
+          },
+        }),
+    '原生效果展示来源须与 C# 按型号归并的 JSON 一致。',
+  );
+  final duplicate = {
+    ...native,
+    'typeIds': [1.0, 2],
+    'gridPosition': {'x': 20},
+    'automationAvailable': false,
+  };
+  check(
+    fromPots([duplicate, native]).key == originalPots.key,
+    '同型号移动、忙闲、重复实例保持同一来源。',
+  );
+  final changed = {
+    ...native,
+    'nativeEffect': {'behavior': 'Unknown'},
+  };
+  check(fromPots([changed]).key != originalPots.key, '原生行为改变不能沿用旧方案。');
+  check(
+    fromPots([native, changed]).key != originalPots.key &&
+        fromPots([changed, native]).key == fromPots([native, changed]).key,
+    '同行为冲突应产生稳定未知状态，不得依赖槽位顺序。',
+  );
 }
 
-/// 迁移前 v4 的真实九项定义。夹具显式保留已移除的厨具权重，不能把新版八项
+/// 迁移前 v4 的真实九项定义。夹具显式保留已移除的厨具权重，不能把当前十项
 /// 配置简单改成旧版本号，否则无法检验历史字段全集与固定预设约束。
 JsonMap legacySortFixture(String preset) {
   const keys = [
@@ -192,12 +302,30 @@ const legacyFavoritePreferences = <String, bool>{
   'autoPrepBeverageFavoritesOnly': true,
 };
 
-JsonMap retainedPreferences(JsonMap input) =>
-    Map.of(input)
-      ..removeWhere((key, _) => legacyFavoritePreferences.containsKey(key));
+/// v5–v11 使用同一组八项排序权重，夹具从独立的历史表还原当时的完整值。
+JsonMap legacyEightSort(String preset) => {
+  'preset': preset,
+  'objectives': jsonObjects(legacySortFixture(preset)['objectives'])
+      .where((row) => row['key'] != 'cookerAvailable')
+      .toList(),
+};
+
+JsonMap retainedPreferences(JsonMap input) => Map.of(input)
+  ..addAll({
+    for (final key in CompanionProfile.nightEffectModuleFields) key: true,
+    for (final key in CompanionProfile.orderColorBandFields) key: true,
+  })
+  ..removeWhere((key, _) => legacyFavoritePreferences.containsKey(key))
+  ..['recommendationSortProfile'] = CompanionProfile.sortPreset('balanced');
 
 JsonMap legacyProfileFixture(int version, {JsonMap? sort}) {
   final profile = Map<String, Object?>.of(CompanionProfile.defaults().json)
+    ..removeWhere(
+      (key, _) => CompanionProfile.orderColorBandFields.contains(key),
+    )
+    ..removeWhere(
+      (key, _) => CompanionProfile.nightEffectModuleFields.contains(key),
+    )
     ..addAll(legacyFavoritePreferences)
     ..removeWhere(
       (key, _) =>
@@ -220,15 +348,91 @@ JsonMap legacyProfileFixture(int version, {JsonMap? sort}) {
 
 void validateModels() {
   final profile = CompanionProfile.defaults();
+  // v15 的存档没有亮条字段。升级后保留旧配色及所有其他偏好，关闭总开关的设备也不被开启。
+  final v15 = Map.of(profile.json)
+    ..removeWhere(
+      (key, _) => CompanionProfile.orderColorBandFields.contains(key),
+    );
+  final migratedV15 = CompanionProfile.fromCheckpoint(v15, 15);
+  check(
+    canonicalJson(migratedV15.json) == canonicalJson(profile.json),
+    'v15 存档只新增两类订单的亮条偏好。',
+  );
+  for (final key in CompanionProfile.orderColorBandFields) {
+    check(
+      migratedV15.flag(key) && !migratedV15.copyWith({key: false}).flag(key),
+      '亮条偏好可独立关闭。',
+    );
+    expectFormat(() => migratedV15.copyWith({key: 1}));
+    expectFormat(
+      () => CompanionProfile.fromCheckpoint({...v15, key: true}, 15),
+    );
+  }
+  expectFormat(() => CompanionProfile(v15));
+  // v13 有十个权重，但没有独立效果开关。检查点升级应保留原本常开的能力，线上拒绝省略字段。
+  final v13 = Map.of(v15)
+    ..removeWhere(
+      (key, _) => CompanionProfile.nightEffectModuleFields.contains(key),
+    );
+  check(
+    canonicalJson(CompanionProfile.fromCheckpoint(v13, 13).json) ==
+        canonicalJson(profile.json),
+    'v13 升级保留原有推荐行为。',
+  );
+  expectFormat(() => CompanionProfile(v13));
+  for (final key in CompanionProfile.nightEffectModuleFields) {
+    check(!profile.copyWith({key: false}).flag(key), '两个效果开关可独立关闭。');
+    expectFormat(() => profile.copyWith({key: 'false'}));
+  }
+  // v12 已有可调耗时。用与预设不同的值和排列证明追加续单权重时不会重置原偏好。
+  final previousObjectives = [
+    {'key': 'cookTime', 'weight': 87, 'enabled': false, 'direction': 'desc'},
+    ...jsonObjects(legacyEightSort('balanced')['objectives']),
+  ];
+  final v12 = {
+    ...v13,
+    'recommendationSortProfile': {
+      'preset': 'custom',
+      'objectives': previousObjectives,
+    },
+  };
+  const reorderDefault = {
+    'key': 'reorderChance',
+    'weight': 0,
+    'enabled': true,
+    'direction': 'desc',
+  };
+  final migratedV12 = CompanionProfile.fromCheckpoint(v12, 12);
+  check(
+    canonicalJson(migratedV12.json['recommendationSortProfile']) ==
+        canonicalJson({
+          'preset': 'custom',
+          'objectives': [...previousObjectives, reorderDefault],
+        }),
+    'v12 仅在原目标末尾追加默认零权重的续单机会。',
+  );
+  expectFormat(() => CompanionProfile(v12));
+  expectFormat(() => CompanionProfile.fromCheckpoint(profile.json, 12));
   // v9共享名单保持启用，但新规则必须由用户明确开启；不能因新增能力接管旧暂停单。
-  final v10 = {...profile.json, ...legacyFavoritePreferences};
+  final v11 = {
+    ...v13,
+    'recommendationSortProfile': legacyEightSort('balanced'),
+  };
+  check(
+    canonicalJson(CompanionProfile.fromCheckpoint(v11, 11).json) ==
+        canonicalJson(profile.json),
+    'v11 八项均衡排序补齐耗时和续单目标。',
+  );
+  expectFormat(() => CompanionProfile(v11));
+  expectFormat(() => CompanionProfile.fromCheckpoint(profile.json, 11));
+  final v10 = {...v11, ...legacyFavoritePreferences};
   check(
     canonicalJson(CompanionProfile.fromCheckpoint(v10, 10).json) ==
         canonicalJson(profile.json),
     'v10 检查点只舍弃收藏偏好。',
   );
   expectFormat(() => CompanionProfile(v10));
-  final v9 = Map<String, Object?>.of(profile.json)
+  final v9 = Map<String, Object?>.of(v11)
     ..addAll(legacyFavoritePreferences)
     ..removeWhere(
       (key, _) => CompanionProfile.autoResumeDefaults.containsKey(key),
@@ -376,10 +580,96 @@ void validateModels() {
     '首次注册必须采用业务模块的均衡预设。',
   );
   expectFormat(() => CompanionProfile.sortPreset('unknown'));
-  // 模式是持久契约，不能靠当前数值反向猜测。四个固定预设禁止自由修改，
+  // 模式是持久契约，不能靠当前数值反向猜测。四个固定预设锁定八项基础参数，
   // custom 即使与某个预设完全同值，在重启/远端读回后也仍是 custom。
   for (final preset in ['balanced', 'resources', 'profit', 'simple']) {
     final fixed = CompanionProfile.sortPreset(preset);
+    final historical = {...v15, 'recommendationSortProfile': fixed};
+    check(
+      canonicalJson(CompanionProfile.fromCheckpoint(historical, 14).json) ==
+          canonicalJson({...profile.json, 'recommendationSortProfile': fixed}),
+      'v14 $preset 原始配置升级后，基础参数和经营效果的原分值应逐项保留。',
+    );
+    // 反转后给两个经营目标使用不同的非默认参数，验证跨页保存与取回完全按 key 识别。
+    final editedEffects = [
+      for (final row in jsonObjects(fixed['objectives']).reversed)
+        if (row['key'] == 'cookTime')
+          {...row, 'enabled': false, 'weight': 83, 'direction': 'desc'}
+        else if (row['key'] == 'reorderChance')
+          {...row, 'weight': 68, 'direction': 'asc'}
+        else
+          row,
+    ];
+    final effectSort = {...fixed, 'objectives': editedEffects};
+    final withEffects = profile.copyWith({
+      'recommendationSortProfile': effectSort,
+    });
+    expectFormat(
+      () => CompanionProfile.fromCheckpoint({
+        ...v15,
+        'recommendationSortProfile':
+            withEffects.json['recommendationSortProfile'],
+      }, 14),
+    );
+    final customEffects = {...effectSort, 'preset': 'custom'};
+    final oldCustom = {...v15, 'recommendationSortProfile': customEffects};
+    check(
+      canonicalJson(CompanionProfile.fromCheckpoint(oldCustom, 14).json) ==
+          canonicalJson({
+            ...profile.json,
+            'recommendationSortProfile': customEffects,
+          }),
+      'v14 自定义模式的效果值和目标次序不应因升级而改变。',
+    );
+    for (final mode in [
+      'balanced',
+      'resources',
+      'profit',
+      'simple',
+      'custom',
+    ]) {
+      final changed = CompanionProfile.selectSortMode(effectSort, mode);
+      final actual = jsonObjects(changed['objectives']);
+      final expectedBase = {
+        for (final row in jsonObjects(
+          (mode == 'custom'
+              ? fixed
+              : CompanionProfile.sortPreset(mode))['objectives'],
+        ))
+          row['key']: row,
+      };
+      check(changed['preset'] == mode, '切换评分模式后应保存用户选择的模式。');
+      check(
+        canonicalJson(actual) ==
+            canonicalJson([
+              for (final row in editedEffects)
+                if (CompanionProfile.effectObjectiveKeys.contains(row['key']))
+                  row
+                else
+                  expectedBase[row['key']],
+            ]),
+        '从 $preset 切到 $mode 只按键替换基础参数，保留效果值、开关、方向和位置。',
+      );
+    }
+    // 固定模式放开两个经营目标的偏好，并不放宽其必要字段、取值或唯一性。
+    for (final patch in <JsonMap>[
+      {'key': 'cookTime'},
+      {'weight': 101},
+      {'enabled': 0},
+      {'direction': 'fast'},
+    ]) {
+      expectFormat(
+        () => profile.copyWith({
+          'recommendationSortProfile': {
+            ...effectSort,
+            'objectives': [
+              {...editedEffects.first, ...patch},
+              ...editedEffects.skip(1),
+            ],
+          },
+        }),
+      );
+    }
     check(
       jsonMap(
             profile.copyWith({
@@ -452,9 +742,16 @@ void validateModels() {
     check(sort['preset'] == 'custom', '旧 schema $version 调过参数必须明确迁移成 custom。');
     check(
       canonicalJson(sort['objectives']) ==
-          canonicalJson(
-            changed.where((row) => row['key'] != 'cookerAvailable').toList(),
-          ),
+          canonicalJson([
+            ...changed.where((row) => row['key'] != 'cookerAvailable'),
+            {
+              'key': 'cookTime',
+              'enabled': true,
+              'weight': 55,
+              'direction': 'asc',
+            },
+            reorderDefault,
+          ]),
       '旧 schema $version 迁移改变了目标参数/顺序。',
     );
     check(canonicalJson(source) == before, '迁移不得改写原 checkpoint。');
@@ -473,7 +770,7 @@ void validateModels() {
     check(
       canonicalJson(migrated.json['recommendationSortProfile']) ==
           canonicalJson(CompanionProfile.sortPreset(preset)),
-      'v4 $preset 应精确迁移为八项固定预设。',
+      'v4 $preset 应精确迁移为十项固定预设。',
     );
     for (final patch in <JsonMap>[
       {'weight': 1},
@@ -539,7 +836,7 @@ void validateModels() {
   ];
   final v5 =
       <String, Object?>{
-          ...profile.json,
+          ...v11,
           ...legacyFavoritePreferences,
           'orderHighlightPalette': oldColors,
           'rareGuestParticipationModuleEnabled': true,
@@ -575,6 +872,7 @@ void validateModels() {
   final v6 =
       <String, Object?>{
         ...migratedV5.json,
+        'recommendationSortProfile': legacyEightSort('balanced'),
         ...legacyFavoritePreferences,
         'rareHighlightOrderCount': 1,
         'normalHighlightOrderCount': 8,
@@ -582,7 +880,9 @@ void validateModels() {
         'normalOrderHighlightPalette': ['#ABCDEF'],
       }..removeWhere(
         (key, _) =>
-            (CompanionProfile.gameUiKindFields.contains(key) ||
+            (CompanionProfile.orderColorBandFields.contains(key) ||
+            CompanionProfile.nightEffectModuleFields.contains(key) ||
+            CompanionProfile.gameUiKindFields.contains(key) ||
             CompanionProfile.autoResumeDefaults.containsKey(key)),
       );
   final originalV6 = canonicalJson(v6);
@@ -680,7 +980,7 @@ void validateModels() {
     for (final customized in [false, true]) {
       final source =
           <String, Object?>{
-            ...profile.json,
+            ...v11,
             ...legacyFavoritePreferences,
             for (final kind in ['rare', 'normal'])
               '${kind}OrderHighlightPalette':
@@ -734,13 +1034,16 @@ void validateModels() {
   final v8 =
       <String, Object?>{
         ...savedCurrent.json,
+        'recommendationSortProfile': legacyEightSort('balanced'),
         ...legacyFavoritePreferences,
         'gameUiEnabled': false,
         'normalSeatHighlightEnabled': true,
         'rareGameUiPinningEnabled': true,
       }..removeWhere(
         (key, _) =>
-            (CompanionProfile.gameUiKindFields.contains(key) ||
+            (CompanionProfile.orderColorBandFields.contains(key) ||
+            CompanionProfile.nightEffectModuleFields.contains(key) ||
+            CompanionProfile.gameUiKindFields.contains(key) ||
             CompanionProfile.autoResumeDefaults.containsKey(key)),
       );
   final v8Before = canonicalJson(v8);
@@ -1261,6 +1564,7 @@ Future<void> validateOrderDisplayContinuity() async {
   final original = <String, Object?>{
     'traceId': 'R-stable',
     'orderLifecycleSequence': 1,
+    'guestId': 8,
     'guestName': '同一现场客人',
     'deskCode': 0,
     'foodTag': '鲜',
@@ -1271,6 +1575,10 @@ Future<void> validateOrderDisplayContinuity() async {
   };
   var snapshot = <String, Object?>{
     ...snapshotJson(),
+    'recommendationState': {
+      'nightCookingRules': {'signature': 'v1|ready|before'},
+      'placedCookerSnapshotComplete': true,
+    },
     'nightBusiness': {
       'orders': [original],
     },
@@ -1284,6 +1592,27 @@ Future<void> validateOrderDisplayContinuity() async {
   final initialContext = contextFor(snapshot);
   JsonMap result(String marker, JsonMap order) => {
     ...businessJson(initialContext),
+    'automation': {
+      'rareDiagnostics': [
+        {
+          'orderKey': 'rare-1',
+          'colorOrderIdentity': order,
+          'canReset': true,
+          'paused': true,
+        },
+      ],
+    },
+    'gameUiTargets': {
+      'orderColors': [
+        {
+          'kind': 'rare',
+          'traceId': 'R-stable',
+          'orderLifecycleSequence': 1,
+          'businessGeneration': 1,
+          'color': '#AABBCC',
+        },
+      ],
+    },
     'sourceSnapshotSignature': snapshot['snapshotSignature'],
     'recommendations': {
       'recommendations': [
@@ -1321,6 +1650,135 @@ Future<void> validateOrderDisplayContinuity() async {
   try {
     await session.connect();
     check(session.state.canExecute, '初始完整当前状态应可执行。');
+    final firstSnapshot = snapshot;
+    final firstReply = reply;
+    // 使用真实轮询读取两个端点：新规则快照先到，下一业务响应尚未发布任何推荐或配色。
+    snapshot = {
+      ...snapshot,
+      'snapshotSignature': 'changed-cooking-rule',
+      'recommendationState': {
+        'nightCookingRules': {'signature': 'v1|ready|after'},
+        'placedCookerSnapshotComplete': true,
+      },
+    };
+    reply = {'protocolVersion': 1, 'isCurrent': false, 'pending': true};
+    await session.refresh();
+    check(
+      rows().single['presentationRefreshing'] == true &&
+          !rows().single.containsKey('executionPlans') &&
+          !session.state.canExecute &&
+          session.state.displayBusiness == null &&
+          session.state.orderColors.single['color'] == '#AABBCC',
+      'BUFF 改变后同一现场订单应保留展示身份，旧制作计划及执行资格应撤回。',
+    );
+    final references = session.state.serviceDiagnostics(normal: false);
+    check(
+      references.length == 1 &&
+          references.single['presentationDiagnosticReference'] == true &&
+          references.single['canReset'] == false &&
+          session.state.business?.automation == null,
+      '只读诊断标明是上次回执，不能恢复正式自动化任务、重置动作或确认事项。',
+    );
+    // 同一阶段的流行标签读数随快照可用性变化，展示颜色和可保高身份仍有效。
+    snapshot = {
+      ...snapshot,
+      'recommendationState': {
+        ...jsonMap(snapshot['recommendationState']),
+        'popularityTagsAvailable': false,
+      },
+    };
+    await session.refresh();
+    check(
+      rows().single['presentationRefreshing'] == true &&
+          session.state.orderColors.single['color'] == '#AABBCC' &&
+          !rows().single.containsKey('executionPlans') &&
+          !session.state.canExecute,
+      '流行标签读数变化不得撤回同一订单配色，也不能复活旧方案。',
+    );
+    snapshot = {
+      ...snapshot,
+      'nightBusiness': {
+        'ordersReadComplete': false,
+        'orders': [original],
+      },
+    };
+    await session.refresh();
+    check(
+      rows().length == 1 &&
+          session.state.orderColors.isEmpty &&
+          session.state.serviceDiagnostics(normal: false).isEmpty,
+      '现场明确未读全时，部分行可以展示但不可继承旧配色或历史诊断。',
+    );
+    for (final change in <JsonMap>[
+      {'hasServedFood': true, 'hasServedBeverage': true},
+      {'readyToEvaluate': true},
+      {'hasEvaluated': true},
+    ]) {
+      snapshot = {
+        ...snapshot,
+        'nightBusiness': {
+          'orders': [
+            {...original, ...change},
+          ],
+        },
+      };
+      await session.refresh();
+      check(
+        rows().length == 1 &&
+            session.state.orderColors.isEmpty &&
+            session.state.serviceDiagnostics(normal: false).length == 1,
+        '刷新中现场已送齐、待评价或已评价应立即撤色，并继续显示该订单及诊断。',
+      );
+    }
+    snapshot = {
+      ...snapshot,
+      'nightBusiness': {
+        'orders': [original],
+      },
+      'rareGuestParticipation': {
+        'active': true,
+        'ready': true,
+        'businessGeneration': 1,
+        'entries': [
+          {...original, 'managed': true, 'participating': false},
+        ],
+      },
+    };
+    await session.refresh();
+    check(
+      rows().single['presentationSchedulingPaused'] == true &&
+          session.state.orderColors.isEmpty &&
+          session.state.serviceDiagnostics(normal: false).length == 1,
+      '已确认暂停的现场稀客须立即撤色，但继续显示本单。',
+    );
+    final replacement = {...original, 'orderLifecycleSequence': 2};
+    snapshot = {
+      ...snapshot,
+      'nightBusiness': {
+        'orders': [replacement],
+      },
+    };
+    await session.refresh();
+    check(
+      rows().single['presentationRefreshing'] != true &&
+          rows().single['presentationPending'] == true &&
+          session.state.orderColors.isEmpty &&
+          session.state.serviceDiagnostics(normal: false).isEmpty,
+      '同桌新生命周期不能继承上单刷新版面。',
+    );
+    snapshot = firstSnapshot;
+    reply = {
+      ...firstReply,
+      'gameUiTargets': {'orderColors': <JsonMap>[]},
+    };
+    await session.refresh();
+    check(
+      session.state.orderColors.isEmpty &&
+          rows().single['presentationPending'] == false,
+      '正式发布的空配色应立即生效，不能让之前的颜色重新出现。',
+    );
+    reply = firstReply;
+    await session.refresh();
     final retained = session.state.displayBusiness;
     snapshot = {
       ...snapshot,

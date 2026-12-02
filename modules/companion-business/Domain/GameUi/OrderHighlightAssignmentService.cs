@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using MystiaStewardCompanion.Business.Domain.Orders;
 using static MystiaStewardCompanion.Business.Domain.Recommendation.RecommendationJson;
 
 namespace MystiaStewardCompanion.Business.Domain.GameUi;
@@ -106,6 +107,44 @@ public sealed class OrderHighlightAssignmentService
                 ("colorSlot", slot), ("color", colors[item.Kind][_paletteSlots[ExactKey(item.Kind, item.Order)!]])));
         }
         return result;
+    }
+
+    /// <summary>
+    /// 优先按本帧已核实的有效候选分配颜色。原生动作已提交、库存仍待对账时，求解可能短暂没有
+    /// 候选；仅把仍在同场、同生命周期的已分配订单追加到颜色候选尾部。调用方仍以原始目标
+    /// 列表驱动游戏辅助，展示颜色不能发起动作或生成高亮目标。
+    /// </summary>
+    public JsonArray ProjectBusinessFrame(JsonObject snapshot, JsonObject preferences,
+        IReadOnlyList<JsonObject> rareCandidates, IReadOnlyList<JsonObject> normalCandidates)
+    {
+        var generation = (long)Num(snapshot["nightBusinessGeneration"]);
+        var rareComplete = RareOrderParticipationProjection.TryReadPositions(snapshot, preferences, out var positions);
+        if (generation > 0 && generation == _generation && !Bool(snapshot["orderActionFactsReady"], true)
+            && !Bool(snapshot["recommendationState"]?["inventoryReadReady"], true))
+        {
+            if (rareComplete) rareCandidates = AppendKnown("rare", snapshot["nightBusiness"], rareCandidates);
+            normalCandidates = AppendKnown("normal", snapshot["normalBusiness"], normalCandidates);
+        }
+        return ProjectSnapshot(generation, snapshot["nightBusiness"],
+            snapshot["normalBusiness"], preferences, rareCandidates, normalCandidates, rareComplete);
+
+        IReadOnlyList<JsonObject> AppendKnown(string kind, JsonNode? context, IReadOnlyList<JsonObject> candidates)
+        {
+            if (!Bool(context?["ordersReadComplete"]) || Str(context?["error"]).Length != 0) return candidates;
+            var selected = candidates.Select(order => ExactKey(kind, order)).ToHashSet(StringComparer.Ordinal);
+            var result = new List<JsonObject>(candidates);
+            foreach (var order in Objects(context?["orders"]))
+            {
+                var key = ExactKey(kind, order);
+                // 完成、身份歧义或明确暂停都有自己的权威撤回路径。重复原始身份由 Project 的
+                // 完整名单检查统一拒绝；只有剩余名额才会轮到下面追加的颜色。
+                if (key == null || !_slots.ContainsKey(key) || selected.Contains(key) || Bool(order["hasEvaluated"])
+                    || Bool(order["readyToEvaluate"]) || (Bool(order["hasServedFood"]) && Bool(order["hasServedBeverage"]))
+                    || (kind == "rare" && positions != null && !positions.ContainsKey(RareOrderParticipationProjection.IdentityKey(order)))) continue;
+                result.Add(order);
+            }
+            return result;
+        }
     }
 
     /// <summary>宿主传入采集上下文，缺少明确完整位的历史/故障快照默认不能释放颜色。</summary>

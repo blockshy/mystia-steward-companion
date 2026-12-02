@@ -274,7 +274,72 @@ Check(diagnostic["foodId"] == null && diagnostic["recipeId"] == null && diagnost
 // 同一生产编排器的公开复制入口与宿主冻结组件入口必须保持完整语义一致，并独立计量命中分配。
 AutomationInputViewTests.Run(Check, Input, RareInput);
 AutomationIngredientAdmissionTests.Run(Check, Input, RareInput);
+// 通过正式调度入口检验同类两台实物：单功能空闲仍须满足评价许可，唯一合格锅忙时等待，
+// 即使先送酒，也不能顺手改用低评价锅。许可型号、坐标及规则签名必须一起到达游戏请求。
+foreach (var rare in new[] { false, true })
+{
+    foreach (var (idle, free, multiplier, quantity, shouldCook) in new[]
+    {
+        (true, false, 1, 2, true), (false, false, 1, 2, false),
+        (true, false, 3, 2, false), (true, true, 3, 0, true),
+    })
+    {
+        var fixture = rare ? RareInput() : Input();
+        var runtime = J.Obj(fixture["snapshot"]!["recommendationState"]);
+        runtime["nightCookingRules"] = J.Object(("status", "ready"), ("signature", "phase-test"), ("menuRecipeIds", new JsonArray(200)),
+            ("freeCook", free), ("ingredientCostMultiplier", multiplier));
+        runtime["ownedIngredientQty"]!["1"] = quantity;
+        var physical = J.Objects(runtime["placedCookers"]).ToArray();
+        physical[0]["cookerId"] = 5001; physical[0]["automationAvailable"] = idle;
+        physical[1]["cookerId"] = 0;
+        if (rare)
+            fixture["recommendations"]!["recommendations"]![0]!["executionPlans"]![0]!["eligibleCookerIds"] = new JsonArray(5001);
+        else
+            fixture["normalExecutionTargets"]!["targets"] = JsonNode.Parse("""
+                [{"orderKey":"N1|lifecycle:1","message":"","target":{"matchFoodId":100,"matchBeverageId":1,"foodId":100,"recipeId":200,"recipeName":"测试料理","cookerName":"煮锅","extraIngredientIds":[],"beverageId":1,"eligibleCookerIds":[5001]}}]
+                """);
+        var payloads = J.Objects(new AutomationCoordinator().Advance(fixture, 1500)["commands"]).Select(command => J.Obj(command["payload"]));
+        var cookingPayload = payloads.SingleOrDefault(payload => J.Bool(payload["autoStartCooking"]));
+        Check((cookingPayload != null) == shouldCook, $"型号及消耗门槛：稀客{rare}，空闲{idle}，免费{free}，倍率{multiplier}");
+        if (cookingPayload != null)
+            Check(J.Num(cookingPayload["expectedCookerId"], -1) == 5001 && J.Num(cookingPayload["cookerControllerIndex"], -1) == 0
+                && J.Str(cookingPayload["expectedNightCookingRuleSignature"]) == "phase-test", "合格实物和当前规则一起绑定");
+    }
+}
+// 原单厨房被封印时，单独的送酒资格仍按真实倍率判断。保留菜款等待，不能趁送酒开锅。
+foreach (var bottles in new[] { 1, 2 })
+{
+    var fixture = Input();
+    fixture["preferences"]!["autoNormalTakeBeverage"] = true;
+    fixture["preferences"]!["autoNormalCompleteOrder"] = true;
+    fixture["snapshot"]!["recommendationState"]!["nightCookingRules"] = J.Object(("status", "ready"), ("signature", "sealed"),
+        ("ingredientCostMultiplier", 1), ("beverageCostMultiplier", 2));
+    fixture["snapshot"]!["recommendationState"]!["ownedBeverageQty"] = J.Object(("1", bottles));
+    fixture["normalExecutionTargets"]!["targets"] = J.Array(new[] { J.Object(("orderKey", "N1|lifecycle:1"), ("message", "原料被封印")) });
+    var sent = J.Objects(new AutomationCoordinator().Advance(fixture, 1500)["commands"]).SingleOrDefault();
+    Check(bottles == 1 ? sent == null : sent != null && J.Bool(sent["payload"]?["autoTakeBeverage"])
+        && !J.Bool(sent["payload"]?["autoStartCooking"]), "封料订单按当前酒水倍耗独立送酒");
+}
 RareIngredientFallbackTests.Run(Check, RareInput);
+// 已送酒再开锅时，本桌实物决定评价。库存为零仍可开锅，但新建议若引用另一杯就必须等。
+foreach (var actualId in new int?[] { 1, 2, null })
+{
+    var fixture = RareInput();
+    var order = fixture["snapshot"]!["nightBusiness"]!["orders"]![0]!;
+    order["hasServedBeverage"] = true;
+    order["servedBeverageId"] = actualId;
+    var row = fixture["recommendations"]!["recommendations"]![0]!;
+    row["order"] = J.Clone(order);
+    row["executionPlans"]![0]!["eligibleCookerIds"] = new JsonArray(5);
+    var runtime = fixture["snapshot"]!["recommendationState"]!;
+    runtime["nightCookingRules"] = J.Object(("status", "ready"), ("signature", "drink-bound"), ("ingredientCostMultiplier", 1));
+    runtime["ownedBeverageQty"] = J.Object(("1", 0));
+    runtime["placedCookers"]![1]!["cookerId"] = 5;
+    var commandForTable = J.Objects(new AutomationCoordinator().Advance(fixture, 1500)["commands"]).SingleOrDefault();
+    Check(actualId == 1 ? commandForTable != null && J.Bool(commandForTable["payload"]?["autoStartCooking"])
+        && !J.Bool(commandForTable["payload"]?["autoTakeBeverage"]) && J.Num(commandForTable["payload"]?["expectedServedBeverageId"]) == 1
+        : commandForTable == null, "按桌上酒水而非背包剩余量签发开锅许可");
+}
 AutomationRecoveryBudgetTests.Run(Check, Input, RareInput);
 AutomationAvailabilityMessageTests.Run(Check, Input);
 AutomationResetSafetyTests.Run(Check, Input);
@@ -283,4 +348,5 @@ RareParticipationAdmissionWaitTests.Run(Check, RareInput);
 AutomationDarkCuisineTests.Run(Check, RareInput);
 AutomationBlockedRecommendationTests.Run(Check, RareInput);
 BeverageYieldTests.Run(Check, Input, RareInput);
+CookerReservationRetryTests.Run(Check, RareInput);
 Console.WriteLine($"PASS csharp-automation: {checks} assertions (pure managed; no game execution).");

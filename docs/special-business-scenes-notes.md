@@ -1,8 +1,6 @@
 # 特殊经营游戏规则
 
-更新日期：2026-11-07
-
-本文只记录已由游戏元数据、BepInEx #783 interop、IDA/Hex-Rays 和实机日志确认的特殊经营原生规则。Mod 如何选择和执行方案见[特殊经营实现](special-business-implementation.md)，验证状态与复测清单见[特殊经营验证](special-business-validation.md)。不得把 Mod 的保守策略写成游戏原生门槛。
+对照游戏的 `global-metadata.dat`、匹配版本的 BepInEx interop 声明及 Native 控制流，可核查以下评价和阶段规则。RVA 随构建变化，更新时以方法签名与控制流重新定位。Mod 的选择策略见[特殊经营实现](special-business-implementation.md)，游戏内用例见[特殊经营验证](special-business-validation.md)。
 
 ## 证据与术语
 
@@ -39,7 +37,6 @@ HUD 目标不是订单 identity，也不直接写入普通 `RecommendationState`
 
 - 第一阶段按普客料理和酒水的喜好 Tag 总命中数改判，料理流行喜爱 Tag 不计入：`0 -> Exbad`、`1 -> Bad`、`2 -> Normal`、`>= 3 -> Good`；达到 `Good` 增加挑战分。该回调忽略传入的基础评价，不能套用精确 ID 订单的普通公式。
 - 第二阶段只有原始评价为 `ExGood` 时继续检查当前轮换料理 Tag，再按运行时数据计分。
-- Mod 在第二阶段允许“唯一强制料理目标恰为厌恶”的方案进入完整评分，但仍保留该扣分、双侧原点单和最终 `ExGood` 要求；其它料理厌恶、酒水厌恶以及用户排除项不放宽。无法达到要求时显示实际阻断原因，等待目标或资源变化。
 - 第三阶段分身接受传入的 `Normal`、`Good` 或 `ExGood`。命中当前目标 Tag 时改为 `ExGood`，未命中时改为 `Normal`；“原生必须 ExGood”是不正确的结论。
 - 古明地恋本体的数据包含护盾、揭示的正面/厌恶料理 Tag、酒水 Tag、投食目标分和等级效果数组。数值来自当前运行时资产，不在代码或文档中写死。
 - 本体护盾阶段检查料理揭示喜好数减厌恶数是否至少为揭示喜好数量减一，并要求揭示的酒水 Tag 全部满足；护盾恢复期与破防期分别处理。

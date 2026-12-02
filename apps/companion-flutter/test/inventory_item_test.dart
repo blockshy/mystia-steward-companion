@@ -85,7 +85,6 @@ void main() {
                         kind: kind,
                         entityId: 17,
                         stockText: '9999',
-                        tags: '山珍 · 清淡 · 合成目录标签',
                         selected: selected,
                         enabled: true,
                         onChanged: (value) => setState(() => selected = value),
@@ -114,11 +113,11 @@ void main() {
             containsAll([(kind.namespace, 17), (kind.namespace, 18)]),
           );
           final name = tester.getRect(find.text('精选山珍蘑菇与竹笋'));
-          final stock = tester.getRect(find.text('库存 9999'));
-          final shortStock = tester.getRect(find.text('库存 0'));
+          final stock = tester.getRect(find.text('9999'));
+          final shortStock = tester.getRect(find.text('0'));
           expect(name.right, lessThanOrEqualTo(stock.left));
           expect(stock.right, closeTo(shortStock.right, .1));
-          // 标签和长名称增高时，库存仍相对整条居中，不再被首行基线拖到上方。
+          // 长名称仅占剩余空间；库存右端对齐且在整行的垂直中心。
           final body = tester.getRect(
             find.descendant(
               of: find.byKey(const ValueKey('long')),
@@ -138,7 +137,7 @@ void main() {
             );
           }
           // 点击数量列也属于同一个受控复选框，不能为了排版将其变成无响应的空白。
-          await tester.tap(find.text('库存 9999'));
+          await tester.tap(find.text('9999'));
           await tester.pumpAndSettle();
           expect(selected, isTrue);
           expect(tester.widget<FCheckbox>(check('long')).value, isTrue);
@@ -161,7 +160,7 @@ void main() {
     }
   }
 
-  testWidgets('无限与未知项目保留原因和目录标签，不公开修改回调', (tester) async {
+  testWidgets('无限与未知项目保留真实数量及只读原因，不公开修改回调', (tester) async {
     var changes = 0;
     await tester.pumpWidget(
       host(
@@ -175,7 +174,6 @@ void main() {
                 kind: EntityImageKind.ingredient,
                 entityId: null,
                 stockText: stock,
-                tags: '保留目录标签',
                 readOnlyReason: stock == '无限'
                     ? '无限库存，不能修改数量。'
                     : '库存数量未知，读取到有效数量后才能修改。',
@@ -191,13 +189,18 @@ void main() {
     );
     await tester.pumpAndSettle();
     for (final stock in ['无限', '未知']) {
-      expect(find.text('库存 $stock'), findsOneWidget);
+      expect(find.text(stock), findsOneWidget);
       expect(tester.widget<FCheckbox>(check(stock)).enabled, isFalse);
       expect(tester.widget<FCheckbox>(check(stock)).onChange, isNull);
     }
-    expect(find.text('保留目录标签'), findsNWidgets(2));
-    expect(find.text('无限库存，不能修改数量。'), findsOneWidget);
-    expect(find.text('库存数量未知，读取到有效数量后才能修改。'), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.text('无限')).semanticsLabel,
+      contains('无限库存，不能修改数量。'),
+    );
+    expect(
+      tester.widget<Text>(find.text('未知')).semanticsLabel,
+      contains('库存数量未知，读取到有效数量后才能修改。'),
+    );
     expect(changes, 0);
     expect(tester.takeException(), isNull);
   });

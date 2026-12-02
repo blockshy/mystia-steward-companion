@@ -41,7 +41,8 @@ internal sealed class OrderDisplayGroups<T>
     /// 完整材料按入选做法延迟恢复，在兼容分组与固定方案之间复用；重复食材仍按投入顺序保留。
     /// </summary>
     internal OrderDisplayResult Build(T primary, Func<T, JsonObject> foodOf, Func<T, JsonObject> drinkOf,
-        Func<T, JsonObject> fullFood, Func<T, double> price, Func<T, string> bucket, Func<T, string> reason)
+        Func<T, JsonObject> fullFood, Func<T, double> price, Func<T, string> bucket, Func<T, string> reason,
+        Action<T, JsonObject>? annotatePair = null, Func<T, NightPrediction?>? nightOf = null)
     {
         var output = new JsonArray();
         var groups = new Dictionary<double, Dictionary<string, JsonArray>>();
@@ -103,10 +104,12 @@ internal sealed class OrderDisplayGroups<T>
                 group["variants"]!.AsArray().Add(variant);
             }
             if (drinks.Count == LegacyLimit || Objects(drinks).Any(item => Num(item["id"]) == Num(drink["id"]))) continue;
-            drinks.Add(Object(("id", drink["id"]), ("name", drink["name"]), ("estimatedPrice", price(row)),
-                ("bucket", bucket(row)), ("reason", reason(row)), ("primary", EqualityComparer<T>.Default.Equals(row, primary))));
+            var entry = Object(("id", drink["id"]), ("name", drink["name"]), ("estimatedPrice", price(row)),
+                ("bucket", bucket(row)), ("reason", reason(row)), ("primary", EqualityComparer<T>.Default.Equals(row, primary)));
+            annotatePair?.Invoke(row, entry);
+            drinks.Add(entry);
         }
-        return new(output, OrderDisplayPlans.Build(ranked, foodOf, drinkOf, MethodKey, MethodDetails, price, bucket, reason));
+        return new(output, OrderDisplayPlans.Build(ranked, foodOf, drinkOf, MethodKey, MethodDetails, price, bucket, reason, annotatePair, nightOf));
     }
 
     /// <summary>保留材料槽位与重复份数；缺少已知 ID 时只传名称，缺少材料表时保留未知状态。</summary>

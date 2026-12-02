@@ -1,7 +1,5 @@
 # 东方夜雀食堂料理机制知识库
 
-更新日期：2026-11-07
-
 本文只记录已用于当前实现的游戏原生评价、料理 Tag 生成和压制机制。候选生成与排序见[推荐引擎](recommendation-engine.md)，运行时数据来源见[运行时数据 Provider](runtime-provider.md)，特殊挑战改判见[特殊经营规则](special-business-scenes-notes.md)。
 
 ## 评价名称

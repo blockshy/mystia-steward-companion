@@ -14,6 +14,9 @@ internal readonly record struct RuntimeCookerReservation(
     string ControllerIdentity,
     RuntimeCookerGridPosition GridPosition)
 {
+    /// <summary>同一控制器原地替换厨具时，格位和控制器指针仍可能完全相同，必须另核型号。</summary>
+    public int? ExpectedCookerId { get; init; } = null;
+
     public static bool TryCreate(
         int controllerIndex,
         string controllerIdentity,

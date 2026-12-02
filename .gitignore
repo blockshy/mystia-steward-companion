@@ -10,6 +10,9 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+# 完整包事务会在 dist 同级组装新包并短暂保存旧包，二者都包含可分发二进制文件。
+/mods/bepinex/dist.staging-*/
+/mods/bepinex/dist.backup-*/
 # 新 Flutter 产品与包的可再生目录；锁文件、Pigeon 产物及原生工程仍纳管。
 /apps/companion-flutter/.dart_tool/
 /apps/companion-flutter/build/
@@ -29,12 +32,13 @@ dist-ssr
 src-tauri/target/
 .game
 *.local
-# Local agent instructions, handover, development plans, and evidence
+# 开发者个人说明、草稿和临时产物。
 AGENTS.md
-# 当前本地文档独立仓库；保留旧 dev/ 规则，防止历史文件被误加入代码仓。
 /local-docs/
 dev/
 temp/
+# 差分测试会将第一份失败输入和输出写在用例旁，供开发者在本地复现。
+/tests/*/last-failure.json
 .playwright-cli/
 /output/playwright/
 mods/bepinex/References/*.dll

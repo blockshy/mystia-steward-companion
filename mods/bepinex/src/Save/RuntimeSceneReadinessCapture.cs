@@ -2,6 +2,7 @@ using System.Reflection;
 using BepInEx.Logging;
 using HarmonyLib;
 using Il2CppInterop.Runtime.InteropTypes;
+using MystiaStewardCompanion.Core;
 
 namespace MystiaStewardCompanion.Save;
 
@@ -29,9 +30,15 @@ internal static class RuntimeSceneReadinessCapture
     private static Type? _nightSceneDirectorType;
     private static bool _dayHooksComplete;
     private static bool _izakayaPrepReady;
+    private static readonly RuntimePrepMenuCookerState PrepMenu = new();
     private static long _changeVersion;
     private static string _status = "not attached";
     private static string _lastEvent = "";
+
+    /// <summary>准备页的菜单变动只驱动显示快照，独立于目录、库存以及经营推荐的更新版本。</summary>
+    internal static long PrepMenuVersion { get { lock (SyncRoot) return PrepMenu.Version; } }
+    internal static IReadOnlyList<PrepMenuMissingCooker>? PrepMenuMissingCookers
+    { get { lock (SyncRoot) return _izakayaPrepReady ? PrepMenu.Rows : null; } }
 
     public static bool IzakayaPrepReady
     {
@@ -96,7 +103,8 @@ internal static class RuntimeSceneReadinessCapture
             PatchMethod(_harmony, RunTimeSchedulerTypeName, "OnEnterDayScene", 2, nameof(OnEnterDayScenePrefix), null, patchedNow, missing);
             PatchMethod(_harmony, RunTimeSchedulerTypeName, "OnEnterDaySceneMap", 2, nameof(OnEnterDaySceneMapPrefix), null, patchedNow, missing);
             PatchMethod(_harmony, RunTimeSchedulerTypeName, "DefaultOnFinish", 1, nameof(OnSchedulerFinishPrefix), nameof(OnSchedulerFinishPostfix), patchedNow, missing);
-            PatchMethod(_harmony, IzakayaConfigPanelTypeName, "OnPanelOpen", 1, null, nameof(OnIzakayaPrepReady), patchedNow, missing);
+            PatchMethod(_harmony, IzakayaConfigPanelTypeName, "OnPanelOpen", 1, nameof(OnIzakayaPrepOpening), nameof(OnIzakayaPrepReady), patchedNow, missing);
+            PatchMethod(_harmony, IzakayaConfigPanelTypeName, "SolveDailyCompletion", 0, null, nameof(OnPrepMenuValidated), patchedNow, missing);
             PatchMethod(_harmony, IzakayaConfigPanelTypeName, "GoToSpecific", 1, null, nameof(OnIzakayaPrepSpecificReady), patchedNow, missing);
             PatchMethod(_harmony, IzakayaConfigPanelTypeName, "Cleanup_Generated", 0, null, nameof(OnIzakayaPrepClosed), patchedNow, missing);
             PatchMethod(_harmony, IzakayaConfigPanelTypeName, "GotoWork", 0, null, nameof(OnIzakayaPrepClosed), patchedNow, missing);
@@ -361,6 +369,21 @@ internal static class RuntimeSceneReadinessCapture
         }
     }
 
+    // 打开流程内部就可能完成初次校验，因此用前置钩子绑定具体面板，后置钩子才公布就绪状态。
+    private static void OnIzakayaPrepOpening(object __instance)
+    {
+        TryReadNativePointer(__instance, out var owner);
+        lock (SyncRoot) PrepMenu.Open(owner);
+    }
+
+    private static void OnPrepMenuValidated(object __instance)
+    {
+        if (!TryReadNativePointer(__instance, out var owner)) return;
+        lock (SyncRoot) { if (PrepMenu.Owner != owner) return; }
+        var rows = RuntimePrepMenuCookerState.Read(__instance);
+        lock (SyncRoot) PrepMenu.Publish(owner, rows);
+    }
+
     private static void OnIzakayaPrepReady()
     {
         lock (SyncRoot)
@@ -383,10 +406,11 @@ internal static class RuntimeSceneReadinessCapture
         }
     }
 
-    private static void OnIzakayaPrepClosed()
+    private static void OnIzakayaPrepClosed(object __instance)
     {
         lock (SyncRoot)
         {
+            if (TryReadNativePointer(__instance, out var owner) && PrepMenu.Owner != 0 && PrepMenu.Owner != owner) return;
             SetPrepReadyLocked(false, "IzakayaConfigPannel closed");
         }
     }
@@ -403,6 +427,7 @@ internal static class RuntimeSceneReadinessCapture
 
     private static void SetPrepReadyLocked(bool ready, string reason)
     {
+        if (!ready) PrepMenu.Open(0);
         if (_izakayaPrepReady == ready) return;
 
         _izakayaPrepReady = ready;

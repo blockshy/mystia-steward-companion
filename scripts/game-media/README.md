@@ -29,10 +29,14 @@ EXE 的 `x64` 子目录加载。导出器仅在新临时目录中生成 `AssetSt
 
 ## 执行顺序
 
-在 PowerShell 中明确赋值 `$gameAa`、`$assetStudio`、`$python`、`$pillowPython`、
-`$work` 为本机路径。不要把个人机器绝对路径写入纳管脚本。
+在仓库根的 PowerShell 运行。将 `MYSTIA_GAME_ROOT` 指向游戏副本、`MYSTIA_ASSETSTUDIO_ROOT` 指向满足摘要要求的 AssetStudio 目录。以下示例使用 PATH 中已安装 Pillow 的 Python；也可将 `$pillowPython` 单独指向具有 Pillow 的解释器。
 
 ```powershell
+$gameAa = Join-Path $env:MYSTIA_GAME_ROOT 'Touhou Mystia Izakaya_Data/StreamingAssets/aa'
+$assetStudio = $env:MYSTIA_ASSETSTUDIO_ROOT
+$python = (Get-Command python -CommandType Application).Source
+$pillowPython = $python
+$work = Join-Path $PWD ("temp/game-media-" + [guid]::NewGuid().ToString("N"))
 ./scripts/game-media/Inspect-GameMedia.ps1 `
   -GameAddressablesDirectory $gameAa -AssetStudioDirectory $assetStudio `
   -PythonExecutable $python -WorkDirectory $work -NormalizeGameStream

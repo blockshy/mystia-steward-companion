@@ -15,6 +15,8 @@ class CompanionState {
     this.authority,
     this.business,
     this.displayBusiness,
+    BusinessStatus? orderAppearance,
+    this.orderReferenceReceivedAt,
     this.pageResult,
     this.displayPageResult,
     this.lease,
@@ -25,12 +27,53 @@ class CompanionState {
     this.pageError,
     this.canExecute = false,
     this.profileDirty = false,
-  });
+  }) : _orderAppearance = orderAppearance;
   final GameSnapshot? snapshot;
   final JsonMap? catalog;
   final DeviceAuthorityState? authority;
   final BusinessStatus? business;
   final BusinessStatus? displayBusiness;
+  // 同一经营/配置的最后一个成功响应只为逐单身份与配色保留一个引用。
+  // 公开的 displayBusiness 继续严格按完整来源清空；这里不向其他业务界面提供旧载荷。
+  final BusinessStatus? _orderAppearance;
+  final DateTime? orderReferenceReceivedAt;
+
+  /// 诊断正文与人工操作分离。当前信封明确的空数组表示任务已离场；缺失信封只在最近
+  /// 的刷新窗口内允许同单历史说明继续显示。按钮、回执、屏障及租约始终绑定正式业务状态。
+  List<JsonMap> serviceDiagnostics({required bool normal}) {
+    if (!connected || snapshot?.nightActive != true) return const [];
+    final key = normal ? 'normalDiagnostics' : 'rareDiagnostics';
+    final live = business?.json['automation'];
+    if (live is JsonMap &&
+        business?.sourceContext?.key == displayBusiness?.sourceContext?.key &&
+        displayBusiness != null) {
+      final rows = live[key];
+      return rows is List
+          ? rows.whereType<JsonMap>().toList(growable: false)
+          : const [];
+    }
+    final received = orderReferenceReceivedAt;
+    final last = _orderAppearance?.json['automation'];
+    if (last is! JsonMap ||
+        business?.error != null ||
+        received == null ||
+        DateTime.now().difference(received) >= servicePresentationRefreshWindow)
+      return const [];
+    return liveServiceDiagnosticReferences(
+      snapshot!.json,
+      last[key],
+      normal: normal,
+    );
+  }
+
+  List<JsonMap> get orderColors {
+    if (!connected || snapshot?.nightActive != true) return const [];
+    final targets =
+        (_orderAppearance ?? displayBusiness)?.json['gameUiTargets'];
+    final colors = targets is JsonMap ? targets['orderColors'] : null;
+    return liveServiceOrderColors(snapshot!.json, colors);
+  }
+
   final PageResult? pageResult;
   final JsonMap? displayPageResult;
   final AutomationLease? lease;
@@ -45,12 +88,16 @@ class CompanionState {
     final context = authority == null
         ? null
         : BusinessSourceContext.fromSnapshot(snapshot!, authority!);
-    final result = displayBusiness?.json['recommendations'];
+    final source = displayBusiness ?? _orderAppearance;
+    final result = source?.json['recommendations'];
     return projectLiveServiceOrders(
       snapshot!.json,
       result is JsonMap ? result : const {},
       contextMatches:
           context != null && displayBusiness?.sourceContext?.key == context.key,
+      appearanceMatches: snapshot!.nightActive && _orderAppearance != null,
+      appearanceScope: context?.orderAppearanceKey,
+      calculationFailed: business?.error != null,
       current:
           business?.currentFor(snapshot, context) == true &&
           displayBusiness?.currentFor(snapshot, context) == true,
@@ -92,7 +139,8 @@ class CompanionSession {
   JsonMap? _catalog;
   String _catalogSignature = '';
   DeviceAuthorityState? _authority;
-  BusinessStatus? _business, _displayBusiness;
+  BusinessStatus? _business, _displayBusiness, _orderAppearance;
+  DateTime? _orderReferenceReceivedAt;
   PageResult? _pageResult;
   JsonMap? _displayPageResult;
   PageQuery? _query;
@@ -126,6 +174,8 @@ class CompanionSession {
     authority: _authority,
     business: _business,
     displayBusiness: _displayBusiness,
+    orderAppearance: _orderAppearance,
+    orderReferenceReceivedAt: _orderReferenceReceivedAt,
     pageResult: _pageResult,
     displayPageResult: _displayPageResult,
     lease: _lease.lease,
@@ -165,6 +215,7 @@ class CompanionSession {
     _handshakeReady = false;
     _connected = false;
     _resourcesReady = false;
+    _orderAppearance = _displayBusiness = null;
     _resourceEpoch++;
     _pollTimer?.cancel();
     _notify();
@@ -251,7 +302,7 @@ class CompanionSession {
         _leaseScope = '';
         _catalog = null;
         _catalogSignature = '';
-        _displayBusiness = null;
+        _orderAppearance = _displayBusiness = null;
         _displayPageResult = null;
         await _lease.disable();
         if (!_active(epoch)) return;
@@ -281,7 +332,7 @@ class CompanionSession {
         unawaited(_withdrawPageQuery());
         if (!_active(epoch)) return;
         _business = null;
-        _displayBusiness = null;
+        _orderAppearance = _displayBusiness = null;
         _pageResult = null;
         _displayPageResult = null;
         _leaseScope = '';
@@ -301,8 +352,11 @@ class CompanionSession {
         return;
       _business = next;
       if (next.sourceContext?.key == _context?.key && _context != null) {
-        if (next.error == null && next.recommendations != null)
-          _displayBusiness = next;
+        // BusinessStatus 已递归冻结整份载荷，判断是否有正式结果不再深复制所有菜酒方案。
+        if (next.error == null && next.json['recommendations'] is JsonMap) {
+          _orderAppearance = _displayBusiness = next;
+          _orderReferenceReceivedAt = DateTime.now();
+        }
       } else {
         // 线路状态可以先返回“尚无结果”的空信封，或返回当前快照之前捕获的旧作用域。
         // 它只能改变 _business 的当前性/错误，不能撤掉已经属于当前作用域的成功展示。
@@ -349,6 +403,7 @@ class CompanionSession {
       _connected = false;
       _loading = false;
       _error = cause.toString();
+      _orderAppearance = _displayBusiness = null;
       _failures++;
       unawaited(_withdrawPageQuery());
       await _lease.disable();
@@ -449,7 +504,7 @@ class CompanionSession {
     _resourcesReady = false;
     _leaseScope = '';
     _business = null;
-    _displayBusiness = null;
+    _orderAppearance = _displayBusiness = null;
     _pageResult = null;
     _displayPageResult = null;
     _notify();
@@ -635,6 +690,15 @@ class CompanionSession {
     final context = _context;
     if (context == null || _displayBusiness?.sourceContext?.key != context.key)
       _displayBusiness = null;
+    // 同一注册表/游戏会话/场景/经营阶段才保留展示身份。制作和评分输入的刷新只影响
+    // 上面的完整结果，当前动作和租约继续用原始 currentFor 核验。关页或退场立即清空。
+    if (_snapshot?.nightActive != true ||
+        context == null ||
+        _displayBusiness == null &&
+            _orderAppearance?.sourceContext?.orderAppearanceKey !=
+                context.orderAppearanceKey) {
+      _orderAppearance = null;
+    }
     if (context == null || _pageResult?.sourceContext?.key != context.key) {
       _pageResult = null;
       _displayPageResult = null;

@@ -181,6 +181,7 @@ class GameMediaController extends ChangeNotifier {
       'beverage',
       'ingredient',
       'cooker',
+      'cooker-model',
       'rare-guest',
       'normal-group',
     };

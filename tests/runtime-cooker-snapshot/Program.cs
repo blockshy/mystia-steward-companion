@@ -22,6 +22,8 @@ try
     VerifyInventoryReadSourceProjection();
     VerifyBeverageUnlockSourceProjection();
     RuntimeCookerDisplayChecks.Run();
+    VerifyNativeEffects();
+    VerifyPrepMenuCookers();
 
     Console.WriteLine("PASS: runtime cooker snapshots retain exact identities and fail closed on uncertain lock state.");
     return 0;
@@ -30,6 +32,67 @@ catch (Exception ex)
 {
     Console.Error.WriteLine($"FAIL: {ex}");
     return 1;
+}
+
+/// <summary>以非原版编号复用真实登记形状，核验读取器完全使用行为资产及其参数。
+/// 条件资产缺字段时只撤回自己的资格，不能借同型号通常可以使用而继续承诺。</summary>
+static void VerifyNativeEffects()
+{
+    NativeCookerEffect Read(int id, object asset) => RuntimeCookerNativeEffectReader.Read(new { Id = id, cookerAsset = asset });
+    var ordinary = new { Class = "DefaultSeries", cookTimeMultiplier = .79f, additiveNextOrderProb = .21f };
+    var expected = new NativeCookerEffect("DefaultSeries", .79f, .21f);
+    AssertEqual(expected, Read(0, ordinary), "原生普通行为按资产字段读取");
+    AssertEqual(expected, Read(90211, ordinary), "复用相同行为的新编号应得到相同资格参数");
+    // 该锅的普通失败率与满分失败率不同，自动制作只应该使用后者，并保留资产自定义的概率。
+    var nuclear = Read(90420, new { Class = "NuclearSeries", cookTimeMultiplier = .5f, additiveNextOrderProb = 0f,
+        failProbability = .4f, qteSucceededfailProbability = .08f });
+    AssertEqual(new NativeCookerEffect("NuclearSeries", .5f, 0, FullQteFailureProbability: .08f), nuclear,
+        "核能原生资产须读取满分概率并保留新型号");
+    AssertEqual(NativeCookerEffect.Unknown, Read(20, new { Class = "NuclearSeries", cookTimeMultiplier = .5f,
+        additiveNextOrderProb = 0f, qteSucceededfailProbability = 2f }), "畸形核能概率不按编号补默认值");
+    var steamer = Read(90212, new { Class = "PeerlessWindGodSteamer", cookTimeMultiplier = .92f,
+        additiveNextOrderProb = -.04f, extraCookSpeed = .6f, extraOrderRate = .2f });
+    AssertEqual(new NativeCookerEffect("PeerlessWindGodSteamer", .92f, -.04f, .6f, 1, .2f), steamer, "条件耗时与续单必须分别保留");
+    AssertEqual(31, Read(3000, new { Class = "SamadhiFireGrill", cookTimeMultiplier = 1f,
+        additiveNextOrderProb = 0f, meatTag = 31 }).MeatTagId, "紫薇标签应读取资产");
+    AssertEqual(NativeCookerEffect.Unknown, Read(4000, new { Class = "PeerlessWindGodSteamer",
+        cookTimeMultiplier = .8f, additiveNextOrderProb = 0f }), "条件资产缺字段不应回退到编号");
+    AssertEqual(NativeCookerEffect.Unknown, Read(0, new { Class = "UnknownClass", cookTimeMultiplier = 1f,
+        additiveNextOrderProb = 0f }), "已知编号不能覆盖未知行为");
+}
+
+/// <summary>隔离面板的原生集合形状。多类型锅由原生核验器决定，此处仅消费其精确配方清单。</summary>
+static void VerifyPrepMenuCookers()
+{
+    const GameData.Core.Collections.Cooker.CookerType steam = GameData.Core.Collections.Cooker.CookerType.Steamer;
+    var a = new { Id = 15, FoodID = 9, CookerType = steam };
+    var b = new { Id = 16, FoodID = 9, CookerType = steam };
+    var selected = new List<object> { a, b };
+    var drinks = new List<int> { 1 };
+    var slots = new[] { 5001, -1 };
+    var missing = new Dictionary<GameData.Core.Collections.Cooker.CookerType, List<object>> { [steam] = new() { b } };
+    var panel = new { m_IzakayaConfigure = new { DailyRecipes = selected, DailyBeverages = drinks, CookerConfigure = slots },
+        m_FalseCookerRecipe = missing };
+    var state = new RuntimePrepMenuCookerState();
+    state.Open(10);
+    state.Publish(10, RuntimePrepMenuCookerState.Read(panel));
+    AssertEqual(16, state.Rows!.Single().RecipeId, "同一料理的两种做法不混淆");
+    var revision = state.Version;
+    state.Publish(10, RuntimePrepMenuCookerState.Read(panel));
+    AssertEqual(revision, state.Version, "相同面板校验不反复发布");
+    drinks.Clear();
+    AssertTrue(RuntimePrepMenuCookerState.Read(panel) == null, "没有酒水时原生不会重建缺锅字典，不能沿用旧结论");
+    slots[0] = -1;
+    AssertEqual(2, RuntimePrepMenuCookerState.Read(panel)!.Count, "已确认全空槽位的菜都缺锅");
+    slots[0] = 5001;
+    drinks.Add(1);
+    missing.Clear();
+    AssertEqual(0, RuntimePrepMenuCookerState.Read(panel)!.Count, "复合厨具满足菜单时应采纳原生的空清单");
+    state.Open(11);
+    state.Publish(10, RuntimePrepMenuCookerState.Read(panel));
+    AssertTrue(state.Rows == null, "已关闭的旧面板不能向新面板发布结果");
+    missing[steam] = new() { new { Id = 15, FoodID = 2, CookerType = steam } };
+    AssertTrue(RuntimePrepMenuCookerState.Read(panel) == null, "缺锅条目与本次选中菜单冲突时撤回整份");
 }
 
 /// <summary>
@@ -982,7 +1045,14 @@ static void VerifyLockedCookerSourceContracts()
         "DrainDisposalsLocked();",
         "Cooker highlight does not drain off-thread disposal on the main thread.");
 
-    var highlightScan = ExtractMethod(highlight, "private static void ScanAndApply(");
+    // 分帧高亮已将目录核对与单步视觉创建拆开。分别验证两段和连接处，仍要求先按锁筛目录，
+    // 只对有真实声明的实体解析锚点。无需把视觉耗时工作迁回扫描方法来迎合旧断言。
+    var scanDriver = ExtractMethod(highlight, "private static void ScanAndApply(");
+    var readDirectoryCall = scanDriver.IndexOf("ReadCurrentDirectory(targetSet, revision, live, unclaimed)", StringComparison.Ordinal);
+    AssertTrue(readDirectoryCall >= 0 && scanDriver.IndexOf("TryAdvanceSurface(targetSet, revision, entries, live, key,",
+        StringComparison.Ordinal) > readDirectoryCall, "高亮必须先筛选当前目录，然后才允许推进视觉阶段。");
+    var highlightScan = ExtractMethod(highlight, "private static IReadOnlyList<RuntimeCookerControllerEntry> ReadCurrentDirectory(");
+    var surfaceStep = ExtractMethod(highlight, "private static bool TryAdvanceSurface(");
     var highlightLockedRead = highlightScan.IndexOf(
         "TryReadLockedCookerPositions(",
         StringComparison.Ordinal);
@@ -995,31 +1065,32 @@ static void VerifyLockedCookerSourceContracts()
     var highlightStateRead = highlightScan.IndexOf(
         "TryReadCookerControllerState(",
         StringComparison.Ordinal);
-    var highlightRendererRead = highlightScan.IndexOf(
-        "ReadCookerAnchor(",
+    var highlightRendererRead = surfaceStep.IndexOf(
+        "ReadCookerAnchor(entry, ReadReferenceGrid(), live[key])",
         StringComparison.Ordinal);
     AssertTrue(
         highlightLockedRead >= 0
         && highlightDirectoryRead > highlightLockedRead
         && highlightLockedSkip > highlightDirectoryRead
         && highlightStateRead > highlightLockedSkip
-        && highlightRendererRead > highlightStateRead,
+        && highlightRendererRead >= 0,
         "Highlight scanning must classify locks before directory/state/renderer reads.");
     AssertContains(
         highlightScan[highlightLockedSkip..highlightStateRead],
         "continue;",
         "A locked highlight entry can fall through to state or renderer reads.");
     var targetClaimMerge = highlightScan.IndexOf(
-        "claims |= targetSet.GetCookerClaims(cookerTypeId);",
+        "claims |= targetSet.GetCookerClaims(cookerTypeId, modelId);",
         StringComparison.Ordinal);
-    var targetApply = highlightScan.IndexOf(
-        "active.Blocks.Apply(",
+    var targetApply = surfaceStep.IndexOf(
+        "active.Blocks.ApplyStep(",
         StringComparison.Ordinal);
     AssertTrue(
-        targetClaimMerge > highlightStateRead && highlightRendererRead > targetClaimMerge && targetApply > highlightRendererRead,
+        targetClaimMerge > highlightStateRead && highlightScan.IndexOf("live.TryAdd(entry.ControllerIdentity, claims)",
+            StringComparison.Ordinal) > targetClaimMerge && targetApply > highlightRendererRead,
         "Only classified unlocked target cookers may resolve an anchor and update Mod-owned blocks.");
     AssertContains(
-        highlightScan,
+        surfaceStep,
         "active.AnchorPointer != candidate.AnchorPointer",
         "Pooled cooker replacement is not detected by exact anchor identity.");
 

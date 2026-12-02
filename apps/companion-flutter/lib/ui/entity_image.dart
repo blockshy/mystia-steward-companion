@@ -11,6 +11,8 @@ enum EntityImageKind {
   beverage('beverage'),
   ingredient('ingredient'),
   cooker('cooker'),
+  // 类型枚举与游戏实物型号分别取图，即使整数相同也属于不同的语言字典。
+  cookerModel('cooker-model'),
   rareGuest('rare-guest'),
   normalGroup('normal-group');
 

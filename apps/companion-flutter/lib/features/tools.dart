@@ -9,16 +9,19 @@ import '../app/available_mission_resource.dart';
 import '../ui/components.dart';
 import '../ui/entity_image.dart';
 import '../ui/inventory_item.dart';
+import '../ui/inventory_quantity_editor.dart';
 import '../ui/module_switch_row.dart';
 import '../ui/page_activity.dart';
 import '../ui/page_toolbar.dart';
 import '../ui/steward_controls.dart';
 import '../ui/steward_opacity.dart';
 import '../ui/steward_style.dart';
+import '../ui/steward_select.dart';
 import 'extension_modules.dart';
 import 'automation_module.dart';
 import 'game_ui_module.dart';
 import 'extension_item_content.dart';
+import 'recommendation_preferences.dart';
 
 /// 状态只消费宿主枚举；未知或缺失归入“待确认”，不能由条件计数自行推断可完成。
 bool missionMatchesStatus(
@@ -53,7 +56,8 @@ List<({DataMap item, bool available})> mergeMissionEntries(
   ];
 }
 
-/// 扩展模块默认关闭；进入已启用模块后才读取数据，人工写入仍绑定原有场景与权限。
+/// 本机工具只在启用并进入对应页时读取附加资源；共享效果模块读取当前主设备配置。
+/// 共享设置与本机工具各自使用既有的配置权限，切换页签不执行任何游戏操作。
 /// 保留 ToolsPage 类型名供现有工作区集成使用，页面名称由主导航统一定义。
 class ToolsPage extends StatefulWidget {
   const ToolsPage(this.model, {this.active = true, super.key});
@@ -71,16 +75,22 @@ class _ToolsPageState extends State<ToolsPage>
   String missionStatus = 'all';
   bool get available => missionStatus == 'available';
   String scope = 'current';
-  String inventoryType = 'ingredient';
-  InventorySortColumn inventorySort = InventorySortColumn.name;
-  bool inventoryAscending = true;
+  // 同号食材和酒水属于不同目录。切换下拉只更换可见草稿，各类的勾选、排序和输入独立保留。
+  final _inventoryDrafts = [
+    _InventoryDraft('ingredient', '食材'),
+    _InventoryDraft('beverage', '酒水'),
+  ];
+  late _InventoryDraft _inventoryCategory = _inventoryDrafts.first;
+  int _inventoryCategoryRevision = 0;
   // 切换模块会卸载筛选工具栏；控制器归工作区持有，返回时文字与实际过滤一致。
   final searchInput = TextEditingController();
   String get search => searchInput.text;
-  final quantity = TextEditingController(text: '99');
-  final selectedIds = <int>{};
   Object? _inventorySelectionOwner;
+  int _inventoryVisit = 0;
   (String, int)? _inventoryAdjustment;
+  // 只保存用户改过的行，离屏滚动仍保留草稿；跨设备、经营场景或分类时作废。
+  final _quantityEdits = <int, _StockEdit>{};
+  Object? _quantityEditBoundary;
   final levels = <int>{0, 1, 2, 3, 4, 5};
   final controlsScroll = ScrollController();
   // 羁绊筛选横向滚动独立于模块控制区的纵向滚动；轮询和窗口缩放不重建控制器，
@@ -102,7 +112,7 @@ class _ToolsPageState extends State<ToolsPage>
   void _reconcileModule() {
     if (!extensionModules.any((module) => module.id == tab) || _enabled(tab))
       return;
-    selectedIds.clear();
+    _clearInventorySelection();
     final disabledTab = tab;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && widget.active && tab == disabledTab && !_enabled(tab))
@@ -112,11 +122,12 @@ class _ToolsPageState extends State<ToolsPage>
 
   void _selectModule(String next) {
     if (next == tab) return;
+    _inventoryVisit++;
     if (controlsScroll.hasClients) controlsScroll.jumpTo(0);
     model.clearResourceSubscription();
     setState(() {
       tab = next;
-      selectedIds.clear();
+      _clearInventorySelection();
     });
     _load();
   }
@@ -168,7 +179,6 @@ class _ToolsPageState extends State<ToolsPage>
     controlsScroll.dispose();
     invitationLevelsScroll.dispose();
     searchInput.dispose();
-    quantity.dispose();
     super.dispose();
   }
 
@@ -219,6 +229,7 @@ class _ToolsPageState extends State<ToolsPage>
               for (final module in extensionModules) module.id: module.tabLabel,
               'automation': '自动化',
               'game-ui': '游戏界面辅助',
+              'night-effects': '厨具与 BUFF',
             },
             value: tab,
             onChanged: _selectModule,
@@ -234,7 +245,11 @@ class _ToolsPageState extends State<ToolsPage>
                     'invitations' => _invitations(),
                     'inventory' => _inventory(),
                     'automation' => AutomationModule(model),
-                    _ => GameUiModule(model),
+                    'game-ui' => GameUiModule(model),
+                    _ => RecommendationPreferencesPanel.nightEffects(
+                      model,
+                      active: widget.active,
+                    ),
                   },
           ),
         ],
@@ -274,8 +289,7 @@ class _ToolsPageState extends State<ToolsPage>
   }
 
   _ExtensionReadState? _readStateForSource({required bool available}) {
-    // _enabled 只查询 extensionModules 的三个本机模块；自动化/游戏界面辅助
-    // 不在该目录中，必须在读取任何附加资源前返回 null，不能继承邀请的旧状态。
+    // _enabled 只查询三个本机工具；共享模块直接消费已有状态，不能继承邀请的旧诊断。
     if (!widget.active || !_enabled(tab)) return null;
     if (!model.connected) {
       return const _ExtensionReadState(
@@ -433,26 +447,20 @@ class _ToolsPageState extends State<ToolsPage>
     );
   }
 
-  /// 每个本机模块的类别页签与名称筛选同排；页签自行横滚，输入框留在滚动区外。
-  /// 刷新复用公共图标动作的尺寸、语义与提示，把窄屏空间留给页签文字及输入草稿。
-  Widget _toolbar<T>({
-    required Map<T, String> items,
-    required T value,
-    required ValueChanged<T> onChanged,
-    double maxSearchWidth = 152,
+  /// 模块共用同一个名称输入框与刷新动作；有互斥查询条件时，在前面提供标准下拉。
+  /// 弹层登记手柄导航阻断；连接、模块或候选变化后，过期的选择不能重新订阅旧资源。
+  Widget _toolbar({
+    Widget? selector,
+    Widget? leading,
+    double leadingWidth = stewardSelectWidth,
   }) => PageToolbar(
     key: const ValueKey('extension-page-toolbar'),
     controller: searchInput,
     searchLabel: '筛选名称',
-    maxSearchWidth: maxSearchWidth,
+    leading: leading,
+    leadingWidth: leadingWidth,
     onSearchChanged: (_) => setState(() {}),
-    navigation: WorkspaceTabs<T>(
-      horizontalScroll: true,
-      inToolbar: true,
-      items: items,
-      value: value,
-      onChanged: onChanged,
-    ),
+    navigation: selector,
     actions: [
       StewardIconButton(
         key: const ValueKey('extension-refresh'),
@@ -499,22 +507,25 @@ class _ToolsPageState extends State<ToolsPage>
       [
         KeyedSubtree(
           key: const ValueKey('mission-status-filter'),
-          child: _toolbar<String>(
-            // 单层筛选同时表达任务状态和可接取来源，不再让用户组合两排相互约束的条件。
-            // 窄屏保留横滚和独立搜索区域，大字号也不压缩字号或裁掉后面的筛选入口。
-            items: const {
-              'all': '全部',
-              'fulfilled': '可完成',
-              'tracking': '进行中',
-              'available': '可接取',
-              'unverified': '待确认',
-            },
-            maxSearchWidth: 120,
-            value: missionStatus,
-            onChanged: (value) {
-              setState(() => missionStatus = value);
-              _load();
-            },
+          child: _toolbar(
+            selector: StewardSelect<String>(
+              label: '任务状态',
+              showLabel: false,
+              key: const ValueKey('mission-status-select'),
+              boundary: (model, model.connectionVersion, widget.active, tab),
+              items: const {
+                'all': '全部',
+                'fulfilled': '可完成',
+                'tracking': '进行中',
+                'available': '可接取',
+                'unverified': '待确认',
+              },
+              value: missionStatus,
+              onChanged: (value) {
+                setState(() => missionStatus = value);
+                _load();
+              },
+            ),
           ),
         ),
       ],
@@ -562,13 +573,19 @@ class _ToolsPageState extends State<ToolsPage>
     final state = _readState;
     return _localPage(
       [
-        _toolbar<String>(
-          items: const {'current': '当前地图', 'all': '全部地图'},
-          value: scope,
-          onChanged: (next) {
-            setState(() => scope = next);
-            _load();
-          },
+        _toolbar(
+          selector: StewardSelect<String>(
+            key: const ValueKey('invitation-scope-select'),
+            label: '地图范围',
+            showLabel: false,
+            boundary: (model, model.connectionVersion, widget.active, tab),
+            items: const {'current': '当前地图', 'all': '全部地图'},
+            value: scope,
+            onChanged: (next) {
+              setState(() => scope = next);
+              _load();
+            },
+          ),
         ),
         _invitationFilters(
           levelWidth: levelWidth,
@@ -766,6 +783,7 @@ class _ToolsPageState extends State<ToolsPage>
   /// 勾选以浏览范围；是否真正修改库存始终由原有 canEdit 与确认流程决定。
   Object get _inventoryOwner => (
     model,
+    _inventoryVisit,
     model.connectionVersion,
     model.connected,
     model.snapshot['automationSessionId'],
@@ -779,30 +797,37 @@ class _ToolsPageState extends State<ToolsPage>
   /// 快捷写入不弹二次确认，但仍绑定触发控件时的游戏与设备边界；切换场景后不能
   /// 将旧控件的点击转发到另一份存档/经营生命周期。数量本身不在边界中，点击时另读最新值。
   Object get _inventoryWriteBoundary => (
-    _inventoryOwner,
+    _inventoryView,
     model.snapshot['runtimeDaySceneGeneration'],
     model.snapshot['nightBusinessGeneration'],
     model.snapshot['activeDayMapLabel'],
     model.snapshot['activeSceneName'],
   );
 
-  String get _inventoryCatalogKey =>
-      inventoryType == 'ingredient' ? 'ingredients' : 'beverages';
+  // 从食材切到酒水再切回时，同一个目录和勾选仍有效，但离开前控件捕获的操作已过期。
+  Object get _inventoryView => (_inventoryOwner, _inventoryCategoryRevision);
 
-  DataMap get _inventoryQuantities => inventoryEditingQuantities(
-    model.catalogItems(_inventoryCatalogKey),
-    model.runtime,
-    type: inventoryType,
-    complete:
-        model.snapshot['runtimeLoaded'] == true &&
-        model.snapshot['runtimeDataComplete'] == true,
-  );
+  void _clearInventorySelection() {
+    _quantityEdits.clear();
+    for (final draft in _inventoryDrafts) {
+      draft.selectedIds.clear();
+    }
+  }
+
+  DataMap _inventoryQuantities(_InventoryDraft draft) =>
+      inventoryEditingQuantities(
+        model.catalogItems(draft.catalogKey),
+        model.runtime,
+        type: draft.type,
+        complete:
+            model.snapshot['runtimeLoaded'] == true &&
+            model.snapshot['runtimeDataComplete'] == true,
+      );
 
   /// 全选、旧回调和确认后的最终提交共用同一选择条件。实时库存变为无限或未知
   /// 时撤回该项，不让此前的可写快照继续授权一次已失效的数量修改。
-  Set<int> _editableInventoryIds(List<DataMap> catalog) {
+  Set<int> _editableInventoryIds(List<DataMap> catalog, DataMap quantities) {
     final unique = _uniqueInventoryIds(catalog);
-    final quantities = _inventoryQuantities;
     return {
       for (final entry in catalog)
         if (_itemId(entry) case final int id
@@ -834,50 +859,146 @@ class _ToolsPageState extends State<ToolsPage>
   ];
 
   bool _inventorySelectionCurrent(
-    Object owner,
-    String type,
+    Object view,
+    _InventoryDraft draft,
     String filter,
     List<(Object?, Object?)> catalog,
   ) =>
       _canUse('inventory') &&
       !_moduleSwitchBusy &&
-      owner == _inventoryOwner &&
-      type == inventoryType &&
+      view == _inventoryView &&
       filter == search &&
       listEquals(
         catalog,
-        _inventoryCatalogStamp(model.catalogItems(_inventoryCatalogKey)),
+        _inventoryCatalogStamp(model.catalogItems(draft.catalogKey)),
       );
 
+  /// 所有宽度共用一个分类下拉和一份按需构建的列表。名称搜索沿用模块的同一输入框，
+  /// 滚动位置按类别存储；展开下拉或换类只改变浏览内容，不刷新目录或写入游戏库存。
   Widget _inventory() {
+    if (_inventorySelectionOwner != _inventoryOwner) {
+      _clearInventorySelection();
+      _inventorySelectionOwner = _inventoryOwner;
+    }
+    // 隐藏分类不构建列表，但其中的旧勾选也要随运行时更新撤销。否则某项先变为
+    // 无限库存、随后恢复有限时，切回分类会重新带上已经失效的批量修改目标。
+    for (final draft in _inventoryDrafts) {
+      if (draft == _inventoryCategory || draft.selectedIds.isEmpty) continue;
+      final editable = _editableInventoryIds(
+        model.catalogItems(draft.catalogKey),
+        _inventoryQuantities(draft),
+      );
+      draft.selectedIds.retainAll(editable);
+    }
+    final view = _inventoryView;
+    final content = _inventoryContent(_inventoryCategory);
+    return _localPage(
+      [
+        _toolbar(
+          leading: content.bulk,
+          // 批量目标可输入到 9999，不随个别条目的超大只读数量挤占搜索与分类。
+          leadingWidth: inventoryStockColumnWidth(
+            context,
+            const [],
+            editor: true,
+          ),
+          selector: StewardSelect<String>(
+            key: const ValueKey('inventory-category-select'),
+            label: '库存分类',
+            showLabel: false,
+            boundary: view,
+            enabled: widget.active && !_moduleSwitchBusy,
+            items: {
+              for (final draft in _inventoryDrafts) draft.type: draft.title,
+            },
+            value: _inventoryCategory.type,
+            onChanged: (type) {
+              if (!_canUse('inventory') ||
+                  _moduleSwitchBusy ||
+                  view != _inventoryView)
+                return;
+              final next = _inventoryDrafts.singleWhere(
+                (draft) => draft.type == type,
+              );
+              if (next == _inventoryCategory) return;
+              setState(() {
+                _inventoryCategory = next;
+                _inventoryCategoryRevision++;
+              });
+            },
+          ),
+        ),
+      ],
+      CustomScrollView(
+        primary: false,
+        key: PageStorageKey('inventory-scroll-${_inventoryCategory.type}'),
+        slivers: [content.list],
+      ),
+    );
+  }
+
+  ({Widget bulk, Widget list}) _inventoryContent(_InventoryDraft draft) {
+    final inventoryType = draft.type, selectedIds = draft.selectedIds;
     // 全选的真实点击区至少44px；字号增大时随公共控制区一起增长。复选图形
     // 仍使用主题尺寸，表头Row按整块居中，使排序按钮与全选保持同一中心线。
     final selectionTarget = math.max(44.0, stewardControlHeight(context));
-    final catalog = model.catalogItems(_inventoryCatalogKey);
+    final adjustmentWidth = inventoryAdjustmentWidth(context);
+    final catalog = model.catalogItems(draft.catalogKey);
+    final quantities = _inventoryQuantities(draft);
+    final stockWidth = inventoryStockColumnWidth(
+      context,
+      catalog.map((entry) => inventoryStockText(entry, quantities)),
+      editor: model.primary,
+    );
     final uniqueIds = _uniqueInventoryIds(catalog);
-    final editableIds = _editableInventoryIds(catalog);
-    final owner = _inventoryOwner;
-    if (_inventorySelectionOwner != owner) {
-      selectedIds.clear();
-      _inventorySelectionOwner = owner;
+    final editableIds = _editableInventoryIds(catalog, quantities);
+    final editBoundary = (
+      _inventoryWriteBoundary,
+      model.gameMediaReady,
+      widget.active,
+    );
+    if (_quantityEditBoundary != editBoundary) {
+      _quantityEdits.clear();
+      _quantityEditBoundary = editBoundary;
     }
+    if (_quantityEdits.isNotEmpty) {
+      // 目录移除、编号歧义或条目重用直接撤销旧草稿；真实数量变化只标记冲突，
+      // 用户仍可看见原输入。即使数量稍后回到原值，也须重新编辑后才能写入。
+      final entriesById = {for (final entry in catalog) _itemId(entry): entry};
+      _quantityEdits.removeWhere(
+        (id, edit) =>
+            !editableIds.contains(id) || entriesById[id]?['name'] != edit.name,
+      );
+      _quantityEdits.updateAll(
+        (id, edit) =>
+            edit.stale ||
+                inventoryQuantity(entriesById[id]!, quantities) == edit.expected
+            ? edit
+            : (
+                text: edit.text,
+                expected: edit.expected,
+                name: edit.name,
+                stale: true,
+              ),
+      );
+    }
+    final view = _inventoryView;
     // 目录与库存刷新仅保留仍然可修改的原 ID，不自动选择新增行。
     selectedIds.removeWhere((id) => !editableIds.contains(id));
-    final renderedType = inventoryType, renderedFilter = search;
+    final renderedFilter = search;
     final renderedCatalog = _inventoryCatalogStamp(catalog);
     final renderedWriteBoundary = _inventoryWriteBoundary;
     bool selectionCurrent() => _inventorySelectionCurrent(
-      owner,
-      renderedType,
+      view,
+      draft,
       renderedFilter,
       renderedCatalog,
     );
-    final quantities = _inventoryQuantities;
     final entries = sortInventoryEntries(
       catalog.where((item) => label(item['name']).contains(search)).toList(),
       quantities,
-      column: inventorySort,
-      ascending: inventoryAscending,
+      column: draft.sort,
+      ascending: draft.ascending,
     );
     // 可确认的目录身份不包含排序位置：库存变化或用户排序时，复选框沿原ID移动，
     // 不销毁重建其焦点/动画。歧义行只读，单独使用位置键避免重复Key影响其它条目。
@@ -905,7 +1026,12 @@ class _ToolsPageState extends State<ToolsPage>
     void toggleVisible() {
       if (!selectionCurrent() ||
           visibleIds.isEmpty ||
-          !visibleIds.every(_editableInventoryIds(catalog).contains) ||
+          !visibleIds.every(
+            _editableInventoryIds(
+              catalog,
+              _inventoryQuantities(draft),
+            ).contains,
+          ) ||
           !setEquals(renderedSelection, selectedIds))
         return;
       setState(() {
@@ -918,268 +1044,327 @@ class _ToolsPageState extends State<ToolsPage>
       });
     }
 
-    return _localPage(
-      [
-        _toolbar<String>(
-          items: const {'ingredient': '食材', 'beverage': '酒水'},
-          value: inventoryType,
-          onChanged: (next) => setState(() {
-            inventoryType = next;
-            selectedIds.clear();
-          }),
-        ),
-        // 批量编辑区常驻，第一次勾选或清空选择不会推动下方列表。零选择时仅保留
-        // 数量草稿，提交/清选均禁用；实际写入仍经原有身份、数量和确认边界复核。
-        ToolRow([
-          StatusBadge('已选 ${selectedIds.length} 项', emphasis: true),
-          if (outsideCount > 0) StatusBadge('筛选外 $outsideCount 项'),
-          SizedBox(
-            width: 150,
-            child: StewardField(
-              '目标数量 0–9999',
-              showLabel: false,
-              hint: '目标数量 0–9999',
-              controller: quantity,
-              numeric: true,
-            ),
-          ),
-          StewardButton(
-            '设置已选 ${selectedIds.length} 项',
-            primary: true,
-            onPressed:
-                model.canEdit && !_moduleSwitchBusy && selectedIds.isNotEmpty
-                ? () {
-                    if (!selectionCurrent() ||
-                        !setEquals(renderedSelection, selectedIds))
-                      return;
-                    _runModuleOperation(
-                      'inventory',
-                      () => _setQuantity(context),
-                    );
-                  }
-                : null,
-          ),
-          StewardButton(
-            '清除选择',
-            onPressed: _moduleSwitchBusy || selectedIds.isEmpty
-                ? null
-                : () {
-                    if (selectionCurrent()) setState(selectedIds.clear);
-                  },
-          ),
-        ], alignInputs: true),
-      ],
-      Column(
-        children: [
-          // 排序表头常驻于列表上方；切换字段从升序开始，同字段再次点击切换方向。
-          // 排序只重排浏览，不清除勾选，也不触发 HTTP 或库存写入。
-          Row(
-            children: [
-              // Forui 复选框本身是二态；部分选择使用相同样式的横线图标，外层
-              // 独立语义节点明确报告 mixed，并保留键盘、触屏及读屏同一操作。
-              Semantics(
-                key: const ValueKey('inventory-select-all'),
-                container: true,
-                label: '全选当前筛选',
-                value:
-                    '当前筛选已选 $selectedVisible / ${visibleIds.length} 项，筛选外已选 $outsideCount 项',
-                checked: partiallySelected ? null : allVisible,
-                mixed: partiallySelected,
-                enabled: visibleIds.isNotEmpty && !_moduleSwitchBusy,
-                onTap: visibleIds.isNotEmpty && !_moduleSwitchBusy
-                    ? toggleVisible
-                    : null,
-                excludeSemantics: true,
-                child: FTooltip(
-                  tipBuilder: (_, _) => Text(
-                    '${allVisible ? '清选' : '全选'}当前筛选 · $selectedVisible / ${visibleIds.length} 项',
-                  ),
-                  child: SizedBox(
-                    width: 44,
-                    height: selectionTarget,
-                    child: Center(
-                      child: FCheckbox(
-                        style: FCheckboxStyleDelta.delta(
-                          icon: FIcon(
-                            partiallySelected
-                                ? FLucideIcons.minus
-                                : FLucideIcons.check,
-                          ),
-                          // 把扩大的可点击空白纳入复选框自身布局，而不是只改变
-                          // 外层尺寸。水平保留44px，垂直随统一控制区高度增长。
-                          trailingLabelStyle: FLabelStyleDelta.delta(
-                            childPadding: EdgeInsetsGeometryDelta.value(
-                              EdgeInsets.symmetric(
-                                horizontal:
-                                    (44 - context.theme.checkboxStyle.size) / 2,
-                                vertical:
-                                    (selectionTarget -
-                                        context.theme.checkboxStyle.size) /
-                                    2,
+    // 批量编辑位于固定工具栏，沿用列表渲染时捕获的精确身份和选中集合。
+    final bulk = InventoryQuantityEditor(
+      key: const ValueKey('inventory-bulk-quantity'),
+      confirmKey: const ValueKey('inventory-bulk-confirm'),
+      text: draft.quantity,
+      label: '${draft.title}批量目标数量 0–9999',
+      confirmLabel: '设置已选${draft.title} ${selectedIds.length} 项',
+      enabled: model.canEdit && !_moduleSwitchBusy,
+      onChanged: (text) {
+        if (selectionCurrent() && model.canEdit)
+          setState(() => draft.quantity = text);
+      },
+      onConfirm: model.canEdit && !_moduleSwitchBusy && selectedIds.isNotEmpty
+          ? () {
+              if (!selectionCurrent() ||
+                  !setEquals(renderedSelection, selectedIds))
+                return;
+              _runModuleOperation(
+                'inventory',
+                () => _setQuantity(context, draft),
+              );
+            }
+          : null,
+    );
+    final list = SliverMainAxisGroup(
+      key: ValueKey('inventory-section-$inventoryType'),
+      slivers: [
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.only(left: inventoryRowEndPadding),
+            child: Row(
+              children: [
+                // Forui 复选框本身是二态；部分选择使用相同样式的横线图标，外层
+                // 独立语义节点明确报告 mixed，并保留键盘、触屏及读屏同一操作。
+                Semantics(
+                  key: ValueKey('inventory-select-all-$inventoryType'),
+                  container: true,
+                  label: '全选当前筛选中的${draft.title}',
+                  value:
+                      '当前筛选已选 $selectedVisible / ${visibleIds.length} 项，筛选外已选 $outsideCount 项',
+                  checked: partiallySelected ? null : allVisible,
+                  mixed: partiallySelected,
+                  enabled: visibleIds.isNotEmpty && !_moduleSwitchBusy,
+                  onTap: visibleIds.isNotEmpty && !_moduleSwitchBusy
+                      ? toggleVisible
+                      : null,
+                  excludeSemantics: true,
+                  child: FTooltip(
+                    tipBuilder: (_, _) => Text(
+                      '${allVisible ? '清选' : '全选'}当前筛选 · $selectedVisible / ${visibleIds.length} 项',
+                    ),
+                    child: SizedBox(
+                      width: 44,
+                      height: selectionTarget,
+                      child: Center(
+                        child: FCheckbox(
+                          style: FCheckboxStyleDelta.delta(
+                            icon: FIcon(
+                              partiallySelected
+                                  ? FLucideIcons.minus
+                                  : FLucideIcons.check,
+                            ),
+                            // 把扩大的可点击空白纳入复选框自身布局，而不是只改变
+                            // 外层尺寸。水平保留44px，垂直随统一控制区高度增长。
+                            trailingLabelStyle: FLabelStyleDelta.delta(
+                              childPadding: EdgeInsetsGeometryDelta.value(
+                                EdgeInsets.symmetric(
+                                  horizontal:
+                                      (44 - context.theme.checkboxStyle.size) /
+                                      2,
+                                  vertical:
+                                      (selectionTarget -
+                                          context.theme.checkboxStyle.size) /
+                                      2,
+                                ),
                               ),
                             ),
                           ),
+                          value: allVisible || partiallySelected,
+                          enabled: visibleIds.isNotEmpty && !_moduleSwitchBusy,
+                          onChange: visibleIds.isNotEmpty && !_moduleSwitchBusy
+                              ? (_) => toggleVisible()
+                              : null,
                         ),
-                        value: allVisible || partiallySelected,
-                        enabled: visibleIds.isNotEmpty && !_moduleSwitchBusy,
-                        onChange: visibleIds.isNotEmpty && !_moduleSwitchBusy
-                            ? (_) => toggleVisible()
-                            : null,
                       ),
                     ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: _inventoryHeader('名称', InventorySortColumn.name),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: _inventoryHeader(
+                      draft,
+                      '名称',
+                      InventorySortColumn.name,
+                    ),
+                  ),
                 ),
-              ),
-              _inventoryHeader('库存', InventorySortColumn.quantity),
-            ],
-          ),
-          Expanded(
-            child: ListView.builder(
-              key: const ValueKey('inventory-items'),
-              itemCount: entries.length,
-              findChildIndexCallback: (key) => entryIndices[key],
-              itemBuilder: (context, index) {
-                final entry = entries[index];
-                final id = _itemId(entry);
-                final selectable =
-                    id != null &&
-                    editableIds.contains(id) &&
-                    !_moduleSwitchBusy;
-                final unavailableReason = id == null || !uniqueIds.contains(id)
-                    ? '条目编号无效或不唯一，不能修改。'
-                    : inventoryReadOnlyReason(entry, quantities);
-                final count = inventoryQuantity(entry, quantities);
-                VoidCallback? adjustment(int delta) {
-                  if (id == null ||
-                      !selectable ||
-                      !model.canEdit ||
-                      inventoryAdjustmentTarget(count, delta) == null)
-                    return null;
-                  return () => _adjustInventory(
-                    id,
-                    delta,
-                    owner: owner,
-                    type: renderedType,
-                    filter: renderedFilter,
-                    catalog: renderedCatalog,
-                    boundary: renderedWriteBoundary,
-                  );
-                }
-
-                return InventoryItem(
-                  key: entryKeys[index],
-                  name: label(entry['name']),
-                  kind: inventoryType == 'ingredient'
-                      ? EntityImageKind.ingredient
-                      : EntityImageKind.beverage,
-                  entityId: id != null && uniqueIds.contains(id) ? id : null,
-                  stockText: inventoryStockText(entry, quantities),
-                  tags: words(entry['tags']),
-                  readOnlyReason: unavailableReason,
-                  showAdjustments: true,
-                  adjusting: _inventoryAdjustment == (renderedType, id),
-                  onDecrease: adjustment(-10),
-                  onIncrease: adjustment(10),
-                  selected: selectedIds.contains(id),
-                  enabled: selectable,
-                  onChanged: !selectable
-                      ? null
-                      : (checked) {
-                          if (!selectionCurrent() ||
-                              !_editableInventoryIds(catalog).contains(id))
-                            return;
-                          setState(() {
-                            if (checked) {
-                              selectedIds.add(id);
-                            } else {
-                              selectedIds.remove(id);
-                            }
-                          });
-                        },
-                );
-              },
+                _inventoryHeader(draft, '库存', InventorySortColumn.quantity),
+                const SizedBox(width: inventoryRowEndPadding),
+              ],
             ),
           ),
-        ],
-      ),
+        ),
+        SliverList.builder(
+          key: ValueKey('inventory-items-$inventoryType'),
+          itemCount: entries.length,
+          findChildIndexCallback: (key) => entryIndices[key],
+          itemBuilder: (context, index) {
+            final entry = entries[index];
+            final id = _itemId(entry);
+            final selectable =
+                id != null && editableIds.contains(id) && !_moduleSwitchBusy;
+            final unavailableReason = id == null || !uniqueIds.contains(id)
+                ? '条目编号无效或不唯一，不能修改。'
+                : inventoryReadOnlyReason(entry, quantities);
+            final count = inventoryQuantity(entry, quantities);
+            final edit = _quantityEdits[id];
+            VoidCallback? adjustment(int delta) {
+              if (id == null ||
+                  !selectable ||
+                  !model.canEdit ||
+                  inventoryAdjustmentTarget(count, delta) == null)
+                return null;
+              return () => _writeInventoryItem(
+                id,
+                delta: delta,
+                view: view,
+                draft: draft,
+                filter: renderedFilter,
+                catalog: renderedCatalog,
+                boundary: renderedWriteBoundary,
+              );
+            }
+
+            return InventoryItem(
+              key: entryKeys[index],
+              name: label(entry['name']),
+              kind: inventoryType == 'ingredient'
+                  ? EntityImageKind.ingredient
+                  : EntityImageKind.beverage,
+              entityId: id != null && uniqueIds.contains(id) ? id : null,
+              stockText: inventoryStockText(entry, quantities),
+              readOnlyReason: unavailableReason,
+              showAdjustments: true,
+              adjustmentWidth: adjustmentWidth,
+              stockWidth: stockWidth,
+              quantityEditor:
+                  id != null &&
+                      count is int &&
+                      editableIds.contains(id) &&
+                      model.primary
+                  ? InventoryQuantityEditor(
+                      key: ValueKey('inventory-quantity-$inventoryType-$id'),
+                      text: edit?.text ?? '$count',
+                      label: '${label(entry['name'])}库存，当前 $count',
+                      confirmLabel: edit?.stale == true
+                          ? '实际库存已变为 $count，核对后重新编辑'
+                          : '确认修改${label(entry['name'])}库存（0–9999）',
+                      enabled: selectable && model.canEdit,
+                      onChanged: (text) {
+                        if (!selectionCurrent() ||
+                            !model.canEdit ||
+                            renderedWriteBoundary != _inventoryWriteBoundary)
+                          return;
+                        setState(() {
+                          if (text == '$count') {
+                            _quantityEdits.remove(id);
+                          } else {
+                            _quantityEdits[id] = (
+                              text: text,
+                              expected: count,
+                              name: entry['name'],
+                              stale: false,
+                            );
+                          }
+                        });
+                      },
+                      onConfirm:
+                          edit == null ||
+                              edit.stale ||
+                              inventoryEnteredQuantity(edit.text) == count
+                          ? null
+                          : () => _writeInventoryItem(
+                              id,
+                              edit: edit,
+                              view: view,
+                              draft: draft,
+                              filter: renderedFilter,
+                              catalog: renderedCatalog,
+                              boundary: renderedWriteBoundary,
+                            ),
+                    )
+                  : null,
+              adjusting: _inventoryAdjustment == (inventoryType, id),
+              onDecrease: adjustment(-10),
+              onIncrease: adjustment(10),
+              selected: selectedIds.contains(id),
+              enabled: selectable,
+              onChanged: !selectable
+                  ? null
+                  : (checked) {
+                      if (!selectionCurrent() ||
+                          !_editableInventoryIds(
+                            catalog,
+                            _inventoryQuantities(draft),
+                          ).contains(id))
+                        return;
+                      setState(() {
+                        if (checked) {
+                          selectedIds.add(id);
+                        } else {
+                          selectedIds.remove(id);
+                        }
+                      });
+                    },
+            );
+          },
+        ),
+      ],
     );
+    return (bulk: bulk, list: list);
   }
 
   /// 快捷写入与批量选中集合完全分离。旧回调先检查页面、目录、身份、场景和处理状态，
   /// 再从当前模型读取该精确ID的数量；不使用渲染时闭包中的旧数量，也不自动重试失败请求。
-  Future<void> _adjustInventory(
-    int id,
-    int delta, {
-    required Object owner,
-    required String type,
+  Future<void> _writeInventoryItem(
+    int id, {
+    int? delta,
+    _StockEdit? edit,
+    required Object view,
+    required _InventoryDraft draft,
     required String filter,
     required List<(Object?, Object?)> catalog,
     required Object boundary,
   }) async {
-    if (!_inventorySelectionCurrent(owner, type, filter, catalog) ||
+    if (!_inventorySelectionCurrent(view, draft, filter, catalog) ||
         !model.canEdit ||
         boundary != _inventoryWriteBoundary)
       return;
-    final currentCatalog = model.catalogItems(_inventoryCatalogKey);
-    if (!_editableInventoryIds(currentCatalog).contains(id)) return;
+    final currentCatalog = model.catalogItems(draft.catalogKey);
+    if (!_editableInventoryIds(
+      currentCatalog,
+      _inventoryQuantities(draft),
+    ).contains(id))
+      return;
     final entry = currentCatalog.singleWhere((entry) => _itemId(entry) == id);
-    final currentQuantity = inventoryQuantity(entry, _inventoryQuantities);
-    final target = inventoryAdjustmentTarget(currentQuantity, delta);
+    final currentQuantity = inventoryQuantity(
+      entry,
+      _inventoryQuantities(draft),
+    );
+    // 手填绝对数量同时校验输入时所见库存、实际库存及仍然有效的精确草稿。
+    // 快捷键保持原有语义，在点击时以游戏最新数量重新计算 ±10。
+    if (edit != null &&
+        (edit.stale ||
+            _quantityEdits[id] != edit ||
+            currentQuantity != edit.expected))
+      return;
+    final target = edit == null
+        ? inventoryAdjustmentTarget(currentQuantity, delta!)
+        : inventoryEnteredQuantity(edit.text);
     if (target == null) return;
 
     // _runModuleOperation 在第一次 await 前同步设置进行中，阻止同帧重复点击及其它
     // 行/批量操作并发。模型负责服务端失败反馈与成功后的快照刷新，本页不乐观改数量。
     await _runModuleOperation('inventory', () async {
-      setState(() => _inventoryAdjustment = (type, id));
+      setState(() => _inventoryAdjustment = (draft.type, id));
       try {
         await model.mutate(
           '/inventory/set',
           // 后端在同一次主线程读写中比较数量，覆盖网络/排队期间的游戏消耗窗口。
           // 失配由原失败通道提示刷新；本页既不更新乐观值，也不重放旧请求。
           query: {
-            'type': type,
+            'type': draft.type,
             'id': '$id',
             'qty': '$target',
             'expectedQuantity': '$currentQuantity',
           },
         );
+        if (mounted &&
+            boundary == _inventoryWriteBoundary &&
+            edit != null &&
+            inventoryQuantity(entry, _inventoryQuantities(draft)) == target &&
+            model.error.isEmpty) {
+          _quantityEdits.remove(id);
+        }
       } finally {
         if (mounted) setState(() => _inventoryAdjustment = null);
       }
     });
   }
 
-  Widget _inventoryHeader(String title, InventorySortColumn column) {
-    final selected = inventorySort == column;
+  Widget _inventoryHeader(
+    _InventoryDraft draft,
+    String title,
+    InventorySortColumn column,
+  ) {
+    final selected = draft.sort == column;
     return Semantics(
       label:
           '按$title排序，${selected
-              ? inventoryAscending
+              ? draft.ascending
                     ? '当前升序'
                     : '当前降序'
               : '点击升序'}',
       child: FButton(
-        key: ValueKey('inventory-sort-${column.name}'),
+        key: ValueKey('inventory-sort-${draft.type}-${column.name}'),
         variant: FButtonVariant.ghost,
         // 排序是普通文本动作，和数量输入/确认按钮共用实际控制区度量，
         // 不再由页面另选sm/md密度；文字换行时仍允许自然增加高度。
         style: stewardButtonStyle(context),
         mainAxisSize: MainAxisSize.min,
         onPress: () => setState(() {
-          inventoryAscending = selected ? !inventoryAscending : true;
-          inventorySort = column;
+          draft.ascending = selected ? !draft.ascending : true;
+          draft.sort = column;
         }),
         // 使用同一套矢量图标，避免Android将Unicode双向箭头渲染成彩色Emoji，
         // 导致列头字号、基线和色彩与Windows不一致；方向仍由原排序状态决定。
         suffix: Icon(
           selected
-              ? inventoryAscending
+              ? draft.ascending
                     ? FLucideIcons.arrowUp
                     : FLucideIcons.arrowDown
               : FLucideIcons.arrowUpDown,
@@ -1190,29 +1375,30 @@ class _ToolsPageState extends State<ToolsPage>
     );
   }
 
-  Future<void> _setQuantity(BuildContext context) async {
+  Future<void> _setQuantity(BuildContext context, _InventoryDraft draft) async {
     // 确认针对打开时的精确选择，不能在等待期间借用后来改变的类别或选中集合。
     // 模型对象本身也属于身份：同数值版本的新连接模型不能复用旧模型的确认结果。
-    final requestedOwner = _inventoryOwner;
-    final requestedType = inventoryType;
-    final requestedIds = selectedIds.toList()..sort();
+    final requestedBoundary = _inventoryWriteBoundary;
+    final requestedFilter = search;
+    final requestedIds = draft.selectedIds.toList()..sort();
     final requestedCatalog = _inventoryCatalogStamp(
-      model.catalogItems(_inventoryCatalogKey),
+      model.catalogItems(draft.catalogKey),
     );
     final editableIds = _editableInventoryIds(
-      model.catalogItems(_inventoryCatalogKey),
+      model.catalogItems(draft.catalogKey),
+      _inventoryQuantities(draft),
     );
     if (requestedIds.isEmpty || !requestedIds.every(editableIds.contains))
       return;
     final visibleIds = {
-      for (final entry in model.catalogItems(_inventoryCatalogKey))
+      for (final entry in model.catalogItems(draft.catalogKey))
         if (label(entry['name']).contains(search)) _itemId(entry),
     };
     final outsideCount = requestedIds
         .where((id) => !visibleIds.contains(id))
         .length;
-    final count = int.tryParse(quantity.text);
-    if (count == null || count < 0 || count > 9999) {
+    final count = inventoryEnteredQuantity(draft.quantity);
+    if (count == null) {
       await confirmCurrentAction(context, model, '数量无效', '请输入 0 到 9999 之间的整数。');
       return;
     }
@@ -1220,32 +1406,51 @@ class _ToolsPageState extends State<ToolsPage>
       context,
       model,
       '修改游戏库存',
-      '将所选 ${requestedIds.length} 项的数量设置为 $count。'
+      '将所选 ${draft.title} ${requestedIds.length} 项的数量设置为 $count。'
           '${outsideCount > 0 ? '其中包含当前筛选外 $outsideCount 项。' : ''}'
           '该操作写入游戏库存。',
     ))
       return;
     if (!_canUse('inventory') ||
         !model.canEdit ||
-        requestedOwner != _inventoryOwner ||
-        requestedType != inventoryType)
+        requestedBoundary != _inventoryWriteBoundary ||
+        requestedFilter != search ||
+        !setEquals(requestedIds.toSet(), draft.selectedIds))
       return;
     // 确认期间目录可能被替换或新增同 ID。沿用原连接/场景确认门禁，并追加精确
     // 目录复核；不能将已删除或歧义行带入批量写入，也不自动重放此次确认。
-    final currentCatalog = model.catalogItems(_inventoryCatalogKey);
+    final currentCatalog = model.catalogItems(draft.catalogKey);
     if (!listEquals(requestedCatalog, _inventoryCatalogStamp(currentCatalog)) ||
-        !requestedIds.every(_editableInventoryIds(currentCatalog).contains))
+        !requestedIds.every(
+          _editableInventoryIds(
+            currentCatalog,
+            _inventoryQuantities(draft),
+          ).contains,
+        ))
       return;
     await model.mutate(
       '/inventory/bulk-set',
       query: {
-        'type': requestedType,
+        'type': draft.type,
         'ids': requestedIds.join(','),
         'qty': '$count',
       },
     );
   }
 }
+
+/// 每个库存类别长期持有自己的草稿，返回该类别后恢复数量输入、排序和勾选。
+class _InventoryDraft {
+  _InventoryDraft(this.type, this.title);
+  final String type, title;
+  String get catalogKey => type == 'ingredient' ? 'ingredients' : 'beverages';
+  String quantity = '99';
+  final selectedIds = <int>{};
+  InventorySortColumn sort = InventorySortColumn.name;
+  bool ascending = true;
+}
+
+typedef _StockEdit = ({String text, int expected, Object? name, bool stale});
 
 /// 短状态与详细原因分开保存；它只是只读展示投影，不能参与模块权限或业务决策。
 class _ExtensionReadState {

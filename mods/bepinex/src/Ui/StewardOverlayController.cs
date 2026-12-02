@@ -106,6 +106,7 @@ internal sealed partial class StewardOverlayController
     private float _nextSpecialOrderRefreshAt;
     private float _nextNormalOrderCaptureRefreshAt;
     private long _lastRuntimeSceneReadinessVersion;
+    private long _lastPrepMenuVersion;
     private long _lastNormalOrderChangeVersion;
     private RuntimeDataCatalog? _runtimeDataPayloadCatalog;
     private string _runtimeDataPayloadJson = "";
@@ -684,6 +685,12 @@ internal sealed partial class StewardOverlayController
     /// </summary>
     private void RefreshOnRuntimeSceneReadinessChange()
     {
+        var menuVersion = RuntimeSceneReadinessCapture.PrepMenuVersion;
+        if (menuVersion != _lastPrepMenuVersion)
+        {
+            _lastPrepMenuVersion = menuVersion;
+            MarkLocalApiSnapshotDirty(LocalApiSnapshotDirtyDomain.Scene, "prep menu validation changed");
+        }
         var version = RuntimeSceneReadinessCapture.ChangeVersion;
         if (version == _lastRuntimeSceneReadinessVersion) return;
 
@@ -1054,6 +1061,7 @@ internal sealed partial class StewardOverlayController
                     throw new InvalidOperationException("库存事实在读取期间改变，等待重新同步。");
                 }
                 CompleteInventoryReconciliation(runtimeProvider.LastInventoryFacts.FullRead);
+                nextRuntimeState.NightCookingRules = includePlacedCookers ? SampleNightRules() : NightCookingRules.Inactive;
                 RememberRuntimeFacts(nextRuntimeState, completeRuntimeRead: !changedOnly);
                 CompleteCookerFactRead(cookerVersionBefore, readCookers, nextRuntimeState.PlacedCookerSnapshotComplete);
                 RecordPerformanceEntries("runtime.", runtimeProvider.PerformanceMs);
@@ -1384,6 +1392,7 @@ internal sealed partial class StewardOverlayController
                 RuntimeLoaded = runtimeBasicsLoaded,
                 RuntimeDaySceneGeneration = RuntimeSceneReadinessCapture.DaySceneGeneration,
                 RuntimeDaySceneReady = RuntimeSceneReadinessCapture.CanReadDaySceneRuntime(),
+                PrepMenuMissingCookers = RuntimeSceneReadinessCapture.PrepMenuMissingCookers,
                 MissionGeneration = mission.Generation,
                 Status = _status,
                 RuntimeSource = _runtimeSource,
@@ -1683,6 +1692,17 @@ internal sealed partial class StewardOverlayController
         AppendValue(builder, snapshot.ActiveDayMapName);
         AppendValue(builder, snapshot.RuntimeLoaded);
         AppendValue(builder, snapshot.RuntimeDaySceneGeneration);
+        if (snapshot.PrepMenuMissingCookers is { } prepRows)
+        {
+            AppendValue(builder, "prep-menu");
+            AppendValue(builder, prepRows.Count);
+            foreach (var row in prepRows)
+            {
+                AppendValue(builder, row.CookerTypeId);
+                AppendValue(builder, row.RecipeId);
+                AppendValue(builder, row.FoodId);
+            }
+        }
         AppendValue(builder, snapshot.RuntimeDaySceneReady);
         AppendValue(builder, snapshot.MissionGeneration);
         AppendValue(builder, snapshot.Status);
@@ -1785,6 +1805,7 @@ internal sealed partial class StewardOverlayController
         }
 
         AppendValue(builder, snapshot.InventoryReadReady);
+        AppendValue(builder, snapshot.NightCookingRules?.Signature);
         // 图鉴就绪/收录变化也必须改变快照签名，保证相同库存数量下客户端仍能收到更新。
         AppendValue(builder, snapshot.BeverageUnlockReadReady);
         AppendInts(builder, snapshot.UnlockedBeverageIds);
@@ -1807,6 +1828,19 @@ internal sealed partial class StewardOverlayController
             AppendStrings(builder, cooker.TypeNames);
             AppendValue(builder, cooker.Name);
             AppendValue(builder, cooker.CookerId);
+            // 表示业务规则的数值以原始浮点位写入；此处不能使用专为耐心比例取整的 double 重载。
+            AppendValue(builder, cooker.NativeEffect?.Behavior);
+            if (cooker.NativeEffect is { } native)
+            {
+                AppendValue(builder, BitConverter.SingleToInt32Bits(native.BaseTimeMultiplier));
+                AppendValue(builder, BitConverter.SingleToInt32Bits(native.BaseReorderBonus));
+                AppendValue(builder, BitConverter.SingleToInt32Bits(native.ExtraTimeMultiplier));
+                AppendValue(builder, BitConverter.SingleToInt32Bits(native.MeatTimeMultiplier));
+                AppendValue(builder, BitConverter.SingleToInt32Bits(native.ExtraReorderBonus));
+                AppendValue(builder, native.MeatTagId);
+                if (native.FullQteFailureProbability is float probability)
+                    AppendValue(builder, BitConverter.SingleToInt32Bits(probability));
+            }
             AppendValue(builder, cooker.DisplayName);
             AppendValue(builder, cooker.Effect);
             AppendValue(builder, cooker.MetadataStatus);
@@ -1898,8 +1932,20 @@ internal sealed partial class StewardOverlayController
             AppendValue(builder, order.ExtraFundByBuff);
             AppendValue(builder, order.WillPayMoney);
             AppendValue(builder, order.RemainingOrderCount);
+            AppendValue(builder, order.FreeOrderCount);
+            AppendValue(builder, order.HasReorderOverride);
+            AppendValue(builder, order.NextQueuedFreeOrder);
+            AppendValue(builder, order.ServedFoodHasReorderPoison);
             AppendValue(builder, order.HasServedFood);
             AppendValue(builder, order.HasServedBeverage);
+            AppendValue(builder, order.ServedFoodId);
+            AppendValue(builder, order.ServedFoodCookerId);
+            AppendValue(builder, order.ServedBeverageId);
+            // 长度段区分“落桌但标签未知”、已验证空数组及两侧不同的标签分组。
+            AppendValue(builder, order.ServedFoodTagIds?.Count);
+            if (order.ServedFoodTagIds != null) AppendInts(builder, order.ServedFoodTagIds);
+            AppendValue(builder, order.ServedBeverageTagIds?.Count);
+            if (order.ServedBeverageTagIds != null) AppendInts(builder, order.ServedBeverageTagIds);
             var missionPriority = order.MissionRecipePriority;
             if (missionPriority == null)
             {
@@ -1998,10 +2044,15 @@ internal sealed partial class StewardOverlayController
             AppendValue(builder, order.ExtraFundByBuff);
             AppendValue(builder, order.WillPayMoney);
             AppendValue(builder, order.RemainingOrderCount);
+            AppendValue(builder, order.FreeOrderCount);
+            AppendValue(builder, order.HasReorderOverride);
+            AppendValue(builder, order.NextQueuedFreeOrder);
+            AppendValue(builder, order.ServedFoodHasReorderPoison);
             AppendValue(builder, order.FoodId);
             AppendValue(builder, order.FoodName);
             AppendValue(builder, order.BeverageId);
             AppendValue(builder, order.BeverageName);
+            AppendValue(builder, order.ServedBeverageId);
             AppendValue(builder, order.HasServedFood);
             AppendValue(builder, order.HasServedBeverage);
             AppendValue(builder, order.ReadyToEvaluate);
@@ -3607,15 +3658,19 @@ internal sealed partial class StewardOverlayController
             {
                 var pending = _pendingOrderPreparations.Count == 0 ? null : _pendingOrderPreparations.Dequeue();
                 if (pending == null) return 0;
-                if (pending.AutomationEpoch != currentEpoch || pending.Request.IsBusinessInputCurrent?.Invoke() == false)
-                {
-                    pending.Cancel(new OperationCanceledException("Automation command was superseded before main-thread execution."));
-                    return 1;
-                }
+                var superseded = pending.AutomationEpoch != currentEpoch || pending.Request.IsBusinessInputCurrent?.Invoke() == false;
                 if (!pending.TryBegin()) return 1;
 
                 try
                 {
+                    // 输入在排队期间过期时，向调度器明确回报本次尚未执行任何游戏动作。
+                    // TryBegin 与等待线程的超时取消互斥。已取消的请求已在上方跳过，
+                    // 成功取得请求的主线程才可完成回执，随后继续寻找本帧可执行的有效命令。
+                    if (superseded)
+                    {
+                        pending.Complete(BuildSupersededOrderResult(pending.Request));
+                        return 1;
+                    }
                     var result = pending.Action switch
                     {
                         OrderActionKind.PrepareRare => ApplyOrderPreparation(pending.Request),
@@ -4022,6 +4077,7 @@ internal sealed partial class StewardOverlayController
     {
         if (_state == null) return;
         if (_state.PlacedCookers.Count == 0
+            && _state.NightCookingRules.Status == "inactive"
             && _state.PlacedCookerTypeIds.Count == 0
             && !_state.PlacedCookerSnapshotComplete
             && _state.PlacedCookerControllerCount == 0
@@ -4034,6 +4090,7 @@ internal sealed partial class StewardOverlayController
         }
 
         _state.PlacedCookers.Clear();
+        _state.NightCookingRules = NightCookingRules.Inactive;
         _state.PlacedCookerTypeIds.Clear();
         _state.PlacedCookerSnapshotComplete = false;
         _state.PlacedCookerControllerCount = 0;
@@ -4077,11 +4134,13 @@ internal sealed partial class StewardOverlayController
     private RecommendationState GetBusinessRecommendationState()
     {
         if (_state != null) return _state;
-        if (_repository == null) return new RecommendationState();
+        var fallbackRules = RuntimeNightBusinessLifecycle.IsActive ? NightCookingRules.Unavailable : NightCookingRules.Inactive;
+        if (_repository == null) return new RecommendationState { NightCookingRules = fallbackRules };
 
-        if (_businessFallbackState == null)
+        if (_businessFallbackState == null || _businessFallbackState.NightCookingRules != fallbackRules)
         {
             _businessFallbackState = RecommendationState.AllAvailable(_repository);
+            _businessFallbackState.NightCookingRules = fallbackRules;
             ApplyConfigOverrides(_businessFallbackState);
         }
 
@@ -4114,6 +4173,7 @@ internal sealed partial class StewardOverlayController
             }
 
             hash = RuntimeCookerSnapshotContentSignature.Append(hash, state);
+            hash = (hash * 31) + state.NightCookingRules.Signature.GetHashCode(StringComparison.Ordinal);
             hash = (hash * 31) + (state.PopularFoodTag?.GetHashCode() ?? 0);
             hash = (hash * 31) + (state.PopularHateFoodTag?.GetHashCode() ?? 0);
             // 在运行态去重前纳入完整规则，避免第二个流行标签变化被旧标量签名吞掉。

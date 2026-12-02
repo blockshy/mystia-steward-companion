@@ -7,5 +7,7 @@
     <Compile Include="../../mods/bepinex/src/Save/RuntimeInventoryFactMirror.cs" Link="RuntimeInventoryFactMirror.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeStorageStateProjection.cs" Link="RuntimeStorageStateProjection.cs" />
     <Compile Include="../../mods/bepinex/src/Save/RuntimeRecommendationStateFacts.cs" Link="RuntimeRecommendationStateFacts.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeNightCookingRuleReader.cs" Link="RuntimeNightCookingRuleReader.cs" />
+    <Compile Include="../../mods/bepinex/src/Save/RuntimeConcreteCollectionReader.cs" Link="RuntimeConcreteCollectionReader.cs" />
   </ItemGroup>
 </Project>

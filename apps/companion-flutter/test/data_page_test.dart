@@ -13,6 +13,7 @@ import 'package:mystia_steward_companion/ui/page_activity.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
+import 'support/select_option.dart';
 import 'support/steward_test_fonts.dart';
 
 /// 编号故意交叉：第二份配方的 Recipe.id 等于第一份料理的 Food.id，库存也与
@@ -97,6 +98,9 @@ class _CatalogModel extends FixtureModel {
   List<DataMap> get gameMediaItems => [
     {'kind': 'food', 'id': 101, 'name': '合成香菇清汤'},
     {'kind': 'beverage', 'id': 202, 'name': '只在资源画廊首次查看的合成酒水'},
+    {'kind': 'cooker', 'id': 1, 'name': '基础煮锅'},
+    {'kind': 'cooker-model', 'id': 1, 'name': '合成同号厨具型号'},
+    {'kind': 'cooker-model', 'id': 1000, 'name': '合成特殊厨具'},
   ];
 }
 
@@ -143,6 +147,10 @@ Future<void> _host(
 }
 
 Future<void> _choose(WidgetTester tester, String group, String text) async {
+  if (group != 'data-tabs') {
+    await chooseSelectOption(tester, group, text);
+    return;
+  }
   final target = find.descendant(
     of: find.byKey(ValueKey(group)),
     matching: find.text(text),
@@ -233,6 +241,42 @@ void main() {
     expect(model.reads, isEmpty);
     expect(model.writes, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('厨具基础类型和同号实体型号分别计入分类，搜索保留总数', (tester) async {
+    final model = _CatalogModel();
+    addTearDown(model.dispose);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await _host(tester, model);
+    await _choose(tester, 'data-tabs', '资源管理');
+    await chooseSelectOption(tester, 'resource-media-category', '厨具（3）');
+    // 触发器显示短名和分类总数；筛掉部分图片后也不能误显示为匹配行数。
+    final categoryField = find.descendant(
+      of: find.byKey(const ValueKey('resource-media-category')),
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(categoryField).controller.text, '厨具 3');
+    // 两条资源数字 ID 相同，命名空间不同，计数、取图和画廊名称都应同时保留。
+    for (final name in ['基础煮锅', '合成同号厨具型号', '合成特殊厨具']) {
+      expect(find.text(name), findsOneWidget);
+    }
+    final search = find.descendant(
+      of: find.byKey(const ValueKey('resource-media-search')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(search, '特殊');
+    await tester.pumpAndSettle();
+    expect(find.text('基础煮锅'), findsNothing);
+    expect(find.text('合成特殊厨具'), findsOneWidget);
+    expect(tester.widget<EditableText>(categoryField).controller.text, '厨具 3');
+    await chooseSelectOption(tester, 'resource-media-category', '全部资源（5）');
+    expect(tester.widget<EditableText>(categoryField).controller.text, '全部 5');
+    await tester.enterText(search, '');
+    await tester.pumpAndSettle();
+    expect(find.text('基础煮锅'), findsOneWidget);
+    expect(find.text('只在资源画廊首次查看的合成酒水'), findsOneWidget);
+    expect(model.writes, isEmpty);
   });
 
   test('料理只认真实解锁集合中的 Food.id，酒水不把库存当图鉴', () {

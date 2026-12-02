@@ -17,6 +17,7 @@ import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import '../tool/preview/rich_preview_workbench_model.dart';
 import 'support/page_activity_assertions.dart';
+import 'support/select_option.dart';
 
 /// 标签刻意互有交集和差异，验证换客时“保留合法值，否则取首项”的契约。
 /// 这些只是合成客人数据，不读取游戏、不把预览推荐当作 C# 算法结果。
@@ -158,10 +159,23 @@ void main() {
   Finder popupSearch() => find.descendant(
     of: find.byWidgetPredicate(
       (widget) =>
-          widget is FTextField && (widget.hint?.startsWith('搜索') ?? false),
+          // 页面本身也有名称搜索；必须命中当前已展开选择器的专用候选输入框。
+          widget is FTextField &&
+          const {'搜索稀客', '搜索料理标签', '搜索酒水标签'}.contains(widget.hint),
     ),
     matching: find.byType(EditableText),
   );
+
+  // 窄屏仅在需要编辑时展开附加条件；宽屏直接呈现两项，展开本身不能触发查询。
+  Future<void> showTags(WidgetTester tester) async {
+    if (find
+        .byKey(const ValueKey('rare-food-tag-selector'))
+        .evaluate()
+        .isEmpty) {
+      await tester.tap(find.byKey(const ValueKey('rare-order-tag-filters')));
+      await tester.pumpAndSettle();
+    }
+  }
 
   Future<void> choose(
     WidgetTester tester,
@@ -244,7 +258,7 @@ void main() {
       .enabled;
 
   for (final scale in [100, 150]) {
-    testWidgets('最窄Windows三个推荐条件同排等宽且搜索仍可用：$scale%', (tester) async {
+    testWidgets('Windows 推荐条件随宽度分配且下拉搜索仍可用：$scale%', (tester) async {
       final model = _TagModel();
       model.localPreferences['fontScalePercent'] = scale;
       // 原生最小窗口为640px；再扣除边框预留以624px内容视口验证，不能只用
@@ -259,16 +273,29 @@ void main() {
       for (final width in [624.0, 640.0, 1280.0, 624.0]) {
         tester.view.physicalSize = Size(width, 920);
         await tester.pumpAndSettle();
+        final foldedLayout = find
+            .byKey(const ValueKey('rare-order-tag-filters'))
+            .evaluate()
+            .isNotEmpty;
+        await showTags(tester);
         final rectangles = [
           for (final key in keys) tester.getRect(find.byKey(ValueKey(key))),
         ];
         for (final rectangle in rectangles) {
-          expect(rectangle.width, stewardSelectWidth);
-          expect(rectangle.center.dy, closeTo(rectangles.first.center.dy, .01));
+          expect(rectangle.width, inInclusiveRange(72.0, stewardSelectWidth));
           expect(rectangle.right, lessThanOrEqualTo(width - 24));
         }
-        for (var index = 1; index < rectangles.length; index++) {
-          expect(rectangles[index].left - rectangles[index - 1].right, 8);
+        final sameRow = foldedLayout ? rectangles.skip(1).toList() : rectangles;
+        for (var index = 1; index < sameRow.length; index++) {
+          expect(
+            sameRow[index].center.dy,
+            closeTo(sameRow.first.center.dy, .01),
+          );
+          expect(sameRow[index].width, closeTo(sameRow.first.width, .01));
+          expect(
+            sameRow[index].left - sameRow[index - 1].right,
+            closeTo(4, .01),
+          );
         }
         selected(tester, keys.first, '合成稀客甲');
         selected(tester, keys[1], '鲜');
@@ -288,7 +315,7 @@ void main() {
         tester
             .getSize(find.byKey(const ValueKey('normal-place-selector')))
             .width,
-        stewardSelectWidth,
+        inInclusiveRange(72.0, stewardSelectWidth),
       );
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -297,39 +324,79 @@ void main() {
 
   for (final desktop in [true, false]) {
     for (final scale in [100, 150]) {
-      testWidgets('普客稀客查询首行与结果栏切换不跳动 $desktop / $scale%', (tester) async {
+      testWidgets('推荐条件和结果按组紧凑排列且切回布局稳定 $desktop / $scale%', (tester) async {
         final model = _TagModel(desktop: desktop);
         model.localPreferences['fontScalePercent'] = scale;
         await open(tester, model, width: desktop ? 624 : 390);
         for (final width in desktop ? [624.0, 1280.0] : [390.0, 423.0]) {
           tester.view.physicalSize = Size(width, 920);
           await tester.pumpAndSettle();
-          final rare = tester.getRect(
-            find.byKey(const ValueKey('rare-customer-selector')),
-          );
-          final rareResults = tester.getRect(
-            find.byKey(const ValueKey('recommendation-results-toolbar')),
-          );
+          Rect bounds(String key) => tester.getRect(find.byKey(ValueKey(key)));
+          final rare = bounds('rare-customer-selector');
+          final rareResults = bounds('recommendation-result-category');
+          // 直接量各个可操作控件，用真实窄屏横向占位证明分类、搜索与数量都在首排。
+          for (final key in [
+            'recommendation-result-category',
+            'recommendation-name-filter',
+            'service-order-plan-limit',
+          ]) {
+            final rect = bounds(key);
+            expect(
+              rect.center.dy,
+              closeTo(rare.center.dy, .01),
+              reason: '$width px / $scale% 稀客：$key 应与顾客同排',
+            );
+            expect(rect.right, lessThanOrEqualTo(width));
+          }
+          if (!desktop) {
+            final count = model.queries.length;
+            final toggle = find.byKey(const ValueKey('rare-order-tag-filters'));
+            expect(
+              bounds('rare-order-tag-filters').center.dy,
+              closeTo(rare.center.dy, .01),
+            );
+            expect(
+              find.byKey(const ValueKey('rare-food-tag-selector')),
+              findsNothing,
+            );
+            await tester.tap(toggle);
+            await tester.pumpAndSettle();
+            final food = bounds('rare-food-tag-selector');
+            final drink = bounds('rare-beverage-tag-selector');
+            expect(food.top, greaterThanOrEqualTo(rare.bottom));
+            expect(drink.center.dy, closeTo(food.center.dy, .01));
+            expect(drink.left - food.right, closeTo(4, .01));
+            await tester.tap(toggle);
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('rare-beverage-tag-selector')),
+              findsNothing,
+            );
+            expect(model.queries.length, count);
+          }
           await tester.tap(find.text('普客'));
           await tester.pumpAndSettle();
           final normal = tester.getRect(
             find.byKey(const ValueKey('normal-place-selector')),
           );
-          final normalResults = tester.getRect(
-            find.byKey(const ValueKey('recommendation-results-toolbar')),
-          );
-          // 测量完整应用布局，包含侧栏、页头、页签及触屏密度。只验证选择器本身
-          // 同高会漏掉外层不同 Padding；同时核对工具栏起点才能阻止旧问题回归。
           expect(normal.top, closeTo(rare.top, .01));
           expect(normal.height, closeTo(rare.height, .01));
-          expect(normalResults.top, closeTo(rareResults.top, .01));
-          expect(normalResults.top - normal.bottom, closeTo(8, .01));
+          final preferences = bounds('normal-customer-preferences');
+          final follow = bounds('normal-follow-place');
+          expect(preferences.right, lessThan(follow.left));
+          expect(follow.right, lessThan(normal.left));
           for (final key in [
             'normal-follow-place',
             'normal-customer-preferences',
+            'recommendation-result-category',
+            'recommendation-name-filter',
           ]) {
             final rect = tester.getRect(find.byKey(ValueKey(key)));
-            expect(rect.center.dy, closeTo(normal.center.dy, .01));
+            expect(
+              rect.center.dy,
+              closeTo(normal.center.dy, .01),
+              reason: '$width px / $scale% 普客：$key 应与地点同排',
+            );
             expect(rect.right, lessThanOrEqualTo(width));
           }
           expect(tester.takeException(), isNull);
@@ -339,11 +406,49 @@ void main() {
             find.byKey(const ValueKey('rare-customer-selector')),
           );
           expect(restored.top, closeTo(rare.top, .01));
+          final restoredResults = bounds('recommendation-result-category');
+          expect(restoredResults.top, closeTo(rareResults.top, .01));
         }
         await tester.pumpWidget(const SizedBox());
       });
     }
   }
+
+  testWidgets('结果搜索在宽窄切换时保留焦点、组词、选区与本地类别', (tester) async {
+    final model = _TagModel();
+    await open(tester, model, width: 1280);
+    await chooseSelectOption(tester, 'recommendation-result-category', '料理参考');
+    final search = input('recommendation-name-filter');
+    await tester.showKeyboard(search);
+    const editing = TextEditingValue(
+      text: '味噌',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    tester.testTextInput.updateEditingValue(editing);
+    await tester.pump();
+    final field = tester.widget<EditableText>(search);
+    final queryCount = model.queries.length;
+    for (final width in [390.0, 1280.0]) {
+      tester.view.physicalSize = Size(width, 920);
+      await tester.pumpAndSettle();
+      final resized = tester.widget<EditableText>(search);
+      expect(identical(resized.controller, field.controller), isTrue);
+      expect(resized.controller.value, editing);
+      expect(resized.focusNode.hasFocus, isTrue);
+      expect(
+        tester
+            .widget<StewardSelect<String>>(
+              find.byKey(const ValueKey('recommendation-result-category')),
+            )
+            .value,
+        'recipes',
+      );
+      expect(model.queries.length, queryCount);
+      expect(tester.takeException(), isNull);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
 
   Future<void> screenshot(
     GlobalKey capture,
@@ -450,7 +555,7 @@ void main() {
   testWidgets('换稀客保留交集标签，不合法时取新客人首项并停止旧查询', (tester) async {
     final model = _TagModel();
     await open(tester, model);
-    await tester.tap(find.text('料理参考'));
+    await chooseSelectOption(tester, 'recommendation-result-category', '料理参考');
     await tester.pumpAndSettle();
     await choose(tester, 'rare-customer-selector', '合成稀客甲');
     await choose(tester, 'rare-food-tag-selector', '素');
@@ -547,7 +652,7 @@ void main() {
   testWidgets('目录轮询移除所选标签后同步首项且撤销旧结果', (tester) async {
     final model = _TagModel();
     await open(tester, model);
-    await tester.tap(find.text('料理参考'));
+    await chooseSelectOption(tester, 'recommendation-result-category', '料理参考');
     await tester.pumpAndSettle();
     await choose(tester, 'rare-customer-selector', '合成稀客甲');
     await tester.pump(const Duration(milliseconds: 250));
@@ -628,6 +733,7 @@ void main() {
     model.localPreferences = {'fontScalePercent': 150, 'reduceMotion': true};
     await open(tester, model, width: 390);
     await choose(tester, 'rare-customer-selector', '合成稀客甲');
+    await showTags(tester);
     await tester.tap(find.byKey(const ValueKey('rare-food-tag-selector')));
     await tester.pumpAndSettle();
     final scrollable = find
@@ -659,6 +765,7 @@ void main() {
       final capture = GlobalKey();
       await open(tester, model, width: width, capture: capture);
       await choose(tester, 'rare-customer-selector', '合成稀客甲');
+      await showTags(tester);
       await tester.tap(find.byKey(const ValueKey('rare-food-tag-selector')));
       await tester.pumpAndSettle();
       // 直接检查真实下拉选项与搜索框的视口边界，不依赖旧模态目录的固定尺寸。

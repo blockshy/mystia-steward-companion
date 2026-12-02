@@ -63,6 +63,8 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       const tint = Color(0xff2468ac);
+      final showBand = ValueNotifier(true);
+      addTearDown(showBand.dispose);
       await tester.pumpWidget(
         material.MaterialApp(
           home: FTheme(
@@ -74,15 +76,19 @@ void main() {
             ),
             child: SizedBox(
               width: 500,
-              child: DenseListDetail(
-                items: const [
-                  {'id': 'one'},
-                ],
-                identity: (item) => '${item['id']}',
-                title: (_) => '合成订单',
-                subtitle: (_) => '只读摘要',
-                itemTint: (_) => tint,
-                detail: (_) => const Text('合成详情'),
+              child: ValueListenableBuilder<bool>(
+                valueListenable: showBand,
+                builder: (_, enabled, _) => DenseListDetail(
+                  showColorBand: enabled,
+                  items: const [
+                    {'id': 'one'},
+                  ],
+                  identity: (item) => '${item['id']}',
+                  title: (_) => '合成订单',
+                  subtitle: (_) => '只读摘要',
+                  itemTint: (_) => tint,
+                  detail: (_) => const Text('合成详情'),
+                ),
               ),
             ),
           ),
@@ -107,6 +113,12 @@ void main() {
         ),
         isTrue,
       );
+      final stripe = tester.widget<DecoratedBox>(
+        find.byKey(const ValueKey('order-color-band')),
+      );
+      final accent = (stripe.decoration as BoxDecoration).color!;
+      expect(accent.r, tint.r);
+      expect(accent.a, closeTo(.2, .001));
       await tester.tap(find.text('合成订单'));
       await tester.pump(const Duration(milliseconds: 250));
       await tester.pumpAndSettle();
@@ -118,8 +130,74 @@ void main() {
       expect(color.g, tint.g);
       expect(color.b, tint.b);
       expect(color.a, closeTo(.09 * .4, .001));
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('dense-detail-surface')))
+            .height,
+        lessThan(140),
+      );
       expect(find.text('合成详情'), findsOneWidget);
+      // 玩家已经进入详情时来回切换亮条，同一订单应保留详情元素、底色和尺寸。
+      final detailFinder = find.byKey(const ValueKey('dense-detail-surface'));
+      final originalElement = tester.element(detailFinder);
+      final originalSize = tester.getSize(detailFinder);
+      for (final enabled in [false, true]) {
+        showBand.value = enabled;
+        await tester.pumpAndSettle();
+        expect(tester.element(detailFinder), same(originalElement));
+        expect(tester.getSize(detailFinder), originalSize);
+        final current = tester.widget<DecoratedBox>(detailFinder);
+        expect((current.decoration as BoxDecoration).color, color);
+        expect(
+          find.byKey(const ValueKey('order-color-band')),
+          enabled ? findsWidgets : findsNothing,
+        );
+      }
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('滚动中的首张订单不会因上一桌正文收拢或增长而偏移', (tester) async {
+    tester.view.physicalSize = const Size(500, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final height = ValueNotifier<double>(170);
+    addTearDown(height.dispose);
+    final orders = List.generate(18, (i) => {'id': i});
+    await tester.pumpWidget(
+      material.MaterialApp(
+        home: FTheme(
+          data: stewardTheme(dark: false, touch: false),
+          child: ValueListenableBuilder<double>(
+            valueListenable: height,
+            builder: (_, firstHeight, _) => DenseListDetail(
+              items: orders,
+              identity: (o) => '桌${o['id']}',
+              title: (o) => '订单${o['id']}',
+              subtitle: (_) => '',
+              itemTint: (_) => null,
+              detail: (_) => const Text('详情'),
+              summary: (o) => SizedBox(height: o['id'] == 0 ? firstHeight : 68),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final list = find.byType(ListView);
+    final controller = tester.widget<ListView>(list).controller!;
+    controller.jumpTo(241);
+    await tester.pump();
+    final key = find.byKey(const ValueKey('桌2'));
+    final anchored = tester.getTopLeft(key);
+    for (final value in [28.0, 150.0]) {
+      height.value = value;
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(key).dy, closeTo(anchored.dy, .01));
+    }
+    // 未分配真实订单色时保留中性底色，不显示亮色条。
+    expect(find.byKey(const ValueKey('order-color-band')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }

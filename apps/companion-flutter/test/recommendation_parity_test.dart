@@ -7,6 +7,7 @@ import 'package:forui/forui.dart';
 import 'package:mystia_steward_companion/app/workbench_model.dart';
 import 'package:mystia_steward_companion/features/custom_recipes.dart';
 import 'package:mystia_steward_companion/features/recommendations.dart';
+import 'package:mystia_steward_companion/ui/components.dart' show Section;
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
@@ -145,13 +146,18 @@ void main() {
     bool custom = false,
     double width = 1280,
     double scale = 1,
+    double backgroundOpacity = 1,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = Size(width, 900);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(model.dispose);
-    final theme = stewardTheme(dark: false, touch: width < 500);
+    final theme = stewardTheme(
+      dark: false,
+      touch: width < 500,
+      backgroundOpacity: backgroundOpacity,
+    );
     await tester.pumpWidget(
       material.MaterialApp(
         theme: theme.toApproximateMaterialTheme(),
@@ -220,7 +226,13 @@ void main() {
     testWidgets('客群偏好 $width/150% 完整展示且不混入其它地区', (tester) async {
       final model = _ParityModel();
       model.snapshot['nightBusiness'] = {'place': '地点乙'};
-      await open(tester, model, width: width, scale: 1.5);
+      await open(
+        tester,
+        model,
+        width: width,
+        scale: 1.5,
+        backgroundOpacity: width < 500 ? 1 : .4,
+      );
       await tester.ensureVisible(
         find.byKey(const ValueKey('normal-customer-preferences')),
       );
@@ -232,10 +244,89 @@ void main() {
       expect(find.text('完整额外偏好'), findsOneWidget);
       expect(find.text('低酒精'), findsOneWidget);
       expect(find.text('甲地客群'), findsNothing);
+      final panel = tester.getRect(
+        find.byKey(const ValueKey('normal-preferences-panel')),
+      );
+      final title = tester.getRect(find.text('地点乙 · 客群偏好'));
+      final card = tester.getRect(
+        find.byWidgetPredicate(
+          (widget) => widget is Section && widget.title == '乙地客群',
+        ),
+      );
+      // 外边距保护窗口边界，弹层内边距分别保护标题和可滚动卡片，两者不可互相替代。
+      expect(panel.left, greaterThanOrEqualTo(16));
+      expect(panel.right, lessThanOrEqualTo(width - 16));
+      expect(title.left - panel.left, greaterThanOrEqualTo(12));
+      expect(card.left - panel.left, greaterThanOrEqualTo(12));
+      expect(panel.right - card.right, greaterThanOrEqualTo(12));
+      expect(panel.height, lessThan(500));
+      // 让浮层继承同一窗口的前景/背景设置。标题文字不会随 Windows 表面一起淡化。
+      final cardContext = tester.element(find.text('乙地客群'));
+      expect(
+        cardContext.theme.colors.card.a,
+        closeTo(width < 500 ? 1 : .4, .01),
+      );
+      expect(cardContext.theme.colors.foreground.a, 1);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     });
   }
+
+  testWidgets('客群长目录仅滚动正文，连线与资料状态在打开期间同步', (tester) async {
+    final model = _ParityModel();
+    await open(tester, model, width: 390, scale: 1.5);
+    await tester.tap(find.byKey(const ValueKey('normal-customer-preferences')));
+    await tester.pumpAndSettle();
+    // 用完整快照替换旧目录，再滚到最后一个无已知标签的客群。弹层保留原地区，
+    // 标题不随正文移动；数据从可用、断线、等待到空目录均有相应文字。
+    model.catalog['normalCustomers'] = [
+      for (var i = 1; i <= 16; i++)
+        {
+          'id': i,
+          'name': '客群 $i',
+          'places': ['地点甲'],
+          'positiveTags': ['鲜'],
+          'beverageTags': ['甜'],
+        },
+      {
+        'id': 17,
+        'name': '最后客群',
+        'places': ['地点甲'],
+      },
+    ];
+    model.publish();
+    await tester.pumpAndSettle();
+    final title = find.text('地点甲 · 客群偏好');
+    final top = tester.getTopLeft(title);
+    final scrollable = find.descendant(
+      of: find.byKey(const ValueKey('normal-preferences-list')),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('最后客群'),
+      260,
+      scrollable: scrollable,
+    );
+    expect(find.text('暂无已记录的偏好标签。'), findsOneWidget);
+    expect(tester.getTopLeft(title), top);
+    tester.state<ScrollableState>(scrollable).position.jumpTo(0);
+    model.connected = false;
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(find.text('连接已断开，显示上次读取的客群资料。'), findsOneWidget);
+    model.connected = true;
+    model.catalog['isComplete'] = false;
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(find.text('正在等待完整的客群资料。'), findsOneWidget);
+    model.catalog['isComplete'] = true;
+    model.catalog['normalCustomers'] = [];
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(find.text('当前目录没有该地点的客群资料。'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('当前模式全部批量操作包含筛选外条目，单次提交scope而不逐条重放', (tester) async {
     final model = _ParityModel();

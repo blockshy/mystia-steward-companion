@@ -315,7 +315,8 @@ internal static class RuntimeCookerHighlightService
             if (!state.CouldOpen) throw new InvalidOperationException("unclassified unavailable cooker");
             if (state.IsEmptyDesk) continue;
             var claims = RuntimeUiTargetKinds.None;
-            foreach (var cookerTypeId in state.TypeIds) claims |= targetSet.GetCookerClaims(cookerTypeId);
+            var modelId = targetSet.HasCookerModelClaims && RuntimeReflectionUtility.GetMemberValue(state.Cooker, "Id") is int id ? id : -1;
+            foreach (var cookerTypeId in state.TypeIds) claims |= targetSet.GetCookerClaims(cookerTypeId, modelId);
             // 已有显示的锚点/可见性核验不延后；昂贵的格心/模板/精灵几何仍留在预算后。
             lock (VisualRoot)
             if (ActiveVisuals.TryGetValue(entry.ControllerIdentity, out var bound))

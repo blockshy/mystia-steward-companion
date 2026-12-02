@@ -3,14 +3,35 @@ import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 
 import 'components.dart';
-import 'steward_style.dart';
+import 'steward_select.dart';
 
-/// 页面查询条件的标准首行。与结果搜索栏统一为顶部不加间距、底部8逻辑像素，
-/// 避免同一工作区切换页签时分别使用 ToolRow/自定义 Padding 导致控件上下跳动。
-///
-/// children 可使用 Flexible/Expanded 分配窄屏空间；本组件只在项目之间加入间距，
-/// 不根据视口宽度切换布局，不压缩控件高度或字体。长内容应由可搜索选择器处理。
-/// 通用弹窗按钮组和允许换行的批量操作继续使用 ToolRow，不混用页面筛选的留白规则。
+/// 页首工具栏的水平间距独立于表单和列表的纵向阅读间距。
+const double pageToolbarGap = 4;
+
+/// 将剩余宽度平均留给输入框；方形操作使用当前平台与字号的真实命中尺寸。
+/// 宽度不足时返回可读下限，由 Wrap 换行，不压扁触控或手柄焦点。
+double toolbarFieldWidth(
+  BuildContext context,
+  double width, {
+  required int fields,
+  required int buttons,
+}) {
+  final room =
+      width -
+      buttons * stewardControlHeight(context) -
+      (fields + buttons - 1) * pageToolbarGap;
+  // 两个常用汉字随系统字号增长，另留箭头、光标及左右内边距；普通字号至少 72。
+  final minimum = math.max(
+    72.0,
+    36 + MediaQuery.textScalerOf(context).scale(28),
+  );
+  return (room / fields)
+      .clamp(math.min(minimum, stewardSelectWidth), stewardSelectWidth)
+      .toDouble();
+}
+
+/// 查询条件、分类、搜索及短操作共用的工具栏。宽度由各个字段的用途决定；放不下时
+/// 按阅读顺序换行，不挤小字号与手柄/触屏命中区。Wrap 在窗口缩放时保留子树和焦点。
 class PageFilterRow extends StatelessWidget {
   const PageFilterRow({required this.children, super.key});
 
@@ -18,25 +39,23 @@ class PageFilterRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: StewardDensity.toolbarGap),
-    child: Row(
-      children: [
-        for (final (index, child) in children.indexed) ...[
-          if (index > 0) const SizedBox(width: StewardDensity.toolbarGap),
-          child,
-        ],
-      ],
+    padding: const EdgeInsets.only(bottom: pageToolbarGap),
+    child: Align(
+      alignment: AlignmentDirectional.centerStart,
+      // 作为另一行里的条件组时按内容宽度收拢，使后续结果与搜索能够紧邻排入同一行。
+      widthFactor: 1,
+      child: Wrap(
+        spacing: pageToolbarGap,
+        runSpacing: pageToolbarGap,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: children,
+      ),
     ),
   );
 }
 
-/// 页面内的紧凑搜索工具栏。只组合相关的结果页签、名称搜索和少量紧凑操作，
-/// 不把搜索强塞进模块主导航。navigation 应提供自身可横向滚动的页签组件，
-/// 搜索始终留在滚动区域外，因此滑动页签不会带走输入框或改变输入焦点。
-///
-/// 控制器由页面持有；布局始终是一行，不在宽度断点切换 Row/Column 或重建
-/// 编辑状态。宽屏搜索最多152逻辑像素，窄屏按可用宽度缩至约104–120像素，
-/// 余下空间交给页签独立滚动。调用方的 actions 应为刷新等短操作，不放长说明。
+/// 同一个筛选下拉与搜索框都靠近列表起点，右侧的刷新、显示设置等动作紧随其后。
+/// 搜索编辑控制器由页面持有；换行只影响几何，不会清除组词、光标或当前分类。
 class PageToolbar extends StatelessWidget {
   const PageToolbar({
     required this.controller,
@@ -44,61 +63,69 @@ class PageToolbar extends StatelessWidget {
     required this.onSearchChanged,
     this.searchHint,
     this.navigation,
+    this.leading,
+    this.leadingWidth = stewardSelectWidth,
     this.actions = const [],
     this.searchKey,
-    this.maxSearchWidth = 152,
+    this.fieldWidth,
     super.key,
   });
 
   final TextEditingController controller;
   final String searchLabel;
-  final String? searchHint;
   final ValueChanged<String> onSearchChanged;
+  final String? searchHint;
+
+  /// 可选分类下拉。与工具栏外的工作区导航分开，扳机只在工作区之间切换。
   final Widget? navigation;
+
+  /// 可选的首个输入项。先为它保留可读宽度，分类和名称搜索再分配余下空间。
+  final Widget? leading;
+  final double leadingWidth;
   final List<Widget> actions;
   final Key? searchKey;
 
-  /// 个别多来源工作区可收紧搜索上限，给同排页签让出空间；默认值保持既有页面密度。
-  /// 这只是上限，实际宽度仍服从原有窄屏比例和页签横滚规则，不缩放字体或命中区。
-  final double maxSearchWidth;
+  /// 多组条件共用一行时，由外层按全部控件共同分配字段宽度。
+  final double? fieldWidth;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: StewardDensity.toolbarGap),
-    child: LayoutBuilder(
-      builder: (context, constraints) {
-        final width = math.min(
-          maxSearchWidth,
-          constraints.maxWidth * (navigation == null ? .68 : .46),
-        );
-        final search = SizedBox(
-          width: width,
-          child: StewardField(
-            searchLabel,
-            key: searchKey,
-            showLabel: false,
-            hint: searchHint ?? searchLabel,
-            controller: controller,
-            onChanged: onSearchChanged,
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      // 沿阅读顺序为分类和搜索平分宽度。达到可读下限后，后续控件自然换行。
+      final inputWidth =
+          fieldWidth ??
+          toolbarFieldWidth(
+            context,
+            constraints.maxWidth -
+                (leading == null ? 0 : leadingWidth + pageToolbarGap),
+            fields: navigation == null ? 1 : 2,
+            buttons: actions.whereType<StewardIconButton>().length,
+          );
+      return PageFilterRow(
+        children: [
+          if (leading != null)
+            SizedBox(
+              width: math.min(leadingWidth, constraints.maxWidth),
+              child: leading,
+            ),
+          if (navigation != null)
+            SizedBox(width: inputWidth, child: navigation),
+          SizedBox(
+            width: inputWidth,
+            child: StewardField(
+              searchLabel,
+              key: searchKey,
+              showLabel: false,
+              compact: inputWidth < stewardSelectWidth,
+              // 窄手机保留完整的可访问名称；可见提示改为两个字，避免截成“筛选料…”。
+              hint: inputWidth < 110 ? '搜索' : (searchHint ?? searchLabel),
+              controller: controller,
+              onChanged: onSearchChanged,
+            ),
           ),
-        );
-        return Row(
-          children: [
-            if (navigation != null) ...[
-              Expanded(child: navigation!),
-              const SizedBox(width: StewardDensity.toolbarGap),
-              search,
-            ] else
-              // 帮助目录等没有对应页签时，搜索靠左；Flexible 允许极窄容器在
-              // 保留操作的同时收紧输入宽度，不使用无限宽或屏幕宽度猜测正文尺寸。
-              Flexible(child: search),
-            for (final action in actions) ...[
-              const SizedBox(width: StewardDensity.toolbarGap),
-              action,
-            ],
-          ],
-        );
-      },
-    ),
+          ...actions,
+        ],
+      );
+    },
   );
 }

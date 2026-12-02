@@ -44,7 +44,7 @@ class _StatisticsModel extends FixtureModel {
         'controllerIndex': 901,
         'typeIds': [1, 4],
         'typeNames': ['煮锅', '蒸锅'],
-        'cookerId': 901,
+        'cookerId': 5001,
         'metadataStatus': 'ready',
         'effect': '合成效果：烹饪时间缩短20%',
         'automationAvailability': 'StrictIdle',
@@ -144,6 +144,44 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  /// 默认收起的实物明细只通过用户可达的按钮打开；窄屏滚动时定位按钮本身。
+  Future<void> openDetails(WidgetTester tester, Finder title) async {
+    await tester.scrollUntilVisible(
+      title,
+      140,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(title);
+    await tester.pumpAndSettle();
+    await tester.tap(title);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('相同缺锅原因合并桌数，旧需求不计入当前统计', (tester) async {
+    final model = _StatisticsModel();
+    addTearDown(model.dispose);
+    final orders = [
+      for (var desk = 0; desk < 3; desk++)
+        {
+          'traceId': 'N-$desk',
+          'orderKey': 'ptr:$desk',
+          'orderLifecycleSequence': desk + 1,
+          'deskCode': desk,
+        },
+    ];
+    object(model.snapshot['normalBusiness'])['orders'] = orders;
+    model.recommendations['normalOrderDetailPlans'] = [
+      for (final (index, order) in orders.indexed)
+        {'order': order, 'blockReason': index < 2 ? '缺少蒸锅' : '缺少烧烤架'},
+    ];
+    await mount(tester, model, ServiceStatisticsPage(model));
+    expect(find.text('2 桌缺少蒸锅、1 桌缺少烧烤架'), findsOneWidget);
+    model.business['isCurrent'] = false;
+    model.publish();
+    await tester.pumpAndSettle();
+    expect(find.text('制作受阻'), findsNothing);
+  });
 
   testWidgets('订单数消费即时现场，未知与断线不显示旧统计', (tester) async {
     final model = _StatisticsModel();
@@ -426,7 +464,7 @@ void main() {
 
   for (final width in [1280.0, 627.0, 390.0]) {
     for (final scale in [1.0, 1.5]) {
-      testWidgets('统计表在$width/$scale指标卡等高且图片不用实例ID', (tester) async {
+      testWidgets('统计表在$width/$scale指标卡等高且多功能锅只显示实物型号图', (tester) async {
         final model = _StatisticsModel(desktop: width != 390);
         addTearDown(model.dispose);
         await mount(
@@ -463,11 +501,15 @@ void main() {
           ['经营概况', '当前厨具', '在场稀客', '自动化拟分配'],
         );
         expect(find.text('尚未取得在场稀客列表。'), findsOneWidget);
+        await openDetails(tester, find.text('厨具明细 · 2 台，1 台可用'));
         final section = find.widgetWithText(Section, '当前厨具');
         final images = tester.widgetList<EntityImage>(
           find.descendant(of: section, matching: find.byType(EntityImage)),
         );
-        expect(images.map((image) => image.id), [1, 4, null]);
+        expect(images.map((image) => (image.kind, image.id)), [
+          (EntityImageKind.cookerModel, 5001),
+          (EntityImageKind.cooker, null),
+        ]);
         expect(find.text('空闲可用'), findsOneWidget);
         expect(find.text('制作中'), findsOneWidget);
         expect(
@@ -546,6 +588,7 @@ void main() {
         scale: 1.5,
         dark: true,
       );
+      await openDetails(tester, find.text('厨具明细 · 2 台，1 台可用'));
       final owner = find.byKey(const ValueKey('service-cooker-0'));
       await tester.scrollUntilVisible(
         owner,
@@ -661,6 +704,8 @@ void main() {
       width: 390,
       scale: 1.5,
     );
+    expect(find.byType(CurrentCookerRow), findsNothing);
+    await openDetails(tester, find.text('厨具明细 · ${reasons.length} 台，0 台可用'));
     expect(find.byType(CurrentCookerRow), findsNWidgets(reasons.length));
     for (final text in reasons.values) expect(find.text(text), findsOneWidget);
     expect(find.text('暂不可用'), findsNothing);
@@ -678,10 +723,84 @@ void main() {
         matching: find.byType(EntityImage),
       ),
     );
-    expect(images.map((item) => item.id), everyElement(3));
+    expect(
+      images.map((item) => (item.kind, item.id)),
+      everyElement((EntityImageKind.cookerModel, 9001)),
+    );
     expect(model.writes, isEmpty);
     expect(tester.takeException(), isNull);
   });
+
+  for (final width in [390.0, 1280.0]) {
+    testWidgets('统计在 ${width}px 区分现场 BUFF、共享开关和实物参数', (tester) async {
+      final model = _StatisticsModel(desktop: width > 640);
+      addTearDown(model.dispose);
+      model.catalog['foodTagIdMap'] = {'1': '水产'};
+      model.runtime['nightCookingRules'] = {
+        'status': 'ready',
+        'freeCook': true,
+        'quickCook': true,
+        'cookTimingAvailable': true,
+        'cookTimeModifiers': [
+          {
+            'cookerTypeId': 5,
+            'tagId': -100,
+            'multiplier': 0.001,
+            'conditional': false,
+          },
+        ],
+        'reorderAvailable': true,
+        'orderCycleRate': 1,
+        'reorderModifiers': [
+          {'cookerTypeId': 0, 'tagId': 1, 'bonus': 0.03, 'conditional': true},
+        ],
+        'activeTimedBuffIds': [141],
+        'lockedRecipeIds': [101],
+        'sealedIngredientIds': [2],
+        'evaluationFloors': <DataMap>[],
+      };
+      final cookers = records(model.runtime['placedCookers']);
+      cookers.first['nativeEffect'] = {
+        'behavior': 'DefaultSeries',
+        'baseTimeMultiplier': .8,
+        'baseReorderBonus': .3,
+      };
+      await mount(
+        tester,
+        model,
+        ServiceStatisticsPage(model),
+        width: width,
+        scale: 1.5,
+      );
+      expect(find.text('料理台 ×0.001'), findsNothing);
+      await openDetails(tester, find.textContaining('营业 BUFF · '));
+      for (final fact in [
+        '料理台 ×0.001',
+        '免耗',
+        '全部厨具 · 水产 · 有附加条件 +3 个百分点',
+        '海鲜味噌汤',
+        '蘑菇',
+        '恶灵缠怨',
+      ]) {
+        expect(find.text(fact), findsOneWidget);
+      }
+      // 推荐停用后原始游戏规则仍可核对；只读统计不得自行触发任何保存或游戏动作。
+      model.profile = {...model.profile, 'buffEffectsModuleEnabled': false};
+      model.publish();
+      await tester.pumpAndSettle();
+      expect(find.text('营业 BUFF · 推荐已停用'), findsOneWidget);
+      expect(find.text('料理台 ×0.001'), findsOneWidget);
+      await openDetails(tester, find.text('厨具明细 · 2 台，1 台可用'));
+      expect(find.text('基础耗时 ×0.8 · 基础续单 +30 个百分点'), findsOneWidget);
+      model.connected = false;
+      model.publish();
+      await tester.pumpAndSettle();
+      expect(find.text('料理台 ×0.001'), findsNothing);
+      expect(find.byType(CurrentCookerRow), findsNothing);
+      expect(model.writes, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('统计Tab位于专注右侧，返回保留原筛选且订单顶部无厨具汇总', (tester) async {
     final model = _StatisticsModel();

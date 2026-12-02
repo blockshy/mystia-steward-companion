@@ -212,7 +212,7 @@ void main() {
       await unchangedAcrossRefreshes(tester, model, inventory);
       await tap(tester, inventory);
       expect(tester.widget<FCheckbox>(inventory).value, isTrue);
-      expect(find.text('已选 1 项'), findsOneWidget);
+      expect(find.bySemanticsLabel('设置已选食材 1 项'), findsOneWidget);
       await unchangedAcrossRefreshes(tester, model, inventory);
 
       // 等值通知静默不等于冻结控件：真实等待状态必须继续撤下操作回调，结束后

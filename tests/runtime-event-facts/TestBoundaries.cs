@@ -4,7 +4,16 @@ namespace UnityEngine { internal static class Time { internal static float realt
 namespace MystiaStewardCompanion.Core
 {
     internal sealed class DataRepository { }
-    internal sealed class RecommendationState { internal int Value; internal bool PlacedCookerSnapshotComplete = true; }
+    internal sealed record NightCookingRules(string Signature)
+    {
+        internal static readonly NightCookingRules Inactive = new("inactive");
+    }
+    internal sealed class RecommendationState
+    {
+        internal int Value;
+        internal bool PlacedCookerSnapshotComplete = true;
+        internal NightCookingRules NightCookingRules = NightCookingRules.Inactive;
+    }
 }
 namespace MystiaStewardCompanion.LocalApi
 {
@@ -41,10 +50,15 @@ namespace MystiaStewardCompanion.Save
         }
     }
     internal static class RuntimeCookingGenerationTracker { internal static long ChangeVersion; }
+    internal static class RuntimeNightCookingRuleReader
+    {
+        internal static Core.NightCookingRules Current = new("ready");
+        internal static Core.NightCookingRules Read() => Current;
+    }
     internal static class RuntimeRecommendationStateFacts
     {
         internal static Core.RecommendationState Clone(Core.RecommendationState source) => new()
-        { Value = source.Value, PlacedCookerSnapshotComplete = source.PlacedCookerSnapshotComplete };
+        { Value = source.Value, PlacedCookerSnapshotComplete = source.PlacedCookerSnapshotComplete, NightCookingRules = source.NightCookingRules };
     }
     internal static class RuntimePerformanceDiagnostics
     {
@@ -115,7 +129,7 @@ namespace MystiaStewardCompanion.Ui
             CompleteInventoryReconciliation(full);
             if (!changedOnly) BaseDomainReads++;
             if (cookers) CookerReads++;
-            RememberRuntimeFacts(new RecommendationState(), completeRuntimeRead: !changedOnly);
+            RememberRuntimeFacts(new RecommendationState { NightCookingRules = SampleNightRules() }, completeRuntimeRead: !changedOnly);
             CompleteCookerFactRead(cookerVersion, cookers, complete: true);
             _lastRuntimeReadUtc = DateTime.UtcNow;
             return true;

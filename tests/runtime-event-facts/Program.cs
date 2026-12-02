@@ -119,4 +119,17 @@ d.Tick(27.3f, 44); d.Tick(27.6f, 45);
 Check(d.Attempts == beforeCommittedWait && d.Pending, "事件入口绕过已提交事实读取的失败退避");
 d.CommittedPending(false); d.Tick(28, 46);
 Check(d.Attempts == beforeCommittedWait + 1 && !d.Pending, "提交后专用重采退出后事件未能恢复");
+// 没有订单/库存事件时也应看到 BUFF 生效、消失或未知；重复采样期间不得再触发刷新。
+var ruleCheck = new StewardOverlayController();
+ruleCheck.Tick(50, 1);
+var beforeRule = ruleCheck.Attempts;
+RuntimeNightCookingRuleReader.Current = new("buff-24");
+ruleCheck.Tick(50.6f, 2);
+Check(ruleCheck.Attempts == beforeRule + 1 && ruleCheck.BaseDomainReads == 1 && ruleCheck.CookerReads == 1,
+    "单独 BUFF 变化必须窄刷新，且不能重读厨具");
+ruleCheck.Tick(51.2f, 3);
+Check(ruleCheck.Attempts == beforeRule + 1, "相同规则的时钟采样不应触发刷新");
+RuntimeNightCookingRuleReader.Current = new("unavailable");
+ruleCheck.Tick(51.8f, 4);
+Check(ruleCheck.Attempts == beforeRule + 2, "现场规则不可读必须立即撤回上一份规则");
 Console.WriteLine($"PASS event facts: {checks} assertions; production scheduling, deadlines, invalidation, projection reuse; no native game execution.");

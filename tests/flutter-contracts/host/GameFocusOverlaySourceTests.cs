@@ -21,7 +21,11 @@ internal static partial class GameFocusOverlayContractTests
              ""currentValue"":2,""maxValue"":100,""targetValue"":80,""currentAnger"":1,""targetTimeProgress"":0.2}"));
         snapshot = Mutate(snapshot, node => node["recommendationState"] = JsonNode.Parse(@"
             {""popularityTagsAvailable"":true,""popularFoodTags"":[""甜"",""素""],""popularHateFoodTags"":[""肉""],
-             ""popularBeverageTags"":[""水果""],""popularHateBeverageTags"":[""高酒精""]}"));
+             ""popularBeverageTags"":[""水果""],""popularHateBeverageTags"":[""高酒精""],
+             ""nightCookingRules"":{""status"":""ready"",""activeTimedBuffIds"":[24]},
+             ""placedCookerSnapshotComplete"":true,""placedCookers"":[{""cookerId"":6,""couldOpen"":true,""typeNames"":[""煮锅""],""typeIds"":[1],
+               ""nativeEffect"":{""behavior"":""DefaultSeries"",""baseTimeMultiplier"":1,""baseReorderBonus"":0.3,
+               ""extraTimeMultiplier"":1,""meatTimeMultiplier"":1,""extraReorderBonus"":0,""meatTagId"":0}}]}"));
         var authority = new CompanionAuthorityDisplayScope("scope-registry", 7, 4, "profile-hash");
         GameFocusOverlaySourceScope Scope(LocalApiSnapshot live) => GameFocusOverlaySourceScope.FromSnapshot(live, authority, "catalog-body");
         var scope = Scope(snapshot);
@@ -44,6 +48,12 @@ internal static partial class GameFocusOverlayContractTests
             node => node["recommendationState"]!["popularHateFoodTags"] = new JsonArray("咸"),
             node => node["recommendationState"]!["popularBeverageTags"] = new JsonArray("低酒精"),
             node => node["recommendationState"]!["popularHateBeverageTags"] = new JsonArray("苦"),
+            node => node["recommendationState"]!["nightCookingRules"]!["activeTimedBuffIds"] = new JsonArray(62),
+            node => node["recommendationState"]!["placedCookerSnapshotComplete"] = false,
+            node => node["recommendationState"]!["placedCookers"]![0]!["cookerId"] = 7,
+            node => node["recommendationState"]!["placedCookers"]![0]!["challengeLocked"] = true,
+            node => node["recommendationState"]!["placedCookers"]![0]!["nativeEffect"]!["baseReorderBonus"] = 0.1,
+            node => node["recommendationState"]!["placedCookers"]![0]!["typeIds"] = new JsonArray(1, 2),
             node => node["specialBusiness"]!["active"] = false,
             node => node["specialBusiness"]!["challengeTypeAvailable"] = false,
             node => node["specialBusiness"]!["challengeType"] = "changed-challenge",
@@ -88,6 +98,15 @@ internal static partial class GameFocusOverlayContractTests
             node => node["capturedAtUtc"] = DateTime.UtcNow,
             node => node["snapshotSignature"] = "observation-only",
             node => node["recommendationState"]!["popularFoodTags"] = new JsonArray("素", "甜", "甜"),
+            node => node["recommendationState"]!["placedCookers"]![0]!["automationAvailable"] = true,
+            node => {
+                // 复制同型号的原生资产，换到不同格位并切换忙闲。来源应等价，继续显示已生成的整单方案。
+                var pots = node["recommendationState"]!["placedCookers"]!.AsArray();
+                var second = Clone(pots[0])!;
+                second["automationAvailable"] = false;
+                second["gridPosition"] = new JsonObject { ["x"] = 10 };
+                pots.Add(second);
+            },
             node => node["specialBusiness"]!["currentAnger"] = 50,
             node => node["specialBusiness"]!["targetTimeProgress"] = 0.9,
             node => node["specialBusiness"]!["error"] = "diagnostic-only",
@@ -173,6 +192,7 @@ internal static partial class GameFocusOverlayContractTests
             Check(server.CompleteFocusDisplayForTest(frame, result), "已验证完成结果未接受。");
             var accepted = server.FocusOverlayPlans;
             Check(accepted.SourceScope == scope, "业务发布与实时完整作用域不匹配。");
+            Check(!accepted.RareColorBand && !accepted.NormalColorBand, "总开关关闭时仍发布了订单色条。");
 
             // 更晚业务结果已经被接受后，再让旧准备结果走完成路径；它不得覆盖新投影。
             var newer = Mutate(observation, node => node["capturedAtUtc"] = DateTime.UtcNow.AddSeconds(1));
@@ -195,6 +215,26 @@ internal static partial class GameFocusOverlayContractTests
                 "配置变更前的计算继续发布到了新作用域。");
             var display = GameFocusOverlayProjection.Compose(newer, newest, new() { Enabled = true }, sourceScope: changedScope);
             Check(display.Rows.Count == 2 && display.Rows.All(row => row.Text().Contains("加载中…")), "配置变化没有保留现场订单并使用占位。");
+            // 使用真实权威配置提交和后台发布，再按种类从投影读回。既验证分类和分项的独立性，
+            // 也保证默认关闭的原生 HUD/世界标记不会阻止新色条设置独立生效。
+            profile["gameUiEnabled"] = true;
+            foreach (var (rareKind, normalKind, rareBand, normalBand) in new[] {
+                (true, true, true, false), (true, true, false, true), (false, true, true, true) })
+            {
+                profile["rareGameUiEnabled"] = rareKind; profile["normalGameUiEnabled"] = normalKind;
+                profile["rareOrderColorBandEnabled"] = rareBand; profile["normalOrderColorBandEnabled"] = normalBand;
+                state = authority.UpdatePrimaryProfile(client, new() { ProtocolVersion = 1,
+                    ProfileSchemaVersion = CompanionDeviceAuthorityStore.ProfileSchemaVersion,
+                    ExpectedAuthorityRevision = state.AuthorityRevision, ExpectedProfileRevision = state.ActiveProfileRevision,
+                    Profile = JsonSerializer.SerializeToElement(profile) }, DateTime.UtcNow);
+                var nextFrame = server.CaptureFocusFrameForTest();
+                Check(server.CompleteFocusDisplayForTest(nextFrame, result), "最新订单色条配置未获发布。");
+                var rows = GameFocusOverlayProjection.Compose(newer, server.FocusOverlayPlans, new() { Enabled = true },
+                    sourceScope: server.ReadFocusOverlaySourceScope(newer)).Rows;
+                Check(rows.Single(row => row.Badges[0].Text == "稀客").ShowColorBand == (rareKind && rareBand)
+                    && rows.Single(row => row.Badges[0].Text == "普客").ShowColorBand == (normalKind && normalBand),
+                    "游戏内卡片未按主设备的分类和色条开关分别绘制。");
+            }
             server.SetRuntimeDataJson("{\"isComplete\":true,\"version\":2}");
             Check(server.ReadFocusOverlaySourceScope(newer) != changedScope, "目录先更新时轻量来源未变化。");
             var blockedSource = Mutate(newer, node => node["specialBusiness"] = JsonSerializer.SerializeToNode(
@@ -218,6 +258,8 @@ internal static partial class GameFocusOverlayContractTests
             "rareRecipeVariantEnabled", "normalRecipeVariantEnabled", "rareCookerHighlightEnabled", "normalCookerHighlightEnabled",
             "rareSeatHighlightEnabled", "normalSeatHighlightEnabled", "rareOrderHighlightEnabled", "normalOrderHighlightEnabled" };
         var profile = new JsonObject(); foreach (var field in fields) profile[field] = false;
+        profile["rareOrderColorBandEnabled"] = true; profile["normalOrderColorBandEnabled"] = true;
+        profile["cookerEffectsModuleEnabled"] = true; profile["buffEffectsModuleEnabled"] = true;
         foreach (var field in new[] { "autoRareConcurrency", "autoNormalConcurrency", "autoMaxStepRetries", "recipeVariantLimitPerBase" }) profile[field] = 1;
         profile["autoMaxRollbacks"] = 0;
         profile["rareOrderHighlightPalette"] = new JsonArray("#FF8800", "#FFCC44");
@@ -225,10 +267,10 @@ internal static partial class GameFocusOverlayContractTests
         profile["managedRareGuestIds"] = new JsonArray();
         profile["rareGuestParticipationAutoResumeEnabled"] = false; profile["rareGuestParticipationAutoResumeThresholdPercent"] = 30; profile["rareGuestParticipationAutoResumePosition"] = "tail"; profile["recommendationBudgetPolicy"] = "block";
         profile["recommendationExclusions"] = new JsonObject { ["excludedIngredientIds"] = new JsonArray(), ["excludedBeverageIds"] = new JsonArray() };
-        var keys = new[] { "foodPreference", "beveragePreference", "negativeRisk", "extraCount", "resourcePressure", "totalCost", "profit", "beverageStock" };
+        var keys = new[] { "foodPreference", "beveragePreference", "negativeRisk", "extraCount", "resourcePressure", "totalCost", "profit", "beverageStock", "cookTime", "reorderChance" };
         profile["recommendationSortProfile"] = new JsonObject { ["preset"] = "custom", ["objectives"] = new JsonArray(keys.Select(key =>
-            (JsonNode)new JsonObject { ["key"] = key, ["enabled"] = true, ["weight"] = 50,
-                ["direction"] = key is "negativeRisk" or "extraCount" or "resourcePressure" or "totalCost" ? "asc" : "desc" }).ToArray()) };
+            (JsonNode)new JsonObject { ["key"] = key, ["enabled"] = true, ["weight"] = key == "reorderChance" ? 0 : 50,
+                ["direction"] = key is "negativeRisk" or "extraCount" or "resourcePressure" or "totalCost" or "cookTime" ? "asc" : "desc" }).ToArray()) };
         return profile;
     }
 }

@@ -264,11 +264,22 @@ Check(allocation == 0, $"无变化热帧产生{allocation}字节分配");
 // 但顺序变化必须上传新网格；仍存活厨具不重建对象或再次读回图像。
 var chronologicalColors = new[] { new RuntimeTargetHighlightColor(95, 172, 211), new RuntimeTargetHighlightColor(255, 219, 46),
     new RuntimeTargetHighlightColor(249, 115, 115), new RuntimeTargetHighlightColor(124, 203, 138) };
-RuntimeUiTargetSnapshot ChronologicalTarget(int slot, long lifecycle, RuntimeTargetHighlightColor color, int cookerType = 1) => new(
+RuntimeUiTargetSnapshot ChronologicalTarget(int slot, long lifecycle, RuntimeTargetHighlightColor color, int cookerType = 1,
+    int[]? eligibleModels = null) => new(
     slot < 4 ? RuntimeUiTargetKind.Rare : RuntimeUiTargetKind.Normal, color,
     false, false, true, false, false, (slot < 4 ? "R-" : "N-") + lifecycle.ToString("D4"),
     slot < 4 ? "" : "ptr:" + lifecycle.ToString("x"), lifecycle, slot, 1,
-    Array.Empty<int>(), Array.Empty<int>(), 1, cookerType, "chronological", slot);
+    Array.Empty<int>(), Array.Empty<int>(), 1, cookerType, "chronological", slot, eligibleModels);
+// 同类实物可以分别属于不同订单。空集合明确撤销本单，旧协议仍按类型工作。
+var modelTargets = new RuntimeUiTargetSetSnapshot(1, 1, new[] {
+    ChronologicalTarget(0, 1, chronologicalColors[0], eligibleModels: new[] { 5 }),
+    ChronologicalTarget(1, 2, chronologicalColors[1], eligibleModels: new[] { 0, 5 }),
+    ChronologicalTarget(2, 3, chronologicalColors[2], eligibleModels: Array.Empty<int>()),
+    ChronologicalTarget(3, 4, chronologicalColors[3]),
+});
+Check((int)modelTargets.GetCookerClaims(1, 5) == 11 && (int)modelTargets.GetCookerClaims(1, 0) == 10
+    && (int)modelTargets.GetCookerClaims(1, -1) == 8 && (int)modelTargets.GetCookerClaims(4, 5) == 0,
+    "实物锅只有满足该单许可的型号才显示对应颜色");
 void AssertDisplayOrder(RuntimeTargetHighlightColor[] expected, string message)
 {
     for (var index = 0; index < expected.Length; index++)

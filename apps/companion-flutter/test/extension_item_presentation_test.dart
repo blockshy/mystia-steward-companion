@@ -14,6 +14,7 @@ import 'package:mystia_steward_companion/ui/inventory_item.dart';
 import 'package:mystia_steward_companion/ui/semantic_tag.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
+import 'support/select_option.dart';
 import 'support/fixture_model.dart';
 
 /// 所有条目均为明确的合成 DTO；只验证展示、排序与写入边界，不连接真实游戏。
@@ -249,13 +250,7 @@ void main() {
         final model = _ToolsModel();
         await open(tester, model, width: width, scale: scale);
         // 单层状态筛选同时决定所需来源；此用例只查看可完成条目的字段。
-        await tap(
-          tester,
-          find.descendant(
-            of: find.byKey(const ValueKey('mission-status-filter')),
-            matching: find.text('可完成'),
-          ),
-        );
+        await chooseSelectValue(tester, 'mission-status-select', 'fulfilled');
         expect(find.byType(DenseListDetail), findsNothing);
         expect(find.byType(SemanticTag), findsNothing);
         expect(find.byType(OrderTag), findsNothing);
@@ -279,7 +274,7 @@ void main() {
         expect(find.text('接取人'), findsOneWidget);
         expect(find.text('synthetic-receiver'), findsOneWidget);
         expect(find.text('合成神社 · 合成竹林'), findsOneWidget);
-        await tap(tester, find.text('可接取'));
+        await chooseSelectValue(tester, 'mission-status-select', 'available');
         expect(find.text('满足条件触发'), findsOneWidget);
         expect(find.text('羁绊检查点'), findsOneWidget);
         expect(find.text('演出后'), findsOneWidget);
@@ -319,7 +314,7 @@ void main() {
     List<String> names() => tester
         .widgetList<InventoryItem>(
           find.descendant(
-            of: find.byKey(const ValueKey('inventory-items')),
+            of: find.byKey(const ValueKey('inventory-items-ingredient')),
             matching: find.byType(InventoryItem),
           ),
         )
@@ -327,16 +322,28 @@ void main() {
         .toList();
     expect(names(), ['A材料', 'B材料', 'C材料', 'D材料']);
     await tap(tester, find.text('B材料'));
-    await tap(tester, find.byKey(const ValueKey('inventory-sort-quantity')));
+    await tap(
+      tester,
+      find.byKey(const ValueKey('inventory-sort-ingredient-quantity')),
+    );
     expect(names(), ['A材料', 'B材料', 'C材料', 'D材料']);
-    await tap(tester, find.byKey(const ValueKey('inventory-sort-quantity')));
+    await tap(
+      tester,
+      find.byKey(const ValueKey('inventory-sort-ingredient-quantity')),
+    );
     expect(names(), ['C材料', 'B材料', 'A材料', 'D材料']);
-    expect(find.text('已选 1 项'), findsOneWidget);
-    await tap(tester, find.byKey(const ValueKey('inventory-sort-name')));
-    await tap(tester, find.byKey(const ValueKey('inventory-sort-name')));
+    expect(find.bySemanticsLabel('设置已选食材 1 项'), findsOneWidget);
+    await tap(
+      tester,
+      find.byKey(const ValueKey('inventory-sort-ingredient-name')),
+    );
+    await tap(
+      tester,
+      find.byKey(const ValueKey('inventory-sort-ingredient-name')),
+    );
     expect(names(), ['D材料', 'C材料', 'B材料', 'A材料']);
     expect(model.writes, isEmpty);
-    await tap(tester, find.text('设置已选 1 项'));
+    await tap(tester, find.byKey(const ValueKey('inventory-bulk-confirm')));
     await tap(tester, find.text('确认'));
     expect(model.writes.single.$2, {
       'type': 'ingredient',

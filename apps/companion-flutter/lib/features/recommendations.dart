@@ -17,6 +17,7 @@ import 'service_order_plan_limit.dart';
 import 'custom_recipes.dart';
 import 'recommendation_preferences.dart';
 import 'recommendation_browser_support.dart';
+import 'profile_controls.dart';
 
 /// 推荐页向 C# 提交最小选择条件；排序、预算和加料组合始终使用服务器计算结果。
 class RecommendationsPage extends StatefulWidget {
@@ -32,6 +33,7 @@ class _RecommendationsPageState extends State<RecommendationsPage>
   String tab = 'normal';
   String place = '妖怪兽道';
   bool _followPlace = true;
+  bool _tagsExpanded = false;
   int? customerId;
   // 点单标签只能来自当前稀客目录。状态归页面所有，切换页签后返回仍显示同一组选项。
   // 名称筛选仍使用控制器，避免输入框卸载重建后显示为空、实际却按旧文字过滤。
@@ -45,7 +47,7 @@ class _RecommendationsPageState extends State<RecommendationsPage>
   String? submittedQuery;
   String get queryKey => tab == 'normal'
       ? 'normal/$place'
-      : 'rare/$customerId/$foodTag/$beverageTag/${_showPlans ? 'plans' : 'items'}';
+      : 'rare/$customerId/$foodTag/$beverageTag';
   String? _scheduledQuery;
   Timer? _queryDebounce;
   int _queryGeneration = 0;
@@ -177,15 +179,143 @@ class _RecommendationsPageState extends State<RecommendationsPage>
       model.connected &&
       boundary == _selectionBoundary;
 
-  Widget _placeSelector() {
+  /// 同时计算查询条件、结果分类和搜索的可用宽度。常见手机优先显示客人和结果；
+  /// 当五个文字框的最小可读宽度无法满足时，两个点单标签通过同排按钮展开。
+  /// 展开只影响布局，继续使用原有查询值、身份边界与搜索控制器。
+  Widget _toolbar(BuildContext context, double width) {
+    final rare = tab == 'rare';
+    // 稀客始终预留完整方案的显示设置，切换参考页时不突然挪动其余条件。
+    final fullWidth = toolbarFieldWidth(context, width, fields: 5, buttons: 1);
+    final foldTags =
+        rare &&
+        5 * fullWidth + stewardControlHeight(context) + 5 * pageToolbarGap >
+            width + .01;
+    final fieldWidth = !rare || foldTags
+        ? toolbarFieldWidth(context, width, fields: 3, buttons: 2)
+        : fullWidth;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: pageToolbarGap,
+          children: [
+            _queryFilters(
+              context,
+              fieldWidth.floorToDouble(),
+              foldTags: foldTags,
+            ),
+            _resultToolbar(fieldWidth.floorToDouble()),
+          ],
+        ),
+        if (foldTags && _tagsExpanded)
+          PageFilterRow(
+            children: [
+              _tagSelector(food: true, width: stewardSelectWidth),
+              _tagSelector(food: false, width: stewardSelectWidth),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _queryFilters(
+    BuildContext context,
+    double width, {
+    required bool foldTags,
+  }) => PageFilterRow(
+    children: [
+      if (tab == 'normal') ...[
+        // 视觉顺序和焦点遍历均由控件顺序决定。固定顺序后，同排或窄屏换行时
+        // 均可先查看偏好，再切换跟随，最后选择地点。
+        StewardIconButton(
+          label: '客群偏好',
+          icon: FLucideIcons.users,
+          key: const ValueKey('normal-customer-preferences'),
+          onPressed: widget.active && _normalPlaces.contains(place)
+              ? () => showNormalCustomerPreferences(context, model, place)
+              : null,
+        ),
+        StewardIconButton(
+          key: const ValueKey('normal-follow-place'),
+          label: _followPlace ? '固定当前地点（正在跟随）' : '恢复跟随经营地点',
+          icon: _followPlace ? FLucideIcons.locateFixed : FLucideIcons.locate,
+          onPressed: widget.active && model.connected
+              ? () => setState(() {
+                  _followPlace = !_followPlace;
+                  _reconcilePlace();
+                })
+              : null,
+        ),
+        _placeSelector(width),
+      ] else ...[
+        _customerSelector(width),
+        if (foldTags)
+          Semantics(
+            expanded: _tagsExpanded,
+            child: StewardIconButton(
+              key: const ValueKey('rare-order-tag-filters'),
+              label:
+                  '${_tagsExpanded ? '收起' : '展开'}点单条件 · 料理 $foodTag · 酒水 $beverageTag',
+              icon: _tagsExpanded
+                  ? FLucideIcons.chevronUp
+                  : FLucideIcons.listFilter,
+              onPressed: () => setState(() => _tagsExpanded = !_tagsExpanded),
+            ),
+          )
+        else ...[
+          _tagSelector(food: true, width: width),
+          _tagSelector(food: false, width: width),
+        ],
+      ],
+    ],
+  );
+
+  /// 结果分类、名称搜索和本机显示数量形成第二组，整个分组可以移动到下一行。
+  Widget _resultToolbar(double width) => PageToolbar(
+    key: const ValueKey('recommendation-results-toolbar'),
+    fieldWidth: width,
+    controller: searchInput,
+    searchLabel: _searchHint,
+    searchKey: const ValueKey('recommendation-name-filter'),
+    onSearchChanged: (_) => setState(() {}),
+    actions: [
+      if (_showPlans)
+        ServiceOrderPlanLimitButton(model, PlanDisplayScope.recommendation),
+      if (model.connected &&
+          _desiredQuery != null &&
+          _currentQueryError.isNotEmpty)
+        StewardButton('重试', onPressed: _querying ? null : _retryQuery),
+    ],
+    // 结果类别属于本机浏览状态。查询仍由客人、地点、点单
+    // 条件驱动；切换类别不会重发请求或写入共享偏好。
+    navigation: StewardSelect<String>(
+      key: const ValueKey('recommendation-result-category'),
+      label: '结果类别',
+      showLabel: false,
+      enabled: widget.active,
+      boundary: (model.connectionVersion, widget.active, tab),
+      items: tab == 'rare'
+          ? const {'plans': '完整方案', 'recipes': '料理参考', 'beverages': '酒水参考'}
+          : const {'recipes': '料理', 'beverages': '酒水'},
+      value: category,
+      onChanged: (next) => setState(() {
+        if (tab == 'rare') {
+          _rareCategory = next;
+        } else {
+          _normalCategory = next;
+        }
+      }),
+    ),
+  );
+
+  Widget _placeSelector(double width) {
     final boundary = _selectionBoundary;
     return SizedBox(
-      width: stewardSelectWidth,
+      width: width,
       child: StewardSelect<String>(
         key: const ValueKey('normal-place-selector'),
         label: '经营地点',
         hint: '选择经营地点',
-        formatSelected: (name) => '地点：$name',
         showLabel: false,
         searchable: true,
         items: {for (final name in _normalPlaces) name: name},
@@ -205,10 +335,10 @@ class _RecommendationsPageState extends State<RecommendationsPage>
     );
   }
 
-  Widget _customerSelector() {
+  Widget _customerSelector(double width) {
     final boundary = _selectionBoundary;
     return SizedBox(
-      width: stewardSelectWidth,
+      width: width,
       child: StewardSelect<int>(
         key: const ValueKey('rare-customer-selector'),
         itemLeading: (id) => EntityImage(
@@ -240,10 +370,10 @@ class _RecommendationsPageState extends State<RecommendationsPage>
     );
   }
 
-  Widget _tagSelector({required bool food}) {
+  Widget _tagSelector({required bool food, required double width}) {
     final boundary = _selectionBoundary;
     return SizedBox(
-      width: stewardSelectWidth,
+      width: width,
       child: StewardSelect<String>(
         key: ValueKey(
           food ? 'rare-food-tag-selector' : 'rare-beverage-tag-selector',
@@ -342,7 +472,9 @@ class _RecommendationsPageState extends State<RecommendationsPage>
         customerId: customerId,
         foodTag: foodTag,
         beverageTag: beverageTag,
-        includeDisplayPlans: _showPlans,
+        // 稀客同一返回值包含完整搭配和两份单品榜。一次条件查询同时获得三种展示，
+        // 后续浏览只切当前列表；普客查询沿用仅含两份单品榜的协议。
+        includeDisplayPlans: tab == 'rare',
       );
     } catch (cause) {
       if (mounted && generation == _queryGeneration && desired == _desiredQuery)
@@ -458,112 +590,30 @@ class _RecommendationsPageState extends State<RecommendationsPage>
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                if (tab == 'normal')
-                                  PageFilterRow(
-                                    children: [
-                                      // 与稀客条件使用同一个标准行；手机上只收紧选择器，
-                                      // 保留跟随和偏好操作的完整命中区，切换页签不改变首行基线。
-                                      Flexible(child: _placeSelector()),
-                                      StewardIconButton(
-                                        key: const ValueKey(
-                                          'normal-follow-place',
-                                        ),
-                                        label: _followPlace
-                                            ? '固定当前地点（正在跟随）'
-                                            : '恢复跟随经营地点',
-                                        icon: _followPlace
-                                            ? FLucideIcons.locateFixed
-                                            : FLucideIcons.locate,
-                                        onPressed:
-                                            widget.active && model.connected
-                                            ? () => setState(() {
-                                                _followPlace = !_followPlace;
-                                                _reconcilePlace();
-                                              })
-                                            : null,
-                                      ),
-                                      StewardButton(
-                                        '客群偏好',
-                                        key: const ValueKey(
-                                          'normal-customer-preferences',
-                                        ),
-                                        onPressed:
-                                            widget.active &&
-                                                _normalPlaces.contains(place)
-                                            ? () =>
-                                                  showNormalCustomerPreferences(
-                                                    context,
-                                                    model,
-                                                    place,
-                                                  )
-                                            : null,
-                                      ),
-                                    ],
+                                _toolbar(context, constraints.maxWidth),
+                                // 扁平料理榜允许同菜占多行。这个共享上限只在对应的
+                                // 结果页编辑，完整搭配和每个页面的本机显示数量各自独立。
+                                if (tab == 'rare' && category == 'recipes')
+                                  IntegerSetting(
+                                    key: const ValueKey(
+                                      'recipeVariantLimitPerBase',
+                                    ),
+                                    title: '同一道菜最多列几种做法',
+                                    unit: ' 种',
+                                    resetKey: profileControlBoundary(model),
+                                    value:
+                                        (model.profile['recipeVariantLimitPerBase']
+                                                as num?)
+                                            ?.toInt() ??
+                                        1,
+                                    min: 1,
+                                    max: 8,
+                                    onSave: widget.active && model.canEdit
+                                        ? (value) => model.updateProfile({
+                                            'recipeVariantLimitPerBase': value,
+                                          })
+                                        : null,
                                   ),
-                                if (tab == 'rare')
-                                  PageFilterRow(
-                                    // 同一行按正文宽度等分收紧；不靠缩小字体或触屏点击高度
-                                    // 挤入手机。每个条件保留可搜索下拉及独立读屏名称。
-                                    children: [
-                                      Flexible(child: _customerSelector()),
-                                      Flexible(child: _tagSelector(food: true)),
-                                      Flexible(
-                                        child: _tagSelector(food: false),
-                                      ),
-                                    ],
-                                  ),
-                                // 浏览类型与搜索属于结果工具栏；业务页签和查询动作不再混用同一组按钮。
-                                PageToolbar(
-                                  key: const ValueKey(
-                                    'recommendation-results-toolbar',
-                                  ),
-                                  controller: searchInput,
-                                  searchLabel: _searchHint,
-                                  searchKey: const ValueKey(
-                                    'recommendation-name-filter',
-                                  ),
-                                  onSearchChanged: (_) => setState(() {}),
-                                  actions: [
-                                    if (_showPlans)
-                                      ServiceOrderPlanLimitButton(
-                                        model,
-                                        PlanDisplayScope.recommendation,
-                                      ),
-                                    if (model.connected &&
-                                        _desiredQuery != null &&
-                                        _currentQueryError.isNotEmpty)
-                                      StewardButton(
-                                        '重试',
-                                        onPressed: _querying
-                                            ? null
-                                            : _retryQuery,
-                                      ),
-                                  ],
-                                  navigation: tab == 'custom'
-                                      ? null
-                                      : WorkspaceTabs<String>(
-                                          horizontalScroll: true,
-                                          items: tab == 'rare'
-                                              ? const {
-                                                  'plans': '完整方案',
-                                                  'recipes': '料理参考',
-                                                  'beverages': '酒水参考',
-                                                }
-                                              : const {
-                                                  'recipes': '料理',
-                                                  'beverages': '酒水',
-                                                },
-                                          inToolbar: true,
-                                          value: category,
-                                          onChanged: (next) => setState(() {
-                                            if (tab == 'rare') {
-                                              _rareCategory = next;
-                                            } else {
-                                              _normalCategory = next;
-                                            }
-                                          }),
-                                        ),
-                                ),
                               ],
                             ),
                           ),

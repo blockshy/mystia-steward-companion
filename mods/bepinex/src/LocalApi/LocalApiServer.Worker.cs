@@ -14,6 +14,9 @@ internal sealed partial class LocalApiServer
     private long _workerCacheHits, _workerCacheMisses, _workerCacheEntries, _workerCacheBytes;
     private long _workerWindowStart, _workerWindowCount, _workerWindowAllocated, _workerWindowSent, _workerWindowReceived;
     private double _workerWindowMilliseconds;
+    // 窗内计数覆盖全部 Worker 响应，避免只看首、慢、末三个样本漏掉忙闲跳变。
+    private long _workerAvailabilityReused, _workerAvailabilityRecomputed;
+    private readonly Dictionary<string, int> _workerConcurrentInputChanges = new(StringComparer.Ordinal);
     // 每窗只保留首条、最慢和末条三个小样本，不能因为订单频繁而让诊断记录无限增长。
     private JsonObject? _workerWindowFirst, _workerWindowSlowest, _workerWindowLast;
 
@@ -86,6 +89,17 @@ internal sealed partial class LocalApiServer
             FlushWorkerDiagnostics(force: true);
         if (_workerWindowStart == 0) _workerWindowStart = Stopwatch.GetTimestamp();
         _workerWindowCount++;
+        if (J.Bool(report["sameLayoutAvailabilityChanged"]))
+        {
+            if (result.Reused) _workerAvailabilityReused++;
+            else
+            {
+                _workerAvailabilityRecomputed++;
+                // 统计全窗，而非只依赖首、末和最慢三个样本。一帧中的不同变化分别计数。
+                foreach (var field in J.Strings(report["changedRecommendationInputs"]).DefaultIfEmpty("unclassified"))
+                    _workerConcurrentInputChanges[field] = _workerConcurrentInputChanges.GetValueOrDefault(field) + 1;
+            }
+        }
         _workerWindowAllocated += (long)J.Num(report["allocatedBytes"]);
         _workerWindowSent += result.SentBodyBytes;
         _workerWindowReceived += result.DisplayJson.Length + result.SummaryJson.Length + result.DiagnosticsJson.Length;
@@ -105,6 +119,10 @@ internal sealed partial class LocalApiServer
         var report = J.Object(("schemaVersion", 1), ("requests", _workerWindowCount),
             ("workerElapsedMs", _workerWindowMilliseconds), ("workerAllocatedBytes", _workerWindowAllocated),
             ("sentBodyBytes", _workerWindowSent), ("receivedBodyBytes", _workerWindowReceived),
+            ("availabilityChangedAndReused", _workerAvailabilityReused),
+            ("availabilityChangedAndRecomputed", _workerAvailabilityRecomputed),
+            ("concurrentRecommendationChanges", new JsonObject(_workerConcurrentInputChanges.Select(entry =>
+                new KeyValuePair<string, JsonNode?>(entry.Key, JsonValue.Create(entry.Value))))),
             ("first", _workerWindowFirst), ("slowest", _workerWindowSlowest), ("last", _workerWindowLast));
         ResetWorkerDiagnosticWindow();
         AggregateModLogService.AppendSection("performance", "Worker process window", report.ToJsonString());
@@ -114,6 +132,8 @@ internal sealed partial class LocalApiServer
     {
         _workerWindowStart = _workerWindowCount = _workerWindowAllocated = _workerWindowSent = _workerWindowReceived = 0;
         _workerWindowMilliseconds = 0;
+        _workerAvailabilityReused = _workerAvailabilityRecomputed = 0;
+        _workerConcurrentInputChanges.Clear();
         _workerWindowFirst = _workerWindowSlowest = _workerWindowLast = null;
     }
 

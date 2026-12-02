@@ -16,11 +16,19 @@ class GameUiModule extends StatelessWidget {
   const GameUiModule(this.model, {super.key});
   final WorkbenchModel model;
 
-  Widget _toggle(String key, String title) => SettingToggle(
+  Widget _toggle(
+    String key,
+    String title, {
+    required String description,
+    bool enabled = true,
+  }) => SettingToggle(
     title,
     model.profile[key] == true,
     // 总开关控制执行，不控制偏好的编辑。查看设备和忙碌状态仍使用统一写入门禁。
-    model.canEdit ? (value) => model.updateProfile({key: value}) : null,
+    enabled && model.canEdit
+        ? (value) => model.updateProfile({key: value})
+        : null,
+    description: description,
     key: ValueKey(key),
   );
 
@@ -32,11 +40,43 @@ class GameUiModule extends StatelessWidget {
     return Section(
       title,
       [
-        _toggle('${prefix}GameUiPinningEnabled', '列表置顶'),
-        _toggle('${prefix}RecipeVariantEnabled', '配方变体'),
-        _toggle('${prefix}CookerHighlightEnabled', '厨具高亮'),
-        _toggle('${prefix}SeatHighlightEnabled', '座位高亮'),
-        _toggle('${prefix}OrderHighlightEnabled', '订单高亮'),
+        _toggle(
+          '${prefix}GameUiPinningEnabled',
+          '列表置顶',
+          description: '按点单顺序置顶所需料理、食材和酒水。',
+        ),
+        // 置顶关闭时保留子项的真实保存值。再次开启置顶即可恢复原偏好。
+        Padding(
+          padding: const EdgeInsets.only(left: 12),
+          child: _toggle(
+            '${prefix}RecipeVariantEnabled',
+            '配方变体',
+            enabled: model.profile['${prefix}GameUiPinningEnabled'] == true,
+            // 游戏为当前厨具新增可选配方行，基础配方仍可选。提交加料行才进入
+            // 游戏的选料与制作流程，看到色标或只打开列表不会直接扣除额外食材。
+            description: '开启列表置顶后，可在厨具上选择推荐的加料配方。',
+          ),
+        ),
+        _toggle(
+          '${prefix}CookerHighlightEnabled',
+          '厨具高亮',
+          description: '用订单颜色标出能做这道菜的厨具。',
+        ),
+        _toggle(
+          '${prefix}SeatHighlightEnabled',
+          '座位高亮',
+          description: '用订单颜色标出客人座位。',
+        ),
+        _toggle(
+          '${prefix}OrderHighlightEnabled',
+          '订单高亮',
+          description: '在订单栏和投掷送餐面板标出对应订单。',
+        ),
+        _toggle(
+          '${prefix}OrderColorBandEnabled',
+          '订单顶部亮色条',
+          description: '在订单卡和专注窗口顶端显示订单颜色。',
+        ),
         ..._palette(prefix),
       ],
       titleContent: StewardBaselineRow(
@@ -133,7 +173,7 @@ class GameUiModule extends StatelessWidget {
             : model.primary
             ? '共享·可写'
             : '共享·只读',
-        explanation: '由主设备保存共享配置，下次启动沿用。关闭停止界面辅助并保留分项设置；关闭期间仍可调整偏好。',
+        explanation: '由主设备保存，关闭后保留设置。',
         onChanged: model.canEdit
             ? (value) => model.updateProfile({'gameUiEnabled': value})
             : null,

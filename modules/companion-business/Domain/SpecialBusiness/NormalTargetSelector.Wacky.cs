@@ -55,11 +55,11 @@ public static partial class NormalTargetSelector
         var foodInput = Obj(Clone(selectionInput)); Obj(foodInput["context"]).Remove("ownedBeverageQty");
         var foods = Objects(cache.NormalFoodSelection(foodInput, () =>
         {
-            var eligible = Objects(cache.Food(data, demand, context)).Where(x => NoHardFailures(x));
+            var eligible = Objects(cache.Food(data, demand, context)).Where(x => NoHardFailures(x) && NightCookingRules.CanServeFood(x, context, rare: false));
             if (tags.Count > 0) eligible = eligible.Where(x => WackyCandidateAllowed(x, tags, rejected));
             // 与配对阶段的料理侧使用相同的稳定排序和48项窗口，保留同分遍历先后顺序。
             // 缓存这些最终参与配对的值树，不为全部中间候选扩大内存或改变64/16的Beam边界。
-            return Array(eligible.OrderByDescending(f => WackyFoodScore(f, tags)).Take(48));
+            return Array(Shortlist(eligible, context, f => WackyFoodScore(f, tags)));
         }));
         var beverages = Objects(cache.Beverage(data, demand, context)).Where(x => NoHardFailures(x));
         var pairs = new RankedPairs(args, context, foods, beverages, f => WackyFoodScore(f, tags), PreferenceBeverageScore,
@@ -96,9 +96,9 @@ public static partial class NormalTargetSelector
         // 与第一阶段相同：精确酒水数量变化只重算酒水与配对。保留原筛选和稳定48项窗口，
         // 料理侧不读取酒水数量；其余目录、上下文和揭示规则全部保留在短名单键中。
         var foodInput = Obj(Clone(input)); Obj(foodInput["context"]).Remove("ownedBeverageQty");
-        var foods = Objects(cache.NormalFoodSelection(foodInput, () => Array(Objects(cache.Food(data, demand, context))
-            .Where(x => NoHardFailures(x, "food.required-tag") && Count(x, "matchedPositiveTags") - Count(x, "matchedNegativeTags") >= foodsTags.Length - 1)
-            .OrderByDescending(FoodScore).Take(48))));
+        var foods = Objects(cache.NormalFoodSelection(foodInput, () => Array(Shortlist(Objects(cache.Food(data, demand, context))
+            .Where(x => NoHardFailures(x, "food.required-tag") && NightCookingRules.CanServeFood(x, context, rare: false)
+                && Count(x, "matchedPositiveTags") - Count(x, "matchedNegativeTags") >= foodsTags.Length - 1), context, FoodScore))));
         var beverages = Objects(cache.Beverage(data, demand, context)).Where(x => NoHardFailures(x, "beverage.required-tag") && beverageTags.All(Strings(x["activeTags"]).Contains));
         var pairs = new RankedPairs(args, context, foods, beverages, FoodScore, BeverageScore,
             (f, b) => Count(f, "matchedPositiveTags") * 6000 + Count(b, "matchedTags") * 5000 + FoodScore(f) + BeverageScore(b),

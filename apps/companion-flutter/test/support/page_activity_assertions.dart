@@ -1,6 +1,5 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/page_activity.dart';
 
 /// 完整工作台回归必须真正打开页头详情，确认完整诊断可读；只找到短摘要不能
@@ -9,15 +8,16 @@ Future<void> expectPageActivityDetails(
   WidgetTester tester,
   String detail,
 ) async {
-  await tester.tap(
-    find.byKey(const ValueKey('workbench-page-activity-button')),
-  );
+  final button = find.byKey(const ValueKey('workbench-page-activity-button'));
+  final trigger = tester.getCenter(button);
+  await tester.tap(button);
   await tester.pumpAndSettle();
   final text = tester.widget<Text>(
     find.byKey(const ValueKey('workbench-page-activity-details')),
   );
   expect(text.data, contains(detail));
-  await tester.tap(find.widgetWithText(StewardButton, '关闭'));
+  // 页头详情是可外点关闭的轻量面板，原触发器位于面板外的遮罩上。
+  await tester.tapAt(trigger);
   await tester.pumpAndSettle();
 }
 

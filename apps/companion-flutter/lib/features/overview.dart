@@ -18,6 +18,7 @@ class OverviewPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ready = model.snapshot['runtimeDataComplete'] == true;
+    final missingCookers = _prepMenuWarnings(ready);
     return PageActivityReporter(
       // 连接与目录提示仍投影到页头；移走连接明细不能掩盖当前数据不可用的状态。
       activity: !model.connected
@@ -61,6 +62,11 @@ class OverviewPage extends StatelessWidget {
                   : null,
             ),
           ]),
+          if (missingCookers.isNotEmpty)
+            Section('备餐菜单缺少厨具', [
+              for (final entry in missingCookers.entries)
+                Fact(entry.key, entry.value.join('、')),
+            ]),
           Section('低库存', [
             _OverviewStockTable(
               ingredients: _stock('ingredient', 'ingredients', ready),
@@ -69,6 +75,40 @@ class OverviewPage extends StatelessWidget {
           ]),
         ],
       ),
+    );
+  }
+
+  /// 仅展示本次准备面板发布的原生缺锅清单。用配方号与料理号同时核对目录，
+  /// 同名的不同做法附配方号；缺少目录时保留实读编号，断线或关页后自动撤下。
+  Map<String, List<String>> _prepMenuWarnings(bool ready) {
+    if (!model.connected) return const {};
+    final rows = records(model.snapshot['prepMenuMissingCookers']);
+    if (rows.isEmpty) return const {};
+    final recipes = ready ? model.catalogItems('recipes') : const <DataMap>[];
+    final groups = <String, List<({String name, int recipe})>>{};
+    for (final row in rows) {
+      final type = row['cookerType'];
+      final id = row['recipeId'];
+      final food = row['foodId'];
+      if (type is! String || type.isEmpty || id is! int || food is! int)
+        continue;
+      final match = recipes.where(
+        (r) => r['id'] == food && r['recipeId'] == id,
+      );
+      final name = match.length == 1 ? match.single['name'] : null;
+      groups.putIfAbsent(type, () => []).add((
+        name: name is String && name.isNotEmpty ? name : '料理 #$food',
+        recipe: id,
+      ));
+    }
+    return groups.map(
+      (type, items) => MapEntry(type, [
+        for (final item in items)
+          if (items.where((row) => row.name == item.name).length > 1)
+            '${item.name}（配方 #${item.recipe}）'
+          else
+            item.name,
+      ]),
     );
   }
 

@@ -116,8 +116,8 @@ export async function verifyProjectionCache() {
         }) });
     }
     scenario('excluded-ingredient', value => { value.preferences.recommendationExclusions.excludedIngredientIds = [2]; }, false, { different: true });
-    // 规范配置默认每种料理只保留1个变体；改为2才是真实的显示/主方案投影依赖变化。
-    scenario('variant-limit', value => { value.preferences.recipeVariantLimitPerBase = 2; }, false);
+    // 兼容行会按当前上限重新裁剪，配对、完整方案及执行候选应命中同份缓存。
+    scenario('variant-limit', value => { value.preferences.recipeVariantLimitPerBase = 2; }, true);
     scenario('usage-limit', value => { value.usage = 'automation'; }, false);
     scenario('favorite-order', value => {
       value.favorites.recipes = [{ customerId: 31, foodTag: '鲜', recipeId: 11, extraIngredientIds: [2] }];
@@ -160,7 +160,12 @@ export async function verifyProjectionCache() {
       if (test.hit) {
         assert.equal(changedCached.cacheMisses, cold.cacheMisses, `${test.label}: 无关更新不得重新搜索`);
         assert.equal(changedCached.cacheHits, cold.cacheHits + 1, `${test.label}: 只命中最终纯投影`);
-        assert.deepStrictEqual(changedCached.result, cold.result, `${test.label}: 确认完整输出确实不变`);
+        // 扁平料理参考从同一结果按需裁剪。其行数可变化，完整方案及执行结果仍逐字一致。
+        if (test.label === 'variant-limit') {
+          for (const result of [changedCached.result, cold.result])
+            for (const row of result.recommendations) delete row.recipes;
+        }
+        assert.deepStrictEqual(changedCached.result, cold.result, `${test.label}: 确认求解输出确实不变`);
       } else {
         assert.ok(changedCached.cacheMisses > cold.cacheMisses, `${test.label}: 真实依赖变化必须失效`);
       }

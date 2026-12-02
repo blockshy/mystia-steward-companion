@@ -78,6 +78,9 @@ namespace MystiaStewardCompanion.Save
     /// </summary>
     internal static class RuntimeCookerReflection
     {
+        // 只替代对象的 IL2CPP 真实类读取，业务字段和未知类别处理走生产读取器。
+        internal static string? GetCookerAssetClass(object value) =>
+            RuntimeReflectionUtility.GetMemberValue(value, "Class") as string;
         public static Func<object?> ManagerReader { get; set; } = () => new object();
         public static Func<object?, (bool Success, IReadOnlyList<RuntimeCookerControllerEntry> Entries, string Status)> ControllerEntryReader { get; set; }
             = _ => (true, Array.Empty<RuntimeCookerControllerEntry>(), "allCookers=ok");
@@ -136,5 +139,13 @@ namespace MystiaStewardCompanion.Save
                 _ => $"#{typeId}",
             };
         }
+    }
+
+    internal static class RuntimeReflectionUtility
+    {
+        internal static object? GetMemberValue(object value, string name) =>
+            value.GetType().GetProperty(name)?.GetValue(value);
+        internal static object? TryCastRuntimeObject(object value, string name) =>
+            name == "GameData.Profile." + RuntimeCookerReflection.GetCookerAssetClass(value) ? value : null;
     }
 }

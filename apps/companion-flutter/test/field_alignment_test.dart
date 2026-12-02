@@ -4,17 +4,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart' as material;
 import 'package:mystia_steward_companion/app/steward_app.dart';
-import 'package:mystia_steward_companion/features/recommendations.dart';
 import 'package:mystia_steward_companion/app/workbench_model.dart';
 import 'package:mystia_steward_companion/features/profile_controls.dart';
+import 'package:mystia_steward_companion/features/recommendations.dart';
 import 'package:mystia_steward_companion/features/tools.dart';
 import 'package:mystia_steward_companion/ui/components.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import '../tool/preview/rich_preview_workbench_model.dart';
 import 'support/fixture_model.dart';
+import 'support/select_option.dart';
 
-const _longSettingName = '每个料理的加料变体数';
+const _longSettingName = '同一道菜最多列几种做法';
 
 /// 使用产品真实主题与实际控件，固定字号和视口；不以测试专用高度替代产品布局。
 /// 设置用内存预览模型，整个文件不连接宿主、不初始化原生服务、不写本地偏好。
@@ -145,15 +146,21 @@ void main() {
             _themed(RecommendationsPage(model), scale, touch: touch),
           );
           await tester.pumpAndSettle();
-          await tester.ensureVisible(find.text('推荐偏好'));
+          await tester.ensureVisible(find.text('稀客').first);
+          await tester.tap(find.text('稀客').first);
           await tester.pumpAndSettle();
-          await tester.tap(find.text('推荐偏好'));
+          await chooseSelectOption(
+            tester,
+            'recommendation-result-category',
+            '料理参考',
+          );
           await tester.pumpAndSettle();
           final setting = find.byWidgetPredicate(
             (widget) =>
                 widget is IntegerSetting && widget.title == _longSettingName,
           );
-          await _revealRecommendation(tester, setting);
+          await tester.ensureVisible(setting);
+          await tester.pumpAndSettle();
           final slider = find.descendant(
             of: setting,
             matching: find.byType(FSlider),

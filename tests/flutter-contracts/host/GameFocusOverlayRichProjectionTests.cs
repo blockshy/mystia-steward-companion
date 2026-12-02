@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using MystiaStewardCompanion.Business.Application;
+using MystiaStewardCompanion.Business.Domain.GameUi;
 using MystiaStewardCompanion.GameMedia;
 using MystiaStewardCompanion.LocalApi;
 using MystiaStewardCompanion.Ui;
@@ -19,6 +21,13 @@ internal static partial class GameFocusOverlayContractTests
         VerifyGroupedLimits();
         VerifyIngredientStock();
         var frame = RichCompose(fixture);
+        // 缓存里的方案使用上一次推荐，此刻的卡片预算则取现场客组，零元和未读须有不同结果。
+        var latestFunds = Mutate(fixture.Snapshot, root => {
+            root["normalBusiness"]!["orders"]![0]!["fund"] = 0;
+            root["nightBusiness"]!["orders"]![0]!.AsObject().Remove("fund");
+        });
+        var latestRows = GameFocusOverlayProjection.Compose(latestFunds, RichCapture(fixture), new() { Enabled = true }, fixture.Media.Generation).Rows;
+        Equal(latestRows.Select(row => row.BudgetLabel!), new[] { "预算 0", "预算未知" }, "旧推荐或标价覆盖了当前桌余额。");
         foreach (var row in frame.Rows)
         {
             Equal(row.Groups.Select(group => group.Prefix), new[] { "点单", "方案", "配方" }, "单方案也须使用统一字段列。");
@@ -77,13 +86,13 @@ internal static partial class GameFocusOverlayContractTests
             return Tags(row, "配方").Select(tag => tag.Text).ToArray();
         }
         Equal(Project(true, new JsonArray(1, 3), new JsonObject { ["1"] = 9, ["3"] = -1 }),
-            new[] { "豆腐|9", "豆腐|9", "鸡蛋|0", "海苔|无限", "同名|未知" }, "重复、稀疏零、无限、歧义材料的库存不正确。");
+            new[] { "豆腐 | 9", "豆腐 | 9", "鸡蛋 | 0", "海苔 | 无限", "同名 | 未知" }, "重复、稀疏零、无限、歧义材料的库存不正确。");
         Equal(Project(true, new JsonArray(1, 3), new JsonObject { ["1"] = 8, ["3"] = 2 }),
-            new[] { "豆腐|8", "豆腐|8", "鸡蛋|0", "海苔|2", "同名|未知" }, "复用既有推荐时未刷新快照库存。");
+            new[] { "豆腐 | 8", "豆腐 | 8", "鸡蛋 | 0", "海苔 | 2", "同名 | 未知" }, "复用既有推荐时未刷新快照库存。");
         Equal(Project(true, new JsonArray(1, 1), new JsonObject { ["1"] = 2 }),
-            new[] { "豆腐|2", "豆腐|2", "鸡蛋|未知", "海苔|未知", "同名|未知" }, "不完整的库存一致性证据不应补出零。");
+            new[] { "豆腐 | 2", "豆腐 | 2", "鸡蛋 | 未知", "海苔 | 未知", "同名 | 未知" }, "不完整的库存一致性证据不应补出零。");
         Equal(Project(false, new JsonArray(1), new JsonObject { ["1"] = 99 }),
-            new[] { "豆腐|未知", "豆腐|未知", "鸡蛋|未知", "海苔|未知", "同名|未知" }, "未实读的兜底 99 不得显示。");
+            new[] { "豆腐 | 未知", "豆腐 | 未知", "鸡蛋 | 未知", "海苔 | 未知", "同名 | 未知" }, "未实读的兜底 99 不得显示。");
         Equal(Project(true, new JsonArray(1), new JsonObject { ["1"] = 7 }, false),
             new[] { "豆腐", "豆腐", "鸡蛋", "海苔", "同名" }, "关闭库存仍残留标签或分隔符。");
     }
@@ -102,10 +111,26 @@ internal static partial class GameFocusOverlayContractTests
             plans.Add(new JsonObject { ["foodId"] = 100 + p, ["name"] = "料理" + p, ["variants"] = methods,
                 ["beverage"] = new JsonObject { ["id"] = p, ["name"] = "同名酒" }, ["estimatedPrice"] = p == 1 ? 0 : p + .5,
                 ["overBudget"] = p == 2 ? 1 : null, ["bucket"] = "complete" });
+            // 类型 ID、实物型号和控制器索引会数值碰撞。第二、三套提供确切型号，第一套保留类型回退。
+            if (p >= 2) foreach (var method in methods.OfType<JsonObject>())
+            {
+                method["cookerModelId"] = p == 2 ? 0 : 5001;
+                method["cookerDisplayName"] = p == 2 ? "普通实物" : "三位一体";
+                method["estimatedBaseCookSeconds"] = p switch { 2 => 0.01, 3 => 8.0, 4 => 0.001, 5 => -0d,
+                    6 => -1d, 7 => 1.005, _ => 9.995 };
+            }
         }
         sample.Result["recommendations"]![0]!["displayPlans"] = plans;
         var normal = sample.Result["normalOrderDetailPlans"]![0]!.AsObject();
         normal["displayPlans"] = Clone(plans);
+        var frozen = RichCapture(sample);
+        var noTime = GameFocusOverlayProjection.Compose(sample.Snapshot, frozen, new() { Enabled = true,
+            Content = new() { DishLimit = 3, ShowCookTime = false } }, sample.Media.Generation);
+        foreach (var row in noTime.Rows)
+        {
+            var tag = Tags(row, "方案3", GameFocusOverlayTone.Cooker).Single();
+            Check(tag.Text == "三位一体" && tag.IconKey == "cooker-model:5001", "关闭耗时应保留同一实物型号名称和图标。");
+        }
         for (var n = 1; n <= 8; n++)
         {
             foreach (var row in RichCompose(sample, new() { DishLimit = n, VariantLimit = n }).Rows)
@@ -121,6 +146,13 @@ internal static partial class GameFocusOverlayContractTests
                     Check(header[^1].AlignEnd && header[^1].Text == (p == 1 ? "合计 0" : "合计 " + (p + .5).ToString(System.Globalization.CultureInfo.InvariantCulture))
                         && header[^1].BudgetNotice == (p == 2 ? "超预算 1" : null), "单行合价与独立的超额提示错误。");
                     Check(p != 1 || header[1].IconKey == "cooker:2", "不能拿厨具实例或未经验证的名字当图标。");
+                    if (p is 2 or 3) Check(header[1].IconKey == (p == 2 ? "cooker-model:0" : "cooker-model:5001") &&
+                        header[1].Text == (p == 2 ? "普通实物 | 约0.01秒" : "三位一体 | 约8秒"), "型号图、名称与基准耗时必须来自当前方案。");
+                    if (p is >= 4 and <= 6) Check(header[1].Text == (p switch {
+                        4 => "三位一体 | 不足0.01秒", 5 => "三位一体 | 约0秒", _ => "三位一体" }),
+                        "极短耗时、快煮零秒和不可用耗时须有可区分的文字。");
+                    if (p >= 7) Check(header[1].Text == (p == 7 ? "三位一体 | 约1.01秒" : "三位一体 | 约10秒"),
+                        "百分之一秒的中点与整数进位应与 Flutter 一致。");
                 }
                 Check(row.Groups.Where(g => g.Prefix.StartsWith("配方")).All(g =>
                     g.Tags.Count == 4 && g.Tags.Count(t => t.JoinPrevious) == 1 && g.Tags[2].JoinPrevious), "重复材料或单个组间加号丢失。");
@@ -274,6 +306,67 @@ internal static partial class GameFocusOverlayContractTests
         Check(RichCompose(changed).Rows[0].Groups.Any(group => group.Tags.Any(tag => tag.IconKey == "food:101")), "新代次重新冻结后没有恢复图片。");
     }
 
+    /// <summary>
+    /// 真实宿主直传候选派生的颜色节点，外部窗口则收到 JSON 字节。用同一笔稀客和已送酒的
+    /// 普客贯穿两个入口，同时对照刷新时的已分配槽，避免测试手写整数掩盖 CLR 数值类型差异。
+    /// </summary>
+    private static void VerifyPublishedHighlightColors()
+    {
+        var fixture = Rich();
+        var snapshot = Mutate(fixture.Snapshot, root =>
+        {
+            var normal = root["normalBusiness"]!["orders"]![0]!;
+            normal["orderKey"] = "ptr:abc1";
+            normal["hasServedBeverage"] = true;
+        });
+        var source = JsonSerializer.SerializeToNode(snapshot, JsonOptions)!.AsObject();
+        fixture.Result["normalOrderDetailPlans"]![0]!["order"] = JsonSerializer.SerializeToNode(snapshot.NormalBusiness!.Orders[0], JsonOptions);
+        fixture.Catalog["ingredients"] = JsonNode.Parse("[{\"name\":\"豆腐\",\"id\":1},{\"name\":\"海苔\",\"id\":3}]");
+        var preferences = new JsonObject
+        {
+            ["normalOrderHighlightPalette"] = new JsonArray("#57C7B6"),
+            ["rareOrderHighlightPalette"] = new JsonArray("#9A8FE8"),
+        };
+        var rare = GameUiTargetService.EvaluateAll(new("rare", fixture.Catalog, Recommendations: fixture.Result["recommendations"],
+            Snapshot: source, Preferences: preferences));
+        var normal = GameUiTargetService.EvaluateAll(new("normal", fixture.Catalog, Orders: source["normalBusiness"]!["orders"],
+            Snapshot: source, Preferences: preferences));
+        var assignments = new OrderHighlightAssignmentService();
+        var published = assignments.ProjectBusinessFrame(source, preferences, rare, normal);
+        var known = assignments.ReadKnown(snapshot.NightBusinessGeneration, source["nightBusiness"]!["orders"],
+            source["normalBusiness"]!["orders"], preferences);
+        Check(rare.Count == 1 && normal.Count == 1 && published.Count == 2 && known.Count == 2, "稀客和普客必须分别通过真实辅助候选及配色分配。");
+
+        string?[] Bands(JsonArray colors) => RichCompose(fixture with {
+            Snapshot = snapshot, Targets = new JsonObject { ["orderColors"] = colors },
+        }).Rows.Select(row => row.HighlightHex).ToArray();
+        var expected = new[] { "#57C7B6", "#9A8FE8" };
+        Check(Bands(JsonNode.Parse(published.ToJsonString())!.AsArray()).SequenceEqual(expected), "同批颜色的 HTTP 往返应能标识两笔订单。");
+        Check(Bands(known).SequenceEqual(expected), "只读刷新帧应沿用同笔订单的已分配颜色。");
+        Check(Bands(published).SequenceEqual(expected), "内存直传候选颜色时，普客和稀客的亮条都应与 HTTP 结果一致。");
+
+        // 精确整数既可能来自内存 Int64，也可能来自执行候选的 double。2^53 以上的 double
+        // 已不能区分所有相邻生命周期，即便转成 Int64 后相等也须拒绝；原生长整数可用整个范围。
+        foreach (var (lifecycle, colorSequence, expectedBand) in new (long, JsonNode?, bool)[] {
+            (int.MaxValue + 1L, JsonValue.Create(int.MaxValue + 1d), true),
+            (9_007_199_254_740_991L, JsonValue.Create(9_007_199_254_740_991d), true),
+            (9_007_199_254_740_992L, JsonValue.Create(9_007_199_254_740_992d), false),
+            (9_007_199_254_740_993L, JsonValue.Create(9_007_199_254_740_992d), false),
+            (long.MaxValue, JsonValue.Create(long.MaxValue), true),
+            (1, JsonValue.Create(1.5d), false), (1, JsonValue.Create(double.NaN), false),
+            (1, JsonValue.Create(double.PositiveInfinity), false), (1, JsonValue.Create("1"), false),
+        })
+        {
+            var current = Mutate(snapshot, root => root["normalBusiness"]!["orders"]![0]!["orderLifecycleSequence"] = lifecycle);
+            var colors = JsonNode.Parse(published.ToJsonString())!.AsArray();
+            colors.Single(color => color!["kind"]!.GetValue<string>() == "normal")!["orderLifecycleSequence"] = colorSequence;
+            var row = RichCompose(fixture with {
+                Snapshot = current, Targets = new JsonObject { ["orderColors"] = colors },
+            }).Rows[0];
+            Check((row.HighlightHex == expected[0]) == expectedBand, $"生命周期 {lifecycle} 与候选 {colorSequence!.GetValue<object>()} 的精确配色有误。");
+        }
+    }
+
     private static void VerifyRichColors()
     {
         var fixture = Rich();
@@ -288,11 +381,11 @@ internal static partial class GameFocusOverlayContractTests
         {
             var broken = fixture with { Targets = (JsonObject)Clone(fixture.Targets)! };
             change(broken.Targets["orderColors"]![0]!.AsObject());
-            Check(RichCompose(broken).Rows[0].HighlightHex == "#929AA6", "失配或非法颜色没有中性回退。");
+            Check(RichCompose(broken).Rows[0].HighlightHex == null, "失配或非法颜色不能绘制身份亮条。");
         }
         var duplicates = fixture with { Targets = (JsonObject)Clone(fixture.Targets)! };
         duplicates.Targets["orderColors"]!.AsArray().Add(Clone(duplicates.Targets["orderColors"]![0]));
-        Check(RichCompose(duplicates).Rows[0].HighlightHex == "#929AA6", "重复颜色身份不能取第一项。");
+        Check(RichCompose(duplicates).Rows[0].HighlightHex == null, "重复颜色身份不能取第一项。");
         var changedColors = fixture with { Targets = (JsonObject)Clone(fixture.Targets)! };
         changedColors.Targets["orderColors"]![0]!["color"] = "#22BBCC";
         Check(ReferenceEquals(changedColors.Result, fixture.Result) && RichCompose(changedColors).Rows[0].HighlightHex == "#22BBCC", "相同推荐引用阻止了独立颜色更新。");
@@ -300,6 +393,63 @@ internal static partial class GameFocusOverlayContractTests
         Check(RichCompose(demandChanged).Rows[0].HighlightHex == "#3388FF", "需求暂时等待新方案不应丢失同生命周期订单的颜色。");
         var pending = fixture with { Result = new JsonObject() };
         Check(RichCompose(pending).Rows[0].HighlightHex == "#3388FF", "现场订单有已知颜色时，不应因推荐行暂缺退回中性底色。");
+        var refreshed = Mutate(fixture.Snapshot, root => root["recommendationState"] = JsonNode.Parse(
+            @"{""popularityTagsAvailable"":true,""nightCookingRules"":{""status"":""ready"",""activeTimedBuffIds"":[62]}}"));
+        var rechecking = GameFocusOverlayProjection.Compose(refreshed, RichCapture(fixture), new() { Enabled = true });
+        Check(rechecking.Rows[0].HighlightHex == "#3388FF" && rechecking.Rows[1].HighlightHex == "#FFAA33",
+            "同单厨具或 BUFF 变动清空了已经确认的订单颜色。");
+        Check(rechecking.Rows.All(row => row.KeepHeightWhileRefreshing && row.Text().Contains("加载中…")),
+            "更新中的料理必须撤回旧推荐，同时允许渲染器保留本单已确认的几何。");
+        var delivered = Mutate(fixture.Snapshot, root => root["normalBusiness"]!["orders"]![0]!["hasServedBeverage"] = true);
+        var afterDrink = GameFocusOverlayProjection.Compose(delivered, RichCapture(fixture), new() { Enabled = true });
+        Check(afterDrink.Rows[0].KeepHeightWhileRefreshing && afterDrink.Rows[0].HighlightHex == "#3388FF"
+            && afterDrink.Rows[0].Badges.Last().Text == "已有酒水" && afterDrink.Rows[0].Text().Contains("加载中…")
+            && !afterDrink.Rows[1].KeepHeightWhileRefreshing, "同单送酒没有保留色条、高度和现况或撤下已过期的菜酒方案。");
+        foreach (var changed in new Action<JsonObject>[] {
+            root => root["nightBusinessGeneration"] = 81, root => root["activeSceneName"] = "another",
+            root => root["automationSessionId"] = "another", root => root["runtimeDataSignature"] = "new-catalog",
+        })
+        {
+            var switched = GameFocusOverlayProjection.Compose(Mutate(fixture.Snapshot, changed), RichCapture(fixture), new() { Enabled = true });
+            Check(switched.Rows.All(row => row.HighlightHex == null && !row.KeepHeightWhileRefreshing),
+                "场景、会话或资料目录变化仍借用了旧颜色或旧推荐几何。");
+        }
+        var scopeChanged = GameFocusOverlaySourceScope.FromSnapshot(refreshed, new("new-registry", 2, 4, "new-hash"), "");
+        var revoked = GameFocusOverlayProjection.Compose(refreshed, RichCapture(fixture), new() { Enabled = true }, sourceScope: scopeChanged);
+        Check(revoked.Rows.All(row => row.HighlightHex == null && !row.KeepHeightWhileRefreshing),
+            "主设备或配置切换时未及时撤回旧颜色与高度。");
+        // 当前订单 trace/lifecycle 与锅单保持完全相同，只改变挑战身份。各前端都必须
+        // 撤回前一阶段的颜色和版面；同阶段的规则或数值变化仍只撤回失效的候选。
+        var challenge = fixture with { Snapshot = Mutate(fixture.Snapshot, root =>
+            root["specialBusiness"] = JsonNode.Parse(@"{""active"":true,""challengeTypeAvailable"":true,""challengeType"":""Challenge_Yuyuko"",""phase"":""Phase1""}")) };
+        var beforePhase = RichCapture(challenge);
+        foreach (var changeChallenge in new Action<JsonNode>[] {
+            special => special["phase"] = "Phase2", special => special["challengeType"] = "other",
+            special => special["challengeTypeAvailable"] = false, special => special["active"] = false,
+        })
+        {
+            var next = Mutate(challenge.Snapshot, root => changeChallenge(root["specialBusiness"]!));
+            var otherPhase = GameFocusOverlayProjection.Compose(next, beforePhase, new() { Enabled = true });
+            Check(otherPhase.Rows.Count == 2 && otherPhase.Rows.All(row => row.HighlightHex == null && !row.KeepHeightWhileRefreshing),
+                "挑战类别、阶段或可读性变化后，同一 trace 的订单沿用了上一阶段的色条或版面。");
+        }
+        var rootContext = JsonNode.Parse(beforePhase.SourceScope!.Context)!.AsObject();
+        rootContext["futureContext"] = "changed";
+        var newScope = GameFocusOverlaySourceScope.FromContext(rootContext, beforePhase.SourceScope.CatalogJson);
+        Check(newScope.OrderScope != beforePhase.SourceScope.OrderScope, "新增顶层来源字段被忽略，可能跨未识别的经营边界复用旧颜色。");
+        var paused = GameFocusOverlayProjection.Compose(WithQueue(fixture.Snapshot), RichCapture(fixture), new() { Enabled = true });
+        Check(paused.Rows.Count == 2 && paused.Rows.Single(row => row.Badges[0].Text == "调度暂停").HighlightHex == null
+            && paused.Rows[0].HighlightHex == "#3388FF", "新的稀客暂停事实出现时，迟到业务配色必须立即撤下；另一桌仍应有色。");
+        foreach (var finish in new Action<JsonNode>[] {
+            order => order["hasEvaluated"] = true, order => order["readyToEvaluate"] = true,
+            order => { order["hasServedFood"] = true; order["hasServedBeverage"] = true; },
+        })
+        {
+            var finished = Mutate(fixture.Snapshot, root => finish(root["normalBusiness"]!["orders"]![0]!));
+            var waitingResult = GameFocusOverlayProjection.Compose(finished, RichCapture(fixture), new() { Enabled = true });
+            Check(waitingResult.Rows.Count == 2 && waitingResult.Rows[0].HighlightHex == null
+                && waitingResult.Rows[1].HighlightHex == "#FFAA33", "明确已送齐或已评价后应保留现场行并立即撤回其旧色。");
+        }
     }
 
     private static void VerifyRichSpecialProducts()
@@ -347,6 +497,15 @@ internal static partial class GameFocusOverlayContractTests
         Check(Tags(RichCompose(empty, new() { ShowIngredients = false }).Rows[0], "配方", GameFocusOverlayTone.Extra).Single().Text == "不加料", "明确空加料集合应显示不加料。");
         empty.Result["normalOrderDetailPlans"]![0]!["executionFood"]!["extraIngredients"] = null;
         Check(Tags(RichCompose(empty).Rows[0], "配方").Any(tag => tag.Text == "加料未知"), "加料未读取不能显示不加料。");
+        // 明确空方案的普客仍有原点菜酒和标价；这些参考字段不能在浮窗重新组成可开锅方案。
+        var blocked = empty.Result["normalOrderDetailPlans"]![0]!.AsObject();
+        blocked["displayPlans"] = new JsonArray();
+        blocked["blockedMessages"] = new JsonArray("缺少蒸锅");
+        var blockedRow = RichCompose(empty with { Result = WorkerExecutionProjection.Build(empty.Result) }).Rows[0];
+        Check(blockedRow.Groups.Any(group => group.Prefix == "点单") &&
+            !blockedRow.Groups.Any(group => group.Prefix is "方案" or "配方") &&
+            blockedRow.Groups.Count(group => group.Prefix == "阻断" && group.Tags.Any(t => t.Text == "缺少蒸锅")) == 1,
+            "明确受阻的原单应保留原点单和唯一原因，不能假装已有制作方案。");
     }
 
     private static RichFixture Rich()

@@ -96,6 +96,7 @@ public static class GameUiTargetService
             if (!ValidIds(extras)) continue;
             var target = Target("rare", order, input.Color, input.Features, recipe, drink, basis, extras,
                 selected.Food == null || recipe["recipeId"] == null ? -1 : Num(recipe["recipeId"]), selected.Beverage == null ? -1 : Num(drink["id"]), "");
+            CopyEligibleModels(target, Objects(selected.Recommendation["executionPlans"]).FirstOrDefault());
             // 保温箱成品没有配方 ID，但仍有待送餐的订单/座位。显式成品来源仅用于显示，
             // 不授予取餐或送达许可；协调时必须由精确来源的已送餐事实撤销。
             if (Str(selected.Food?["productKind"]) == "dark-cuisine"
@@ -135,7 +136,8 @@ public static class GameUiTargetService
             if (duplicateKeys.Contains(OrderIdentityAndSorting.NormalKey(order)) || !StrongIdentity(order, true) || Bool(order["hasEvaluated"]) || Bool(order["hasServedFood"]) && Bool(order["hasServedBeverage"])) continue;
             var required = SpecialBusinessRules.RequiresNormalTarget(special, Str(order["specialBusinessRole"]));
             selections.TryGetValue(OrderIdentityAndSorting.NormalKey(order), out var selection);
-            var target = required && selection?["target"] is JsonObject candidate && IsCurrentNormalTarget(order, candidate, special, input.BusinessGeneration) ? candidate : null;
+            var target = selection?["target"] is JsonObject candidate && (required || candidate.ContainsKey("eligibleCookerIds"))
+                && IsCurrentNormalTarget(order, candidate, special, input.BusinessGeneration) ? candidate : null;
             if (required && target == null) continue;
             JsonObject? recipe = null;
             if (!Bool(order["hasServedFood"]))
@@ -150,6 +152,10 @@ public static class GameUiTargetService
             var beverageId = Bool(order["hasServedBeverage"]) ? -1 : Num(target?["beverageId"] ?? order["beverageId"]); if (!Bool(order["hasServedBeverage"]) && beverageId < 0) continue;
             var drink = Objects(data["beverages"]).LastOrDefault(x => Num(x["id"]) == beverageId) ?? new JsonObject();
             var result = Target("normal", order, input.Color, input.Features, recipe ?? new JsonObject(), drink, basis, extras, recipe == null ? -1 : Num(recipe["recipeId"]), beverageId, Str(order["orderKey"]));
+            CopyEligibleModels(result, target);
+            // 当期求解明确阻断时，原点单仍可提示酒水和座位，但不能把任意同类锅标成合格。
+            if (selection != null && target == null && Str(selection["message"]).Length > 0)
+                CopyEligibleModels(result, Object(("eligibleCookerIds", new JsonArray())));
             result["recipeName"] = SpecialBusinessRules.TextOr(Str(target?["recipeName"]), SpecialBusinessRules.TextOr(Str(recipe?["name"]), Str(order["foodName"])));
             result["beverageName"] = beverageId < 0 ? "" : SpecialBusinessRules.TextOr(Str(target?["beverageName"]), SpecialBusinessRules.TextOr(Str(drink["name"]), Str(order["beverageName"])));
             targets.Add(result);
@@ -170,6 +176,7 @@ public static class GameUiTargetService
         if (matches.Length != 1 || Bool(matches[0]["terminal"])) return null;
         var next = Obj(Clone(target));
         if (Bool(matches[0]["hasServedFood"])) { next.Remove("storedFoodPending"); next["recipeId"] = -1; next["recipeName"] = ""; next["ingredientIds"] = new JsonArray(); next["extraIngredientIds"] = new JsonArray(); next["cookerTypeId"] = -1; next["cookerName"] = ""; }
+        if (Bool(matches[0]["hasServedFood"])) next.Remove("eligibleCookerIds");
         if (Bool(matches[0]["hasServedBeverage"])) { next["beverageId"] = -1; next["beverageName"] = ""; }
         if (Num(next["recipeId"]) < 0 && Num(next["beverageId"]) < 0 && !Bool(next["storedFoodPending"])) return null;
         next["targetRevision"] = Revision(next); return next;
@@ -182,7 +189,17 @@ public static class GameUiTargetService
             ("beverageId", beverageId), ("beverageName", Str(beverage["name"])), ("cookerTypeId", CookerType(Str(recipe["cooker"]))), ("cookerName", Str(recipe["cooker"])));
         result["targetRevision"] = Revision(result); return result;
     }
-    private static string Revision(JsonObject t) => string.Join("|", Str(t["kind"]), Str(t["sourceOrderKey"]), Str(t["sourceOrderSignature"]), Str(t["traceId"]), Str(t["orderKey"]), Key(Num(t["orderLifecycleSequence"])), Key(Num(t["recipeId"])), string.Join(",", Numbers(t["ingredientIds"]).Select(Key)), string.Join(",", Numbers(t["extraIngredientIds"]).Select(Key)), Key(Num(t["beverageId"])), Key(Num(t["cookerTypeId"])), Key(Num(t["deskCode"]))) + (Bool(t["storedFoodPending"]) ? "|stored-food-pending" : "");
+    private static string Revision(JsonObject t) => string.Join("|", Str(t["kind"]), Str(t["sourceOrderKey"]), Str(t["sourceOrderSignature"]), Str(t["traceId"]), Str(t["orderKey"]), Key(Num(t["orderLifecycleSequence"])), Key(Num(t["recipeId"])), string.Join(",", Numbers(t["ingredientIds"]).Select(Key)), string.Join(",", Numbers(t["extraIngredientIds"]).Select(Key)), Key(Num(t["beverageId"])), Key(Num(t["cookerTypeId"])), Key(Num(t["deskCode"])))
+        + (Bool(t["storedFoodPending"]) ? "|stored-food-pending" : "")
+        + (t.ContainsKey("eligibleCookerIds") ? "|models=" + string.Join(",", Numbers(t["eligibleCookerIds"]).Select(Key)) : "");
+    /// <summary>把同一主方案确认的实物型号传到游戏，不使用名称推断。空集合撤销该单的厨具高亮。</summary>
+    private static void CopyEligibleModels(JsonObject target, JsonObject? plan)
+    {
+        if (plan == null || !plan.ContainsKey("eligibleCookerIds")) return;
+        target["eligibleCookerIds"] = Clone(plan["eligibleCookerIds"]) ?? new JsonArray();
+        target["targetRevision"] = Revision(target);
+    }
+
     private static string RareKey(JsonObject o) => $"{Str(o["traceId"])}|lifecycle:{Key(Num(o["orderLifecycleSequence"]))}";
     private static string SourceSignature(JsonObject o, bool normal)
     {

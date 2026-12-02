@@ -148,7 +148,7 @@ internal sealed class RuntimeGameFocusImageCache : IDisposable
         var split = key.IndexOf(':');
         if (split <= 0 || key.IndexOf(':', split + 1) >= 0) return false;
         var kind = key[..split]; var id = key[(split + 1)..];
-        return kind is "food" or "beverage" or "ingredient" or "cooker" or "rare-guest" or "normal-group"
+        return kind is "food" or "beverage" or "ingredient" or "cooker" or "cooker-model" or "rare-guest" or "normal-group"
             && int.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number)
             && number >= 0 && id == number.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }

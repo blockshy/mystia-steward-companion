@@ -129,6 +129,25 @@ internal sealed partial class RuntimeGameMediaExtractor : IRuntimeGameMediaExtra
             if (recipes.Any(value => !items.ContainsKey("cooker:" + value.CookerType)))
                 throw new InvalidOperationException("真实配方厨具不在完整目录内。");
 
+            // GetCookerLang(Int32) 使用 Cookers（原生 getter RVA 0x5FFD20）。其键是实物型号，
+            // 与 StandardCookers 的五种枚举有数值交集；分成两个命名空间才不会把夜雀、核能等锅画成类型图。
+            // 以本体和已加载 DLC 的实际配置为准。语言表另外保留了废弃型号，空位 -1 也无实物图。
+            var models = RequireDictionary(CoreType, "Cookers");
+            var modelLanguage = RequireDictionary(LanguageType, "Cookers");
+            if (!RuntimeConcreteCollectionReader.TryReadDictionary(models, out var modelEntries, out _))
+                throw new InvalidOperationException("厨具型号配置不可完整读取。");
+            if (modelEntries.Count == 0) throw new MediaPendingException("厨具型号配置尚未就绪。");
+            foreach (var entry in modelEntries)
+            {
+                if (entry.Key is not int id || id < -1) throw new InvalidOperationException("厨具型号键无效。");
+                if (id == -1) continue;
+                if (entry.Value == null || ReadInt(entry.Value, "Id") != id)
+                    throw new InvalidOperationException("厨具配置键与实物型号不符。");
+                var language = ReadDictionaryValue(modelLanguage, id);
+                var name = language == null ? null : ReadMember(language, "Name") as string;
+                AddItem(items, new("cooker-model", id, string.IsNullOrWhiteSpace(name) ? $"厨具 #{id}" : name));
+            }
+
             var ordered = items.Values.OrderBy(value => value.Key, StringComparer.Ordinal).ToArray();
             _plannedKeys.Clear();
             foreach (var value in ordered) _plannedKeys.Add(value.Key);
@@ -179,7 +198,8 @@ internal sealed partial class RuntimeGameMediaExtractor : IRuntimeGameMediaExtra
         var dictionaryName = item.Kind switch
         {
             "food" => "Foods", "beverage" => "Beverages", "ingredient" => "Ingredients",
-            "cooker" => "StandardCookers", _ => throw new InvalidOperationException("未知图片命名空间。"),
+            "cooker" => "StandardCookers", "cooker-model" => "Cookers",
+            _ => throw new InvalidOperationException("未知图片命名空间。"),
         };
         object key = item.Kind == "cooker" ? Enum.ToObject(RequireRuntimeType(CookerTypeName), item.Id) : item.Id;
         var language = ReadDictionaryValue(RequireDictionary(LanguageType, dictionaryName), key)

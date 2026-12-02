@@ -337,6 +337,34 @@ void main() {
     addTearDown(model.dispose);
     final state = model.resources[path]!;
     expect(gameFocusOverlayConfirmed(state), isTrue);
+    // 旧宿主编辑仍可用，发送的字段与其回执形状一致；新宿主错误类型不能静默当成默认值。
+    final settings = object(state['settings']);
+    final oldContent = {...object(settings['content'])}..remove('showCookTime');
+    DataMap overlayWith(DataMap content) => {
+      ...state,
+      'settings': {...settings, 'content': content},
+    };
+    expect(gameFocusOverlayConfirmed(overlayWith(oldContent)), isTrue);
+    expect(
+      gameFocusOverlayConfirmed(
+        overlayWith({...oldContent, 'showCookTime': null}),
+      ),
+      isFalse,
+    );
+    final desired = gameFocusContentFromPreferences({
+      'serviceFocusShowCookTime': false,
+    });
+    expect(
+      gameFocusContentForHost(desired, oldContent).containsKey('showCookTime'),
+      isFalse,
+    );
+    expect(
+      gameFocusContentForHost(desired, {
+        ...oldContent,
+        'showCookTime': true,
+      })['showCookTime'],
+      isFalse,
+    );
     expect(gameFocusOverlayConfirmed({...state, 'revision': 0}), isFalse);
     for (final value in [19, 101, '100', null]) {
       expect(

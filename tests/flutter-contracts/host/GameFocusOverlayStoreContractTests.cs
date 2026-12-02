@@ -15,7 +15,7 @@ internal static class GameFocusOverlayStoreContractTests
     internal static int Run()
     {
         _count = 0;
-        var root = Path.Combine(Path.GetTempPath(), "mystia-focus-store-v5-" + Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(Path.GetTempPath(), "mystia-focus-store-v6-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var failures = new List<string>();
         var scenarios = new (string Name, Action Action)[]
@@ -31,7 +31,7 @@ internal static class GameFocusOverlayStoreContractTests
                 try { action(); Console.WriteLine("PASS: " + name); }
                 catch (Exception error) { failures.Add(name + " — " + error); }
             foreach (var error in failures) Console.Error.WriteLine("FAIL: " + error);
-            Console.WriteLine($"{(failures.Count == 0 ? "PASS" : "FAIL")}: game focus store v5; {scenarios.Length} scenarios, {_count} assertions, {failures.Count} failures; no game execution.");
+            Console.WriteLine($"{(failures.Count == 0 ? "PASS" : "FAIL")}: game focus store v6; {scenarios.Length} scenarios, {_count} assertions, {failures.Count} failures; no game execution.");
             return failures.Count == 0 ? 0 : 1;
         }
         finally { Directory.Delete(root, recursive: true); } // 仅清理本次唯一生成的已知绝对路径。
@@ -44,7 +44,7 @@ internal static class GameFocusOverlayStoreContractTests
         Check(store.Snapshot.Ready && !store.Snapshot.CanReset && !store.Snapshot.Settings.Enabled && store.Snapshot.Revision == 1, "默认状态错误。");
         Check(store.Snapshot.Settings.Theme == "light" && store.Snapshot.Settings.ScrollPercent == 0, "默认主题/滚动错误。");
         Check(store.Snapshot.Settings.Content == new GameFocusOverlayContent() && !File.Exists(path), "默认内容或首次读取写盘异常。");
-        var content = new GameFocusOverlayContent { DishLimit = 8, VariantLimit = 8, ShowStock = false, ShowNormal = false, RareFirst = true, ShowExtras = false };
+        var content = new GameFocusOverlayContent { DishLimit = 8, VariantLimit = 8, ShowStock = false, ShowCookTime = false, ShowNormal = false, RareFirst = true, ShowExtras = false };
         var changes = new JsonObject
         {
             ["enabled"] = true, ["backgroundOpacity"] = 51, ["contentOpacity"] = 83, ["borderWidth"] = 3,
@@ -56,7 +56,7 @@ internal static class GameFocusOverlayStoreContractTests
         Check(saved.Revision == 2 && saved.Settings.Content == content && saved.Settings.Theme == "dark", "保存未整体发布。");
         Check(new GameFocusOverlayStore(path).Snapshot.Settings == saved.Settings, "持久化往返丢失字段。");
         using var disk = JsonDocument.Parse(File.ReadAllBytes(path));
-        Check(disk.RootElement.GetProperty("version").GetInt32() == 5, "未写入版本5。");
+        Check(disk.RootElement.GetProperty("version").GetInt32() == 6, "未写入版本6。");
         var wire = JsonSerializer.SerializeToNode(saved, Options)!.AsObject();
         Check(!wire.ContainsKey("editing") && !wire["settings"]!.AsObject().ContainsKey("showRare"), "新响应暴露旧字段。");
         Check(typeof(GameFocusOverlayStore).GetMethod("TrySaveLayout") == null && typeof(GameFocusOverlayStore).GetMethod("EndEditing") == null, "旧游戏内编辑入口未删除。");
@@ -107,8 +107,8 @@ internal static class GameFocusOverlayStoreContractTests
             foreach (var key in value.Select(pair => pair.Key).ToArray())
             {
                 var missing = Clone(value); missing.Remove(key);
-                // 缺少库存开关但具有全部旧版字段是一个合法 v4 客户端，其他缺项均不完整。
-                if (key != "showStock") Reject(missing);
+                // 只缺基准耗时时恰好对应完整 v5 客户端，带新字段的缺项请求不可当作旧协议。
+                if (key != "showCookTime") Reject(missing);
                 var wrong = Clone(value); wrong[key] = "wrong-type"; Reject(wrong);
                 var duplicate = value.ToJsonString().Insert(1, JsonSerializer.Serialize(key) + ":" + value[key]!.ToJsonString() + ",");
                 Throws<ArgumentException>(() => Update(store, "{\"" + kind + "\":" + duplicate + "}"), "嵌套重复字段未拒绝。");
@@ -119,7 +119,7 @@ internal static class GameFocusOverlayStoreContractTests
             {
                 // 在线升级可处于新主机、旧客户端的短暂窗口。仅容忍原范围有效的已退休键；
                 // 两个旧酒水数量都不应产生修订或再出现在读取协议中。
-                var old = Clone(value); old.Remove("showStock");
+                var old = Clone(value); old.Remove("showStock"); old.Remove("showCookTime");
                 foreach (var limit in new[] { 1, 3 })
                 {
                     old["beverageLimit"] = limit;
@@ -145,10 +145,13 @@ internal static class GameFocusOverlayStoreContractTests
             Throws<ArgumentException>(() => Update(store, "{\"layout\":" + layout + "}"), "越界/非有限布局未拒绝。");
             Check(ReferenceEquals(state, store.Snapshot), "非法布局改变状态。");
         }
-        var flags = new GameFocusOverlayContent { ShowStock = false, DishLimit = 8, VariantLimit = 7, ShowRare = false, ShowNormal = false, RareFirst = true, ShowOrderTags = false,
+        var flags = new GameFocusOverlayContent { ShowStock = false, ShowCookTime = false, DishLimit = 8, VariantLimit = 7, ShowRare = false, ShowNormal = false, RareFirst = true, ShowOrderTags = false,
             ShowFood = false, ShowIngredients = false, ShowExtras = false, ShowCooker = false, ShowBeverage = false };
         Check(Update(store, new JsonObject { ["content"] = JsonSerializer.SerializeToNode(flags, Options) }.ToJsonString()).Settings.Content == flags, "九字段内容未完整保存。");
         var legacy = JsonSerializer.SerializeToNode(flags, Options)!.AsObject();
+        legacy.Remove("showCookTime");
+        Check(Update(store, new JsonObject { ["content"] = Clone(legacy) }.ToJsonString()).Settings.Content == flags,
+            "v5 设备保存时覆盖了主设备的基准耗时开关。");
         legacy.Remove("showStock"); legacy["dishLimit"] = 2; legacy["variantLimit"] = 3;
         Check(Update(store, new JsonObject { ["content"] = Clone(legacy) }.ToJsonString()).Settings.Content == flags,
             "旧设备的共用数量或默认库存开关覆盖了主设备已保存的专注配置。");
@@ -249,7 +252,7 @@ internal static class GameFocusOverlayStoreContractTests
     {
         // 实装旧版2有九个内容开关，无数量字段。首次升级只补齐两项默认数量且保留旧原文。
         var previous = JsonSerializer.SerializeToNode(new { version = 2, settings = new GameFocusOverlaySettings { Enabled = true } }, Options)!;
-        foreach (var field in new[] { "dishLimit", "variantLimit", "beverageLimit", "showStock" }) previous["settings"]!["content"]!.AsObject().Remove(field);
+        foreach (var field in new[] { "dishLimit", "variantLimit", "beverageLimit", "showStock", "showCookTime" }) previous["settings"]!["content"]!.AsObject().Remove(field);
         var previousPath = Path.Combine(root, "upgrade-v2.json");
         File.WriteAllText(previousPath, previous.ToJsonString());
         var upgraded = new GameFocusOverlayStore(previousPath);
@@ -258,7 +261,7 @@ internal static class GameFocusOverlayStoreContractTests
         var v3 = JsonSerializer.SerializeToNode(new { version = 3, settings = new GameFocusOverlaySettings { Enabled = true,
             Theme = "dark", ScrollPercent = 31, Content = new() { DishLimit = 3, VariantLimit = 1, ShowFood = false } } }, Options)!;
         var oldContent = v3["settings"]!["content"]!.AsObject();
-        oldContent.Remove("showStock");
+        oldContent.Remove("showStock"); oldContent.Remove("showCookTime");
         var v4 = Clone(v3.AsObject()); v4["version"] = 4;
         var v4Path = Path.Combine(root, "upgrade-v4.json"); File.WriteAllText(v4Path, v4.ToJsonString());
         var converted = new GameFocusOverlayStore(v4Path).Snapshot;
@@ -272,7 +275,15 @@ internal static class GameFocusOverlayStoreContractTests
             && !current.Settings.Content.ShowFood && current.Settings.Theme == "dark" && current.Settings.ScrollPercent == 31,
             "v3 的外观开关应保留，专注独立数量采用最新默认。");
         Check(File.ReadAllText(v3Path + ".v3.bak") == v3.ToJsonString() && !File.ReadAllText(v3Path).Contains("beverageLimit")
-            && new GameFocusOverlayStore(v3Path).Snapshot.Settings == current.Settings, "v5 仍回写旧酒水数量或重复迁移。");
+            && new GameFocusOverlayStore(v3Path).Snapshot.Settings == current.Settings, "迁移后仍回写旧酒水数量或重复迁移。");
+        // v5 数量已独立，升级只补默认显示基准耗时，不能丢失已有数量、库存和外观选择。
+        var settingsV5 = new GameFocusOverlaySettings { Content = new() { DishLimit = 8, VariantLimit = 4, ShowStock = false } };
+        var v5 = JsonSerializer.SerializeToNode(new { version = 5, settings = settingsV5 }, Options)!;
+        v5["settings"]!["content"]!.AsObject().Remove("showCookTime");
+        var v5Path = Path.Combine(root, "upgrade-v5.json"); File.WriteAllText(v5Path, v5.ToJsonString());
+        var fromV5 = new GameFocusOverlayStore(v5Path).Snapshot;
+        Check(fromV5.Ready && fromV5.Settings == settingsV5 && File.ReadAllText(v5Path + ".v5.bak") == v5.ToJsonString(),
+            "v5 未保留已选数量、库存开关、旧文件，或新开关默认关闭。");
         oldContent["beverageLimit"] = 4;
         var corruptPath = Path.Combine(root, "invalid-v3.json");
         File.WriteAllText(corruptPath, v3.ToJsonString());
@@ -290,7 +301,7 @@ internal static class GameFocusOverlayStoreContractTests
         Check(settings.Content.ShowOrderTags && settings.Content.ShowFood && settings.Content.ShowIngredients && settings.Content.ShowExtras
             && settings.Content.ShowCooker && settings.Content.ShowBeverage && settings.Theme == "light" && settings.ScrollPercent == 0, "新增字段默认值错误。");
         Check(File.ReadAllBytes(path + ".v1.bak").SequenceEqual(original), "备份不是原字节（含BOM空白）。");
-        using (var document = JsonDocument.Parse(File.ReadAllBytes(path))) Check(document.RootElement.GetProperty("version").GetInt32() == 5, "未落盘版本5。");
+        using (var document = JsonDocument.Parse(File.ReadAllBytes(path))) Check(document.RootElement.GetProperty("version").GetInt32() == 6, "未落盘版本6。");
         var disk = File.ReadAllBytes(path);
         Check(new GameFocusOverlayStore(path).Snapshot.Settings == settings, "二次读取设置变化。");
         Check(File.ReadAllBytes(path).SequenceEqual(disk) && File.ReadAllBytes(path + ".v1.bak").SequenceEqual(original), "二次启动重复改写。");
@@ -320,11 +331,11 @@ internal static class GameFocusOverlayStoreContractTests
 
     private static void StrictFiles(string root)
     {
-        var good = JsonSerializer.Serialize(new { version = 5, settings = new GameFocusOverlaySettings { Enabled = true } }, Options);
+        var good = JsonSerializer.Serialize(new { version = 6, settings = new GameFocusOverlaySettings { Enabled = true } }, Options);
         var old = VersionOne();
         var invalid = new List<string>
         {
-            "{broken", "{\"version\":99,\"settings\":{}}", good.Replace("\"version\":5", "\"version\":5,\"version\":5"),
+            "{broken", "{\"version\":99,\"settings\":{}}", good.Replace("\"version\":6", "\"version\":6,\"version\":6"),
             good.Replace("\"showRare\":true", "\"showRare\":true,\"showRare\":false"), good.Replace("\"x\":0.7", "\"x\":0.7,\"x\":0.2"),
             old.Replace("\"showRare\":false,", ""), old.Replace("\"showRare\":false", "\"showRare\":false,\"showRare\":true"),
             old.Replace("\"showNormal\":true", "\"showNormal\":1"), old.Replace("\"enabled\":true", "\"enabled\":true,\"editing\":true"),

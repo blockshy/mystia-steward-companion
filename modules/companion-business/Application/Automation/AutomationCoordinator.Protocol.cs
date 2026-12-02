@@ -25,6 +25,9 @@ public sealed partial class AutomationCoordinator
             ("autoTakeBeverage", takeBeverage), ("autoStartCooking", startCooking), ("autoCollectCooking", collect), ("autoDeliverFood", collect),
             ("autoCompleteOrder", complete), ("stopOnError", J.Bool(preferences["autoPrepStopOnError"])),
             ("executionReason", "使用当前订单锁定的唯一主执行方案。"));
+        // 已上桌酒水参与整单评价。-1 明确表示签发方案时尚未上酒，主线程也可发现排队期间刚上酒。
+        if (startCooking && slot?["cookerId"] != null)
+            payload["expectedServedBeverageId"] = J.Bool(order["hasServedBeverage"]) ? J.Clone(order["servedBeverageId"]) : JsonValue.Create(-1);
         CopyPolicy(payload, policy);
         AddReservation(payload, slot);
         return payload;
@@ -56,6 +59,8 @@ public sealed partial class AutomationCoordinator
     {
         if (slot is null) { ClearReservation(payload); return; }
         payload["cookerControllerIndex"] = J.Clone(slot["controllerIndex"]);
+        if (slot["cookerId"] != null) payload["expectedCookerId"] = J.Clone(slot["cookerId"]);
+        if (slot["nightCookingRuleSignature"] != null) payload["expectedNightCookingRuleSignature"] = J.Clone(slot["nightCookingRuleSignature"]);
         payload["cookerControllerIdentity"] = J.Clone(slot["controllerIdentity"]);
         var position = J.Obj(slot["gridPosition"]);
         payload["cookerGridX"] = J.Clone(position["x"]);
@@ -66,6 +71,8 @@ public sealed partial class AutomationCoordinator
     private static void ClearReservation(JsonObject payload)
     {
         payload["cookerControllerIndex"] = -1;
+        payload.Remove("expectedCookerId");
+        payload.Remove("expectedNightCookingRuleSignature");
         payload["cookerControllerIdentity"] = "";
         payload["cookerGridX"] = null;
         payload["cookerGridY"] = null;
@@ -198,11 +205,11 @@ public sealed partial class AutomationCoordinator
         var pool = Cookers.BuildAutomationCookerPool(snapshot["recommendationState"]);
         var used = new HashSet<int>();
 
-        bool ReserveOverview(string cookerName, string kind, string label)
+        bool ReserveOverview(string cookerName, string kind, string label, JsonObject? target)
         {
             var cooker = Cookers.NormalizeCookerName(cookerName);
             if (cooker.Length == 0) return false;
-            var slot = Cookers.FindAvailableAutomationCookerSlot(pool, cooker, used);
+            var slot = Cookers.FindAvailableAutomationCookerSlot(pool, cooker, used, EligibleModels(target));
             if (slot is null) return false;
             used.Add((int)J.Num(slot["controllerIndex"]));
             if (!rows.TryGetValue(cooker, out var row))
@@ -240,7 +247,7 @@ public sealed partial class AutomationCoordinator
                     continue;
                 }
                 var cooker = target is null ? J.Str(recipe?["cooker"]) : J.Str(target["cookerName"]);
-                if (ReserveOverview(cooker, "normal", label) && ++count >= Math.Clamp((int)J.Num(preferences["autoNormalConcurrency"], 2), 1, 6)) break;
+                if (ReserveOverview(cooker, "normal", label, target) && ++count >= Math.Clamp((int)J.Num(preferences["autoNormalConcurrency"], 2), 1, 6)) break;
             }
         }
 
@@ -262,7 +269,7 @@ public sealed partial class AutomationCoordinator
                 var recipe = state["recipeTarget"] as JsonObject ?? recommended;
                 if (recipe is null || RareIngredientDeferral(recipe).Length > 0) continue;
                 var label = $"稀客 {Nonempty(J.Str(order["guestName"]), "未知")} · 桌 {DisplayDesk(order["deskCode"])}";
-                if (ReserveOverview(J.Str(recipe["cookerName"]), "rare", label)
+                if (ReserveOverview(J.Str(recipe["cookerName"]), "rare", label, recipe)
                     && ++count >= Math.Clamp((int)J.Num(preferences["autoRareConcurrency"], 2), 1, 6)) break;
             }
         }

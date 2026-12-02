@@ -1,6 +1,6 @@
 # 稀客调度与订单参与
 
-更新：2026-11-06。本文描述当前 C# 业务模块与 Flutter 客户端的实现；原始订单身份仍由[订单生命周期](runtime-order-lifecycle.md)维护，游戏效果由[游戏 UI 集成](game-ui-integration.md)维护。
+订单身份见[订单生命周期](runtime-order-lifecycle.md)，游戏内目标的发布与撤回见[游戏界面辅助](game-ui-integration.md)。
 
 ## 用户操作与默认行为
 
@@ -37,7 +37,7 @@
 
 人工队列写入口为 `POST /orders/rare/participation`。请求必须来自当前主设备，携带与请求头一致的 `expectedAuthorityRevision`，以及正数 `expectedBusinessGeneration`、`expectedParticipationRevision`。
 
-自动启用策略与名单共用 profile schema 11：`rareGuestParticipationAutoResumeEnabled`、`rareGuestParticipationAutoResumeThresholdPercent`、`rareGuestParticipationAutoResumePosition`。v1–v9严格验证原字段和哈希后补false/30/tail；保留已有设置并要求新的持久化确认，不兼容旧客户端在线写入。自动判定只在游戏主线程本次等待条采样、完整订单对账后进行：检查有效已确认主配置、主设备在线、经营及资源就绪、精确完整身份与已开工保护锚点。配置切换锁忙碌时跳过本次，不阻塞游戏，也不消费一次机会。客户端只编辑规则，不执行阈值算法。
+自动启用策略与名单共用设备 profile。字段为 `rareGuestParticipationAutoResumeEnabled`、`rareGuestParticipationAutoResumeThresholdPercent`、`rareGuestParticipationAutoResumePosition`，各历史版本如何补初值见[设备配置权威](local-api.md#设备配置权威)。游戏主线程采样实际等待条，在完整订单对账后核对已确认的主配置、主设备在线、经营和资源就绪、精确身份及已开工保护。配置切换锁忙时跳过该次采样并保留机会。客户端负责设置和显示。
 
 `action` 为 `pause`、`enable-tail` 或 `enable-front`。`target` 严格使用以下二选一字段：
 

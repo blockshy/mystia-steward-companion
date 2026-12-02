@@ -12,6 +12,7 @@ import 'package:mystia_steward_companion/ui/steward_select.dart';
 
 import 'support/fixture_model.dart';
 import 'support/page_activity_assertions.dart';
+import 'support/select_option.dart';
 
 /// 人工完成读取的模型仅模拟展示端口；真正的 A→B→A 响应丢弃另由 session 契约验证。
 /// 这里允许旧 Future 迟到，以证明页面本身不会提前关闭新请求的加载提示。
@@ -125,7 +126,7 @@ void main() {
       matching: find.byType(EditableText),
     );
     await tester.enterText(search, '合成');
-    await tester.tap(find.text('酒水'));
+    await chooseSelectOption(tester, 'recommendation-result-category', '酒水');
     model.publish();
     await settleQuery(tester);
     expect(model.requests, hasLength(1));
@@ -161,7 +162,11 @@ void main() {
       if (rare) {
         await tester.tap(find.text('稀客'));
         await tester.pump();
-        await tester.tap(find.text('料理参考'));
+        await chooseSelectOption(
+          tester,
+          'recommendation-result-category',
+          '料理参考',
+        );
         await settleQuery(tester);
       }
       // 故意混入同名客人字段，验证通用数据里即使存在该字段也不能扩大筛选范围。
@@ -188,17 +193,11 @@ void main() {
         of: field,
         matching: find.byType(EditableText),
       );
-      // 卡片也显示同名的左栏标题；点击导航控件本身才能验证类别切换。
-      final categories = find.byWidgetPredicate(
-        (widget) =>
-            widget is WorkspaceTabs<String> &&
-            widget.items.containsKey('recipes'),
-      );
-      await tester.tap(
-        find.descendant(
-          of: categories,
-          matching: find.text(rare ? '料理参考' : '料理'),
-        ),
+      // 卡片也有同名标题，必须从类别弹层激活结果，验证切换仅影响本地展示。
+      await chooseSelectOption(
+        tester,
+        'recommendation-result-category',
+        rare ? '料理参考' : '料理',
       );
       await tester.pumpAndSettle();
       expect(tester.widget<StewardField>(field).hint, '筛选料理名称');
@@ -214,11 +213,10 @@ void main() {
         tester.widget<DenseListDetail>(find.byType(DenseListDetail)).items,
         hasLength(1),
       );
-      await tester.tap(
-        find.descendant(
-          of: categories,
-          matching: find.text(rare ? '酒水参考' : '酒水'),
-        ),
+      await chooseSelectOption(
+        tester,
+        'recommendation-result-category',
+        rare ? '酒水参考' : '酒水',
       );
       await tester.pumpAndSettle();
       expect(tester.widget<StewardField>(field).hint, '筛选酒水名称');
@@ -233,6 +231,16 @@ void main() {
         hasLength(1),
       );
       expect(model.requests.length, count);
+      if (rare) {
+        // 同一份稀客返回值可在完整方案和单品之间往返；等待超过防抖再检查请求计数。
+        await chooseSelectOption(
+          tester,
+          'recommendation-result-category',
+          '完整方案',
+        );
+        await settleQuery(tester);
+        expect(model.requests.length, count);
+      }
     }
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
@@ -316,6 +324,15 @@ void main() {
     final selector = find.byKey(const ValueKey('normal-place-selector'));
     await tester.tap(selector);
     await tester.pumpAndSettle();
+    // 选中值和菜单沿用地点原名；无障碍与搜索提示仍明确说明“经营地点”这一字段。
+    expect(find.textContaining('地点：'), findsNothing);
+    final allPlaces = find.byWidgetPredicate(
+      (widget) => widget is FSelectItem<String>,
+    );
+    expect(
+      find.descendant(of: allPlaces, matching: find.text('地点甲')),
+      findsOneWidget,
+    );
     await tester.enterText(
       find.descendant(
         of: find.byWidgetPredicate(
@@ -335,6 +352,10 @@ void main() {
     await tester.tap(item('地点甲'));
     await settleQuery(tester);
     expect(model.requests.last['place'], '地点甲');
+    expect(
+      find.descendant(of: selector, matching: find.text('地点甲')),
+      findsOneWidget,
+    );
     expect(model.requests, hasLength(2));
     model.pending.last.complete();
     await tester.pumpAndSettle();

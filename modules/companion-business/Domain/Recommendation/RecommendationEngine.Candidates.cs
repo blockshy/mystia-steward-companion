@@ -59,18 +59,26 @@ public static partial class RecommendationEngine
         var candidates = new List<JsonObject>();
         foreach (var recipe in Objects(data["recipes"]))
         {
-            if (!Has(context, "availableRecipeIds", Num(recipe["id"])) || !BaseIngredientsAvailable(recipe, byName, context)
+            if (!Has(context, "availableRecipeIds", Num(recipe["id"])) || !NightCookingRules.AllowsRecipe(recipe, context) || !BaseIngredientsAvailable(recipe, byName, context)
                 || Bool(context["filterMissingCookers"]) && !CookerAvailable(recipe, context)) continue;
             var slots = ExtraSlots(recipe, context);
             var baseIds = Strings(recipe["ingredients"]).Where(byName.ContainsKey).Select(x => Num(byName[x]["id"])).Where(x => x >= 0).ToHashSet();
-            if (required.Length > slots || required.Any(x => baseIds.Contains(Num(x["id"])) || HasForbiddenIngredientTag(x, recipe))) continue;
-            var searchRecipe = new SearchRecipe(recipe);
+            if (required.Length > slots || required.Any(x => baseIds.Contains(Num(x["id"])) || NightCookingRules.ForbidsExtra(x, recipe, context))) continue;
+            var searchRecipe = new SearchRecipe(recipe, searchDemand);
             var initial = new IngredientSearchState(searchRecipe, requiredSearch, searchDemand);
             var reserved = baseIds.Union(required.Select(x => Num(x["id"]))).ToHashSet();
             var customer = Obj(demand["customer"]);
             var useful = new[] { Str(demand["requiredFoodTag"]) }.Concat(Strings(customer["positiveTags"]))
                 .Concat(Strings(SpecialFoodTarget(demand)["tags"]))
                 .Concat(Strings(FindTagsThatCanSuppress(Array(initial.Active), Arr(customer["negativeTags"]), Arr(context["tagPriorityRules"])))).ToHashSet();
+            if (searchDemand.CultureFloor) useful.Add(searchDemand.CultureTag);
+            if (searchDemand.FoodFloors != null) useful.UnionWith(searchDemand.FoodFloors.Select(rule => rule.Key));
+            foreach (var (tag, weight) in searchRecipe.ReorderTags)
+            {
+                if (weight > 0) useful.Add(tag);
+                if (weight < 0 && initial.Active.Contains(tag))
+                    useful.UnionWith(Strings(FindTagsThatCanSuppress(Array(initial.Active), Array(new[] { tag }), Arr(context["tagPriorityRules"]))));
+            }
             if (HasFullPopularity(context))
             {
                 // 流行标记由底层标签派生，材料本身不携带该标记。完整模式必须把可产生喜好
@@ -79,13 +87,23 @@ public static partial class RecommendationEngine
                 foreach (var (marker, field) in new[] { ("流行喜爱", "popularFoodTags"), ("流行厌恶", "popularHateFoodTags") })
                 {
                     var sources = Strings(context[field]);
-                    if (positive.Contains(marker)) useful.UnionWith(sources);
+                    if (positive.Contains(marker) || useful.Contains(marker)) useful.UnionWith(sources);
                     if (negative.Contains(marker) && !positive.Contains(marker))
                         useful.UnionWith(Strings(FindTagsThatCanSuppress(Array(initial.Active), Array(sources), Arr(context["tagPriorityRules"]))));
                 }
             }
-            var pool = usable.Where(x => !reserved.Contains(Num(x["id"])) && !HasForbiddenIngredientTag(x, recipe) && Strings(x["tags"]).Any(useful.Contains))
-                .OrderBy(x => Num(x["id"])).Select(x => projectedIngredients[Num(x["id"])]).ToArray();
+            var permitted = usable.Where(x => !reserved.Contains(Num(x["id"])) && !NightCookingRules.ForbidsExtra(x, recipe, context));
+            var relevant = permitted.Where(x => Strings(x["tags"]).Any(useful.Contains));
+            if (searchRecipe.ExtraReorder > 0 && initial.Ingredients.Length == 0 && slots > 0)
+            {
+                // 风神蒸锅“任意加料”只需一份。额外考察每种可行首料的实际喜恶/库存/成本，
+                // 保留最佳代表即可，不为后续每一层束搜索引入整份无关材料目录。
+                var representative = permitted.Where(x => !Strings(x["tags"]).Any(useful.Contains))
+                    .Select(x => new IngredientSearchState(searchRecipe, new[] { projectedIngredients[Num(x["id"])] }, searchDemand))
+                    .OrderBy(state => state, SearchStateComparer).FirstOrDefault();
+                if (representative != null) relevant = relevant.Append(representative.Ingredients[0].Source);
+            }
+            var pool = relevant.OrderBy(x => Num(x["id"])).Select(x => projectedIngredients[Num(x["id"])]).ToArray();
             var preserve = Bool(options["preserveTwoTagSpecialTargetReachability"]) && Arr(SpecialFoodTarget(demand)["tags"]).Count == 2;
             var states = new Dictionary<string, IngredientSearchState> { [initial.Key] = initial };
             var frontier = new[] { initial };
@@ -145,14 +163,16 @@ public static partial class RecommendationEngine
         foreach (var beverage in Objects(data["beverages"]))
         {
             var id = Num(beverage["id"]);
-            if (!Has(context, "availableBeverageIds", id) || Has(context, "excludedBeverageIds", id)) continue;
+            // 已上桌的精确酒水属于订单事实，不受库存扣减或后来排除影响；整桌只允许该实际酒参与评价。
+            if (context["nightServedBeverageId"] is JsonNode served
+                ? Num(served) != id : !Has(context, "availableBeverageIds", id) || Has(context, "excludedBeverageIds", id)) continue;
             var tags = ResolveBeverageTags(CopyPopularityContext(context, Object(("beverage", beverage), ("tagPriorityRules", context["tagPriorityRules"]))));
-            var active = Strings(tags["activeTags"]);
+            var active = Strings(context["nightServedBeverageTags"] ?? tags["activeTags"]);
             var matched = active.Where(Strings(Obj(demand["customer"])["beverageTags"]).Contains).ToArray();
             var meets = active.Contains(Str(demand["requiredBeverageTag"]));
             var conditions = new JsonArray(Condition("beverage.required-tag", "beverage", meets ? "pass" : "warn", meets ? "hard" : "soft", "酒水点单", $"{(meets ? "满足" : "未满足")}点单酒水 {Str(demand["requiredBeverageTag"])}"));
             if (matched.Length > 0) conditions.Add(Condition("beverage.preference", "beverage", "boost", "soft", "酒水偏好", $"命中 {string.Join("、", matched)}"));
-            rows.Add(Object(("beverage", beverage), ("activeTags", tags["activeTags"]), ("matchedTags", Array(matched)),
+            rows.Add(Object(("beverage", beverage), ("activeTags", Array(active)), ("matchedTags", Array(matched)),
                 ("meetsRequiredBeverage", meets), ("ownedQuantity", Num(Obj(context["ownedBeverageQty"])[Key(id)])), ("conditionResults", conditions)));
         }
         return Sorted(rows, CompareBeverageCandidates);
@@ -169,7 +189,7 @@ public static partial class RecommendationEngine
         {
             if (!CanReachRequiredTag(recipe, ingredients, byName, demand, context)) continue;
             reachable++;
-            if (!Has(context, "availableRecipeIds", Num(recipe["id"]))) continue;
+            if (!Has(context, "availableRecipeIds", Num(recipe["id"])) || !NightCookingRules.AllowsRecipe(recipe, context)) continue;
             unlocked++;
             if (!BaseIngredientsAvailable(recipe, byName, context))
             {
@@ -206,7 +226,7 @@ public static partial class RecommendationEngine
         if (Bool(EvaluateIngredientState(recipe, System.Array.Empty<JsonObject>(), demand, context)["meetsRequiredFood"])) return true;
         var slots = ExtraSlots(recipe, context); if (slots <= 0) return false;
         var baseIds = Strings(recipe["ingredients"]).Where(byName.ContainsKey).Select(x => Num(byName[x]["id"])).Where(x => x >= 0).ToHashSet();
-        var allowed = ingredients.Where(x => !baseIds.Contains(Num(x["id"])) && !HasForbiddenIngredientTag(x, recipe)).ToArray();
+        var allowed = ingredients.Where(x => !baseIds.Contains(Num(x["id"])) && !NightCookingRules.ForbidsExtra(x, recipe, context)).ToArray();
         if (allowed.Any(x => Bool(EvaluateIngredientState(recipe, new[] { x }, demand, context)["meetsRequiredFood"]))) return true;
         var count = 5 - Arr(recipe["ingredients"]).Count;
         return Str(demand["requiredFoodTag"]) == "大份" && count > 1 && count <= slots && allowed.Length >= count
@@ -220,7 +240,9 @@ public static partial class RecommendationEngine
     private static bool Has(JsonObject context, string key, double id) => Numbers(context[key]).Contains(id);
     private static bool IngredientExcluded(double id, JsonObject context) => Has(context, "disabledIngredientIds", id) || Has(context, "excludedIngredientIds", id);
     private static bool BaseIngredientsAvailable(JsonObject recipe, Dictionary<string, JsonObject> byName, JsonObject context) =>
-        Strings(recipe["ingredients"]).All(x => byName.TryGetValue(x, out var item) && Has(context, "availableIngredientIds", Num(item["id"])) && !IngredientExcluded(Num(item["id"]), context));
+        Strings(recipe["ingredients"]).All(x => byName.TryGetValue(x, out var item)
+            && (Has(context, "availableIngredientIds", Num(item["id"])) || NightCookingRules.FreeMenuBase(recipe, context))
+            && !IngredientExcluded(Num(item["id"]), context));
     private static bool CookerAvailable(JsonObject recipe, JsonObject context) => !Bool(context["hasCookerSnapshot"]) || Strings(context["placedCookerNames"]).Contains(Str(recipe["cooker"]));
     private static double ExtraSlots(JsonObject recipe, JsonObject context) => Math.Max(0, Math.Min(5 - Arr(recipe["ingredients"]).Count, Num(context["maxExtraIngredients"])));
     private static JsonObject SpecialFoodTarget(JsonObject demand)
@@ -233,8 +255,9 @@ public static partial class RecommendationEngine
     private static JsonObject EvaluateIngredientState(JsonObject recipe, IEnumerable<JsonObject> extras, JsonObject demand, JsonObject context)
     {
         var quantities = Obj(context["ownedIngredientQty"]);
-        return new IngredientSearchState(new SearchRecipe(recipe), extras.Select(x => new SearchIngredient(x, quantities)).ToArray(),
-            new SearchDemand(demand, context)).ToJson();
+        var search = new SearchDemand(demand, context);
+        return new IngredientSearchState(new SearchRecipe(recipe, search), extras.Select(x => new SearchIngredient(x, quantities)).ToArray(),
+            search).ToJson();
     }
 
     private static JsonObject FoodCandidate(JsonObject recipe, JsonObject state, JsonObject demand, JsonObject context, Dictionary<string, JsonObject> byName, bool includeCatalog = true)

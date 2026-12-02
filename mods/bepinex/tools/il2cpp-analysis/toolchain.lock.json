@@ -33,8 +33,7 @@
       "sha256": "b90967f3c22d7b5ef5653726793757ab5a690625c5d7b89a950424e9577a7533"
     },
     "ida": {
-      "version": "9.0.0.240925",
-      "defaultInstallDirectory": "/huyu/software/IDA Pro-v9.0 RC1-Linux"
+      "version": "9.0.0.240925"
     }
   }
 }

@@ -6,7 +6,7 @@ import argparse
 import csv
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import platform
 import re
 import struct
@@ -23,13 +23,27 @@ KEY_METHODS = {
 }
 TOKEN_PATTERN = re.compile(r'Token = "(0x[0-9A-Fa-f]+)"')
 RVA_PATTERN = re.compile(r'RVA = "(0x[0-9A-Fa-f]+)"')
+# 只将两份 IDA 脚本定义的技术计数写入汇总。旧版或第三方导出可能另含安装路径及本地身份。
+IDA_IMPORT_COUNTS = """
+    declaration_errors address_count functions_added functions_failed script_method_count
+    unique_script_method_address_count names_applied names_failed signatures_applied signatures_failed
+    strings_applied metadata_applied metadata_signatures_failed metadata_methods_applied final_function_count
+""".split()
+IDA_EXPORT_COUNTS = """
+    hexrays_available import_count export_count segment_count string_count name_count function_count
+    pseudocode_ok pseudocode_failed disassembly_fallback_ok disassembly_fallback_failed
+    disassembly_text_decode_fallback_count call_xref_count post_export_function_count
+    post_export_added_function_count post_export_missing_function_count function_set_stable
+    pseudocode_file_count pseudocode_shard_count disassembly_file_count disassembly_shard_count body_file_counts_verified
+""".split()
+VERSION_TEXT = re.compile(r"[0-9][A-Za-z0-9.+-]*")
 
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--game-root", required=True, type=Path)
     parser.add_argument("--analysis-root", required=True, type=Path)
-    parser.add_argument("--legacy-root", required=True, type=Path)
+    parser.add_argument("--legacy-root", type=Path, help="可选的历史分析导出目录")
     parser.add_argument("--toolchain-lock", required=True, type=Path)
     parser.add_argument("--steam-appmanifest", type=Path)
     return parser.parse_args()
@@ -111,19 +125,68 @@ def parse_legacy_stats(path: Path) -> dict[str, int | bool | str]:
     return result
 
 
-def legacy_zip_pseudocode_paths(path: Path) -> set[str]:
+def legacy_zip_pseudocode_paths(path: Path) -> set[str] | None:
     if not path.is_file():
-        return set()
-    with zipfile.ZipFile(path) as archive:
-        return {
-            name
-            for name in archive.namelist()
-            if name.startswith("pseudocode/") and name.endswith(".c")
-        }
+        return None
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return {name for name in archive.namelist() if name.startswith("pseudocode/") and name.endswith(".c")}
+    except zipfile.BadZipFile:
+        # 残缺的历史附件不影响当前导出。未知与已成功读取的空 ZIP 使用不同的返回值。
+        return None
 
 
 def load_json(path: Path) -> dict[str, object]:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def ida_statistics(report: dict[str, object], counts: list[str]) -> dict[str, object]:
+    """挑选已知计数、版本与映像基址；报告缺失的测量值保持缺失。"""
+    result = {key: report[key] for key in counts if isinstance(report.get(key), int)}
+    for key, pattern in (("image_base", re.compile(r"0[xX][0-9A-Fa-f]+")),
+                         ("ida_version", VERSION_TEXT), ("hexrays_version", VERSION_TEXT)):
+        value = report.get(key)
+        if isinstance(value, str) and pattern.fullmatch(value):
+            result[key] = value
+    return result
+
+
+def toolchain_summary(lock: dict[str, object]) -> dict[str, object]:
+    """只摘录公共工具的版本和归档摘要；旧锁的安装位置、下载源及未知厂商字段不属于输入身份。"""
+    result = {}
+    for name in ("il2cppDumper", "cpp2Il", "ilspyCmd", "bepInEx", "unityBaseLibraries", "ida"):
+        info = lock.get("tools", {}).get(name)
+        if not isinstance(info, dict):
+            continue
+        selected = {}
+        digest = re.compile(r"[0-9A-Fa-f]{64}")
+        for key, pattern in (("version", VERSION_TEXT), ("unityVersion", VERSION_TEXT),
+                             ("sha256", digest), ("nupkgSha256", digest)):
+            value = info.get(key)
+            if isinstance(value, str) and pattern.fullmatch(value):
+                selected[key] = value
+        if type(info.get("build")) is int:
+            selected["build"] = info["build"]
+        result[name] = selected
+    return result
+
+
+def decompilation_summary(report: dict[str, object]) -> dict[str, object]:
+    """汇总程序集结果，保留退出码和推断标志；详细日志与工具绝对路径只留在阶段原件。"""
+    fields = ("inferredFromGeneratedLayout", "assemblyCount", "projectSuccessCount", "projectFailureCount",
+              "fallbackEnabled", "fallbackFailureCount")
+    summary = {key: report[key] for key in fields if key in report}
+    # 两类报告分别来自实际反编译和布局推断。Windows 或 Linux 生成的输入都只保留程序集名称。
+    for key in ("projectFailures", "fallbackAssemblies", "fallbackFailures"):
+        if key in report:
+            summary[key] = [PureWindowsPath(name).name for name in report[key]]
+    if "results" in report:
+        summary["results"] = [
+            {"assembly": PureWindowsPath(item["assembly"]).name,
+             **{key: item[key] for key in ("projectReturnCode", "fallbackReturnCode") if key in item}}
+            for item in report["results"]
+        ]
+    return summary
 
 
 def command_output(command: list[str]) -> str:
@@ -181,18 +244,45 @@ def load_or_infer_decompilation_report(
     return report
 
 
-def old_key_methods(function_index: Path) -> dict[str, dict[str, str]]:
-    found: dict[str, dict[str, str]] = {}
+def read_legacy_index(
+    function_index: Path, pseudocode_paths: set[str] | None, stats: dict[str, int | bool | str],
+) -> tuple[dict[str, str], set[str] | None]:
+    """按历史 CSV 中可验证的列读取关键方法与缺失集合，缺列、坏行或缺归档时不发布虚假的零值。"""
+    methods: dict[str, str] = {}
     if not function_index.is_file():
-        return found
+        return methods, None
+    image_base = stats.get("image_base")
+    if isinstance(image_base, str) and re.fullmatch(r"0[xX][0-9A-Fa-f]+", image_base):
+        image_base = int(image_base, 16)
     with function_index.open("r", encoding="utf-8-sig", newline="") as source:
-        for row in csv.DictReader(source):
+        reader = csv.DictReader(source)
+        fields = reader.fieldnames or []
+        if "address" not in fields:
+            return methods, None
+        failed: set[str] | None = set() if "pseudocode_file" in fields and pseudocode_paths is not None else None
+        count = 0
+        for row in reader:
+            count += 1
+            address = row.get("address") or ""
+            if not re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]+", address):
+                failed = None
+                continue
             name = row.get("name", "")
             if name in KEY_METHODS:
-                address = int(row["address"], 16)
-                row["rva"] = f"0x{address - 0x180000000:X}"
-                found[name] = row
-    return found
+                # 优先采用 CSV 明示值，也可按该历史导出的基址换算；不能借用当前游戏的基址。
+                rva = row.get("rva")
+                if not rva and type(image_base) is int and 0 <= image_base <= int(address, 16):
+                    rva = f"0x{int(address, 16) - image_base:X}"
+                methods[name] = rva or "unknown"
+            if row.get("pseudocode_file") is None:
+                failed = None
+            elif failed is not None and row["pseudocode_file"] not in pseudocode_paths:
+                failed.add(f"0X{int(address, 16):X}")
+        # 只有表头也可能是中断导出的残件。独立计数与表行数矛盾时不能认定剩余地址未收录。
+        expected = stats.get("function_count")
+        if (type(expected) is int or count == 0) and count != expected:
+            failed = None
+    return methods, failed
 
 
 def new_key_methods(function_index: Path) -> dict[str, dict[str, str]]:
@@ -207,24 +297,20 @@ def new_key_methods(function_index: Path) -> dict[str, dict[str, str]]:
     return found
 
 
-def legacy_failed_addresses(function_index: Path, pseudocode_paths: set[str]) -> set[str]:
-    failed: set[str] = set()
-    if not function_index.is_file():
-        return failed
-    with function_index.open("r", encoding="utf-8-sig", newline="") as source:
-        for row in csv.DictReader(source):
-            if row.get("pseudocode_file", "") not in pseudocode_paths:
-                failed.add(row["address"].upper())
-    return failed
-
-
-def new_body_kinds(function_index: Path) -> dict[str, str]:
+def new_body_kinds(function_index: Path) -> dict[str, str] | None:
     kinds: dict[str, str] = {}
     if not function_index.is_file():
-        return kinds
+        return None
     with function_index.open("r", encoding="utf-8", newline="") as source:
-        for row in csv.DictReader(source):
-            kinds[row["address"].upper()] = row.get("body_kind", "unavailable")
+        reader = csv.DictReader(source)
+        if not {"address", "body_kind"}.issubset(reader.fieldnames or []):
+            return None
+        for row in reader:
+            address = row.get("address") or ""
+            kind = row.get("body_kind")
+            if not re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]+", address) or kind not in {"pseudocode", "disassembly", "unavailable"}:
+                return None
+            kinds[f"0X{int(address, 16):X}"] = kind
     return kinds
 
 
@@ -243,7 +329,9 @@ def main() -> int:
     arguments = parse_arguments()
     game_root = arguments.game_root.resolve()
     analysis_root = arguments.analysis_root.resolve()
-    legacy_root = arguments.legacy_root.resolve()
+    legacy_root = arguments.legacy_root.resolve() if arguments.legacy_root else None
+    if legacy_root is not None and not legacy_root.is_dir():
+        raise NotADirectoryError(legacy_root)
     toolchain_lock = arguments.toolchain_lock.resolve()
 
     game_assembly = game_root / "GameAssembly.dll"
@@ -262,8 +350,8 @@ def main() -> int:
     manifest_names_without_dummy = sorted(set(scripting_assemblies) - set(dummy_names))
     dummy_names_without_manifest = sorted(set(dummy_names) - set(scripting_assemblies))
     metadata_magic, metadata_format_version = metadata_version(metadata)
-    ida_stats = load_json(analysis_root / "ida" / "export" / "export_stats.json")
-    ida_import_stats = load_json(analysis_root / "ida" / "import_stats.json")
+    ida_stats = ida_statistics(load_json(analysis_root / "ida" / "export" / "export_stats.json"), IDA_EXPORT_COUNTS)
+    ida_import_stats = ida_statistics(load_json(analysis_root / "ida" / "import_stats.json"), IDA_IMPORT_COUNTS)
     metadata_report = load_or_infer_decompilation_report(
         analysis_root / "reports" / "metadata-decompilation.json",
         dummy_directory,
@@ -276,60 +364,41 @@ def main() -> int:
         analysis_root / "managed-source" / "interop-783-il",
     )
 
-    old_stats = parse_legacy_stats(legacy_root / "08_export_stats.txt")
-    old_pseudocode_disk = count_files(legacy_root / "pseudocode", "*.c")
-    old_zip_pseudocode_paths = legacy_zip_pseudocode_paths(legacy_root / "ida_ai.zip")
-    old_pseudocode_zip = len(old_zip_pseudocode_paths)
-    old_key_rows = old_key_methods(legacy_root / "01_functions_index.csv")
     new_key_rows = new_key_methods(analysis_root / "ida" / "export" / "functions.csv")
-    old_failed = legacy_failed_addresses(
-        legacy_root / "01_functions_index.csv",
-        old_zip_pseudocode_paths,
-    )
     new_bodies = new_body_kinds(analysis_root / "ida" / "export" / "functions.csv")
-    old_failed_now_pseudocode = sum(new_bodies.get(address) == "pseudocode" for address in old_failed)
-    old_failed_now_disassembly = sum(new_bodies.get(address) == "disassembly" for address in old_failed)
-    old_failed_now_unavailable = sum(new_bodies.get(address) == "unavailable" for address in old_failed)
-    old_failed_missing = sum(address not in new_bodies for address in old_failed)
+    expected_functions = ida_stats.get("function_count")
+    if new_bodies is not None and (type(expected_functions) is int or not new_bodies) and len(new_bodies) != expected_functions:
+        new_bodies = None
     mapped_method_addresses = csv_addresses(analysis_root / "ida" / "method_map.csv")
-    indexed_function_addresses = set(new_bodies)
+    indexed_function_addresses = set(new_bodies or {})
     mapped_method_function_starts = mapped_method_addresses & indexed_function_addresses
-    old_assembly_csharp = legacy_root / "Assembly-CSharp"
-    new_assembly_csharp = analysis_root / "managed-source" / "metadata" / "Assembly-CSharp"
-    old_tokens = collect_declaration_values(old_assembly_csharp, TOKEN_PATTERN)
-    new_tokens = collect_declaration_values(new_assembly_csharp, TOKEN_PATTERN)
-    old_rvas = collect_declaration_values(old_assembly_csharp, RVA_PATTERN)
-    new_rvas = collect_declaration_values(new_assembly_csharp, RVA_PATTERN)
-    assembly_csharp_paths_match = (
-        relative_csharp_paths(old_assembly_csharp) == relative_csharp_paths(new_assembly_csharp)
-    )
     input_files = {
         "gameAssembly": {
-            "path": str(game_assembly),
+            "path": game_assembly.relative_to(game_root).as_posix(),
             "size": game_assembly.stat().st_size,
             "sha256": sha256(game_assembly),
         },
         "globalMetadata": {
-            "path": str(metadata),
+            "path": metadata.relative_to(game_root).as_posix(),
             "size": metadata.stat().st_size,
             "sha256": sha256(metadata),
             "magic": metadata_magic,
             "version": metadata_format_version,
         },
         "globalGameManagers": {
-            "path": str(global_game_managers),
+            "path": global_game_managers.relative_to(game_root).as_posix(),
             "size": global_game_managers.stat().st_size,
             "sha256": sha256(global_game_managers),
         },
         "scriptingAssemblies": {
-            "path": str(scripting_assemblies_path),
+            "path": scripting_assemblies_path.relative_to(game_root).as_posix(),
             "size": scripting_assemblies_path.stat().st_size,
             "sha256": sha256(scripting_assemblies_path),
         },
     }
     if arguments.steam_appmanifest and arguments.steam_appmanifest.is_file():
         input_files["steamAppManifest"] = {
-            "path": str(arguments.steam_appmanifest.resolve()),
+            "path": arguments.steam_appmanifest.name,
             "size": arguments.steam_appmanifest.stat().st_size,
             "sha256": sha256(arguments.steam_appmanifest),
         }
@@ -342,10 +411,10 @@ def main() -> int:
         "hostEnvironment": {
             "dotnetSdk": command_output(["dotnet", "--version"]),
             "python": platform.python_version(),
-            "pythonExecutable": sys.executable,
+            "pythonExecutable": Path(sys.executable).name,
         },
         "inputs": input_files,
-        "toolchain": toolchain.get("tools", {}),
+        "toolchain": toolchain_summary(toolchain),
         "assemblies": {
             "scriptingManifestCount": len(scripting_assemblies),
             "nonEmptyDummyCount": len(dummy_names),
@@ -371,120 +440,95 @@ def main() -> int:
         "idaExport": ida_stats,
         "idaMethodMapCoverage": {
             "uniqueMappedMethodAddressCount": len(mapped_method_addresses),
-            "mappedAddressesAtFunctionStartCount": len(mapped_method_function_starts),
+            "mappedAddressesAtFunctionStartCount": len(mapped_method_function_starts) if new_bodies is not None else None,
             "mappedAddressesMissingFromFunctionIndexCount": len(
                 mapped_method_addresses - indexed_function_addresses
-            ),
+            ) if new_bodies is not None else None,
         },
-        "metadataDecompilation": metadata_report,
-        "interopDecompilation": interop_report,
-        "legacyComparison": {
-            "oldFailedFunctionCount": len(old_failed),
-            "oldFailuresNowPseudocode": old_failed_now_pseudocode,
-            "oldFailuresNowDisassembly": old_failed_now_disassembly,
-            "oldFailuresNowUnavailable": old_failed_now_unavailable,
-            "oldFailuresMissingFromNewIndex": old_failed_missing,
-        },
+        "metadataDecompilation": decompilation_summary(metadata_report),
+        "interopDecompilation": decompilation_summary(interop_report),
+        "legacyComparison": None,
     }
 
-    manifest_path = analysis_root / "analysis-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # 当次统计可独立生成。旧导出仅用于显式对照，避免将缺少输入误报为零或宣称已恢复函数体。
+    report = f"""# IL2CPP 分析报告
 
-    new_function_count = ida_stats.get("function_count", "pending")
-    new_pseudocode = ida_stats.get("pseudocode_ok", "pending")
-    new_fallback = ida_stats.get("disassembly_fallback_ok", "pending")
-    new_unavailable = ida_stats.get("disassembly_fallback_failed", "pending")
-    key_rows = []
-    for method, expected_rva in KEY_METHODS.items():
-        old_row = old_key_rows.get(method, {})
-        old_rva = old_row.get("rva", "missing")
-        old_body = (
-            "pseudocode"
-            if old_row.get("pseudocode_file", "") in old_zip_pseudocode_paths
-            else "unavailable"
-        )
-        new_row = new_key_rows.get(method, {})
-        new_rva = new_row.get("rva", "missing")
-        new_body = new_row.get("body_kind", "missing")
-        status = "match" if old_rva.upper() == expected_rva.upper() and new_rva.upper() == expected_rva.upper() else "review"
-        key_rows.append(
-            f"| `{method}` | `{old_rva}` | `{old_body}` | `{new_rva}` | `{new_body}` | {status} |"
-        )
-
-    report = f"""# 新旧 IL2CPP 分析完整性对比
-
-## 输入身份
+## 输入与工具
 
 - Steam App / Build：`1584090` / `{manifest['steamBuildId'] or 'unknown'}`
 - Unity：`{manifest['unityVersion']}`；metadata：`{metadata_magic}` / v{metadata_format_version}
-- 生成环境：.NET SDK `{manifest['hostEnvironment']['dotnetSdk']}`；Python `{manifest['hostEnvironment']['python']}`
+- .NET SDK：`{manifest['hostEnvironment']['dotnetSdk']}`；Python：`{manifest['hostEnvironment']['python']}`
 - `GameAssembly.dll` SHA-256：`{input_files['gameAssembly']['sha256']}`
 - `global-metadata.dat` SHA-256：`{input_files['globalMetadata']['sha256']}`
-- 旧资料没有保存输入哈希，因此关键 RVA 一致只能证明高度相符，不能替代二进制哈希同一性证明。
 
-## 可检索内容
+## 当前导出
 
-| 项目 | 旧分析 | 新分析 |
-| --- | ---: | ---: |
-| ScriptingAssemblies 清单 | 未保存完整程序集层 | {len(scripting_assemblies)} |
-| ScriptingAssemblies 中有 DummyDll 的条目 | 旧资料未提供 | {len(manifest_names_with_dummy)} / {len(scripting_assemblies)} |
-| DummyDll 总数（含运行时/框架程序集） | 仅提供 Assembly-CSharp 源码 | {len(dummy_names)} |
-| BepInEx #783 Cpp2IL 输入程序集 | 旧资料未提供 | {manifest['assemblies']['cpp2IlBepInExDummyCount']} |
-| metadata C# 项目成功 | 未保存 | {metadata_report.get('projectSuccessCount', 'unknown')} / {metadata_report.get('assemblyCount', 'unknown')} |
-| Assembly-CSharp C# 文件 | {count_files(old_assembly_csharp, '*.cs')} | {count_files(new_assembly_csharp, '*.cs')} |
-| Assembly-CSharp 唯一 metadata token | {len(old_tokens)} | {len(new_tokens)} |
-| Assembly-CSharp 唯一 Native RVA | {len(old_rvas)} | {len(new_rvas)} |
-| 全部 metadata C# 文件 | 仅 Assembly-CSharp | {manifest['searchableSources']['metadataCSharpFileCount']} |
-| BepInEx #783 interop C# 项目成功 | 旧资料未提供 | {interop_report.get('projectSuccessCount', 'unknown')} / {interop_report.get('assemblyCount', 'unknown')} |
-| BepInEx #783 interop C# 文件 | 旧资料未提供 | {manifest['searchableSources']['interopCSharpFileCount']} |
-| interop 精确 CIL fallback | 旧资料未提供 | {manifest['searchableSources']['interopIlFallbackFileCount']} |
-| IDA 函数 | {old_stats.get('function_count', 'unknown')} | {new_function_count} |
-| 导出前后函数集合稳定 | 旧资料未记录 | {ida_stats.get('function_set_stable', 'pending')} |
-| 唯一托管方法地址位于 IDA 函数起点 | 旧资料未保存完整映射 | {len(mapped_method_function_starts)} / {len(mapped_method_addresses)} |
-| Hex-Rays 伪代码 | {old_pseudocode_zip}（ZIP） | {new_pseudocode} |
-| 伪代码失败后的反汇编 | 0 | {new_fallback} |
-| 无效 Unicode 文本以原始指令字节保留 | 旧资料未记录 | {ida_stats.get('disassembly_text_decode_fallback_count', 'pending')} |
-| 完全无函数体 | {old_stats.get('pseudocode_failed', 'unknown')} | {new_unavailable} |
-| 函数体文件计数核对 | 旧展开目录与 ZIP 不一致 | {ida_stats.get('body_file_counts_verified', 'pending')} |
+| 项目 | 结果 |
+| --- | ---: |
+| 游戏清单内有 DummyDll 的程序集 | {len(manifest_names_with_dummy)} / {len(scripting_assemblies)} |
+| DummyDll 总数（含框架） | {len(dummy_names)} |
+| Cpp2IL 输入 / interop 输出程序集 | {manifest['assemblies']['cpp2IlBepInExDummyCount']} / {manifest['assemblies']['interopAssemblyCount']} |
+| metadata / interop 成功反编译项目 | {metadata_report.get('projectSuccessCount', 'unknown')} / {interop_report.get('projectSuccessCount', 'unknown')} |
+| metadata / interop C# 文件 | {manifest['searchableSources']['metadataCSharpFileCount']} / {manifest['searchableSources']['interopCSharpFileCount']} |
+| interop CIL 后备文件 | {manifest['searchableSources']['interopIlFallbackFileCount']} |
+| 落在函数起点的托管方法地址 | {len(mapped_method_function_starts) if new_bodies is not None else 'unknown'} / {len(mapped_method_addresses)} |
+| IDA 函数 / Hex-Rays 伪代码 | {ida_stats.get('function_count', 'pending')} / {ida_stats.get('pseudocode_ok', 'pending')} |
+| 反汇编后备 / 仍无函数体 | {ida_stats.get('disassembly_fallback_ok', 'pending')} / {ida_stats.get('disassembly_fallback_failed', 'pending')} |
 
-旧 `pseudocode/` 展开目录只有 {old_pseudocode_disk} 个文件，而 `ida_ai.zip` 中有 {old_pseudocode_zip} 个；
-缺口集中在地址尾段，属于旧展开未完成，不是旧 ZIP 或命名碰撞造成的数据丢失。新 IDA 输出按 RVA
-中低 8 位（`(RVA >> 4) & 0xff`）分成 256 个目录，并以导出统计核对实际文件数。
+## 关键方法
 
-旧索引中 {len(old_failed)} 个无函数体地址，在新索引中有 {old_failed_now_pseudocode} 个恢复为 Hex-Rays
-伪代码、{old_failed_now_disassembly} 个由反汇编覆盖、{old_failed_now_unavailable} 个仍完全不可用，另有
-{old_failed_missing} 个未出现在新索引。该逐地址闭环比只比较两个版本的总函数数更能反映实际可检索性。
-
-游戏清单中 {len(scripting_assemblies)} 个程序集有 {len(manifest_names_with_dummy)} 个对应非空 DummyDll；其余
-{len(manifest_names_without_dummy)} 个条目在当前 IL2CPP metadata 中没有可输出类型，不应伪造空源码工程。另有
-{len(dummy_names_without_manifest)} 个运行时/框架 DummyDll 本就不在 `ScriptingAssemblies.json` 中，因此 DummyDll 总数为
-{len(dummy_names)}；这两个口径不能直接相减。
-
-旧、新 Assembly-CSharp 分别有 {count_files(old_assembly_csharp, '*.cs')} / {count_files(new_assembly_csharp, '*.cs')}
-个 C# 文件；相对路径集合{'一致' if assembly_csharp_paths_match else '不一致'}，token
-交集为 {len(old_tokens & new_tokens)}，新资料另有 {len(new_tokens - old_tokens)} 个、旧资料另有
-{len(old_tokens - new_tokens)} 个；Native RVA 交集为 {len(old_rvas & new_rvas)}，新资料另有
-{len(new_rvas - old_rvas)} 个、旧资料另有 {len(old_rvas - new_rvas)} 个。新资料明显覆盖更多声明，但因旧输入
-哈希和 Steam build 未保存，差异也可能包含游戏版本变化，不能把它描述成同一二进制上的纯工具提升。
-
-## 关键运行时交叉验证
-
-| 方法 | 旧 RVA | 旧函数体 | 新 RVA | 新函数体 | 结果 |
-| --- | --- | --- | --- | --- | --- |
-{chr(10).join(key_rows)}
-
-新 interop 同时确认了 `DEYU.Singletons.Singleton<T>.Instance`、`DataBaseDay.allNPCs`、
-`RunTimeAlbum.RecordedSpecialNPCs` 的静态属性 wrapper，`NPC.possibleDestinations` 的
-`Il2CppReferenceArray<Destination>`，以及 `SchedulerNode.Character.characterIdentity` 的公开字段形态。
-这些形态只用于与 Assembly-CSharp/IDA 结论交叉验证，不能用 DummyDll 的空方法体推断运行时行为。
-
-## 已排除的无效路径
-
-- Cpp2IL `{toolchain['tools']['cpp2Il']['version']}` 的 `dll_il_recovery` 输出器实际只写
-  `ldnull; throw`，不提供方法恢复；新流程不生成或发布这类误导性“恢复源码”。
-- Steam 目录中安装的 BepInEx 不属于分析输入；interop 只由锁定的 Windows x64 #783 包离线生成。
-- ILSpy 项目模式不能表示的复杂 interop 泛型程序集不会被静默忽略；它们改以精确 CIL 输出并在报告中列名。
+| 方法 | 参考 RVA | 当前 RVA | 当前函数体 |
+| --- | --- | --- | --- |
 """
+    for method, expected_rva in KEY_METHODS.items():
+        current = new_key_rows.get(method, {})
+        report += f"| `{method}` | {expected_rva} | {current.get('rva', 'unknown')} | {current.get('body_kind', 'unknown')} |\n"
+
+    if legacy_root is not None:
+        # 对照沿用旧版 CSV 与伪代码 ZIP 的布局；资料不全时保留各表的缺失状态。
+        old_csv = legacy_root / "01_functions_index.csv"
+        old_zip = legacy_root / "ida_ai.zip"
+        old_archive = legacy_zip_pseudocode_paths(old_zip)
+        old_stats = parse_legacy_stats(legacy_root / "08_export_stats.txt")
+        old_methods, old_failed = read_legacy_index(old_csv, old_archive, old_stats)
+        report += "\n## 历史导出对照\n\n"
+        old_count = old_stats.get("function_count")
+        report += f"- 历史 IDA 函数：{old_count if type(old_count) is int else 'unknown'}\n"
+        if old_archive is not None:
+            report += f"- 归档伪代码：{len(old_archive)} 个文件\n"
+        if old_failed is not None and new_bodies is not None:
+            comparison = {
+                "oldFailedFunctionCount": len(old_failed),
+                "oldFailuresNowPseudocode": sum(new_bodies.get(a) == "pseudocode" for a in old_failed),
+                "oldFailuresNowDisassembly": sum(new_bodies.get(a) == "disassembly" for a in old_failed),
+                "oldFailuresNowUnavailable": sum(new_bodies.get(a) == "unavailable" for a in old_failed),
+                "oldFailuresMissingFromNewIndex": sum(a not in new_bodies for a in old_failed),
+            }
+            manifest["legacyComparison"] = comparison
+            report += (f"- 旧索引缺少伪代码的 {len(old_failed)} 个地址在当前导出中对应 "
+                       f"{comparison['oldFailuresNowPseudocode']} 个伪代码、"
+                       f"{comparison['oldFailuresNowDisassembly']} 个反汇编、"
+                       f"{comparison['oldFailuresNowUnavailable']} 个无函数体；"
+                       f"{comparison['oldFailuresMissingFromNewIndex']} 个未收录。\n")
+        else:
+            report += "- 索引或历史伪代码归档不完整，无法统计函数体差异。\n"
+        if old_methods:
+            report += "\n| 方法 | 历史 RVA | 当前 RVA |\n| --- | --- | --- |\n"
+            for method, old_rva in old_methods.items():
+                report += f"| `{method}` | {old_rva} | {new_key_rows.get(method, {}).get('rva', 'unknown')} |\n"
+        old_source = legacy_root / "Assembly-CSharp"
+        new_source = analysis_root / "managed-source" / "metadata" / "Assembly-CSharp"
+        if old_source.is_dir() and new_source.is_dir():
+            old_paths, new_paths = relative_csharp_paths(old_source), relative_csharp_paths(new_source)
+            report += f"\nAssembly-CSharp 文件数为 {len(old_paths)} / {len(new_paths)}，两侧共有 {len(old_paths & new_paths)} 个相对路径。\n"
+            for label, pattern in [("metadata token", TOKEN_PATTERN), ("Native RVA", RVA_PATTERN)]:
+                old_values = collect_declaration_values(old_source, pattern)
+                new_values = collect_declaration_values(new_source, pattern)
+                report += f"- {label}：旧 {len(old_values)}，新 {len(new_values)}，交集 {len(old_values & new_values)}。\n"
+        report += "\n比较运行逻辑前，先核对两次输入的二进制摘要和游戏版本。\n"
+
+    manifest_path = analysis_root / "analysis-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (analysis_root / "comparison-report.md").write_text(report, encoding="utf-8")
     print(manifest_path)
     print(analysis_root / "comparison-report.md")

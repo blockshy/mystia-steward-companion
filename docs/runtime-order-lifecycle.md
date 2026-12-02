@@ -1,7 +1,5 @@
 # 运行时订单生命周期
 
-更新日期：2026-11-08
-
 本文档只定义普客与稀客订单从原生创建绑定到终态退休的权威身份、Hook 和业务投影。运行时目录与场景读取见 [运行时 Provider](runtime-provider.md)，订单后续副作用见 [自动化运行时](automation-runtime.md)，特殊经营的命名例外见[特殊经营实现](special-business-implementation.md)。
 
 ## 权威来源

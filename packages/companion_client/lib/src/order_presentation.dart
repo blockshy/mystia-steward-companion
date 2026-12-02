@@ -2,6 +2,10 @@ import 'dart:convert';
 
 import 'package:companion_protocol/companion_protocol.dart';
 
+/// 同一笔订单短时失去正式正文时的显示窗口。覆盖实测约 2.29 秒的更新间隙，
+/// 并让长期没有结果的版面、历史执行诊断及时退回等待状态。
+const servicePresentationRefreshWindow = Duration(seconds: 3);
+
 /// 将最后成功的 C# 方案附到最新现场订单，供经营列表和专注页只读展示。
 ///
 /// 订单的增删、送达、评价和客人身份只来自 snapshot；旧计算结果不能决定哪些订单仍存在。
@@ -11,6 +15,9 @@ JsonMap projectLiveServiceOrders(
   JsonMap snapshot,
   JsonMap recommendations, {
   required bool contextMatches,
+  bool appearanceMatches = false,
+  String? appearanceScope,
+  bool calculationFailed = false,
   bool current = false,
 }) => {
   'rareSnapshotAvailable': _available(snapshot['nightBusiness']),
@@ -26,6 +33,9 @@ JsonMap projectLiveServiceOrders(
     ],
     normal: false,
     contextMatches: contextMatches,
+    appearanceMatches: appearanceMatches,
+    appearanceScope: appearanceScope,
+    calculationFailed: calculationFailed,
     current: current,
     pausedRareKeys: _pausedRarePresentationKeys(snapshot),
   ),
@@ -36,6 +46,9 @@ JsonMap projectLiveServiceOrders(
     _records(recommendations['normalOrderDetailPlans']),
     normal: true,
     contextMatches: contextMatches,
+    appearanceMatches: appearanceMatches,
+    appearanceScope: appearanceScope,
+    calculationFailed: calculationFailed,
     current: current,
   ),
 };
@@ -150,11 +163,116 @@ bool _available(Object? value) {
       (context['error'] == null || context['error'] == '');
 }
 
+/// 将原分配色限定到当前仍可唯一核验的现场成员。推荐暂缺不影响已知颜色；
+/// 同桌换客、重复行、订单消失或现场读取失败时，即使旧诊断仍留在界面也不能借色。
+List<JsonMap> liveServiceOrderColors(JsonMap snapshot, Object? assignments) {
+  final generation = snapshot['nightBusinessGeneration'];
+  if (generation is! int || generation <= 0 || assignments is! List)
+    return const [];
+  final active = _activeIdentities(snapshot);
+  final paused = _pausedRarePresentationKeys(snapshot);
+  return [
+    for (final row in _records(assignments))
+      if ((row['kind'] == 'normal' || row['kind'] == 'rare') &&
+          row['businessGeneration'] == generation)
+        if (active[(
+              row['kind'] == 'normal',
+              _identity(row, normal: row['kind'] == 'normal'),
+            )]
+            case final JsonMap order)
+          // 分色回执可能比现场快照晚一轮。已经送齐、待评价、已评价或明确暂停时立即撤色，
+          // 避免与下一笔实际需要处理的订单争用同一颜色；诊断与订单本身仍然可查看。
+          if (order['hasEvaluated'] != true &&
+              order['readyToEvaluate'] != true &&
+              !(order['hasServedFood'] == true &&
+                  order['hasServedBeverage'] == true) &&
+              (row['kind'] != 'rare' ||
+                  !paused.contains(_rarePresentationKey(order))))
+            row,
+  ];
+}
+
+/// 只返回仍属于现场唯一身份的历史诊断。调用方只在短暂缺帧时展示，并禁用这些
+/// 行的所有动作。正式空列表、跨场和读不到订单均无需展示上一帧的任务。
+List<JsonMap> liveServiceDiagnosticReferences(
+  JsonMap snapshot,
+  Object? previous, {
+  required bool normal,
+}) {
+  final active = _activeIdentities(snapshot);
+  final rows = _records(previous);
+  final previousCounts = <String, int>{};
+  for (final row in rows) {
+    final key = _identity(_map(row['colorOrderIdentity']), normal: normal);
+    if (key != null)
+      previousCounts.update(key, (count) => count + 1, ifAbsent: () => 1);
+  }
+  return [
+    for (final row in rows)
+      if (_identity(_map(row['colorOrderIdentity']), normal: normal)
+          case final String id)
+        if (previousCounts[id] == 1 && active[(normal, id)] != null)
+          {...row, 'presentationDiagnosticReference': true, 'canReset': false},
+  ];
+}
+
+/// 将同一经营来源的执行状态附到现场列表。不用诊断生成订单，也不改变其顺序或展示键。
+/// 普客的原生订单键保存在 colorOrderIdentity 内；诊断顶层的 orderKey 仅用于执行动作。
+List<JsonMap> attachServiceDiagnostics(
+  List<JsonMap> orders,
+  List<JsonMap> diagnostics, {
+  required bool normal,
+}) {
+  if (orders.isEmpty || diagnostics.isEmpty) return orders;
+  final byKey = <String, JsonMap?>{};
+  for (final row in diagnostics) {
+    if (row['kind'] != (normal ? 'normal' : 'rare')) continue;
+    final key = _identity(_map(row['colorOrderIdentity']), normal: normal);
+    if (key != null) byKey.update(key, (_) => null, ifAbsent: () => row);
+  }
+  final keys = [
+    for (final row in orders) _identity(_map(row['order']), normal: normal),
+  ];
+  final unique = <String>{};
+  final ambiguous = <String>{
+    for (final key in keys)
+      if (key != null && !unique.add(key)) key,
+  };
+  return [
+    for (final (index, row) in orders.indexed)
+      if (!ambiguous.contains(keys[index]) && byKey[keys[index]] != null)
+        {...row, 'presentationDiagnostic': byKey[keys[index]]}
+      else
+        row,
+  ];
+}
+
+/// 两种订单可以共享原始对象编号；成员键保留订单类型，重复身份一律拒绝关联。
+Map<(bool, String), JsonMap?> _activeIdentities(JsonMap snapshot) {
+  final active = <(bool, String), JsonMap?>{};
+  for (final normal in [false, true]) {
+    final context = snapshot[normal ? 'normalBusiness' : 'nightBusiness'];
+    // 列表仍可能附带未读全的部分行。其余重复身份是否在未读部分无法证明；
+    // 不从该列表恢复旧配色或回执。保留旧协议没有完整性字段时的正常读取语义。
+    if (!_available(context) || _map(context)['ordersReadComplete'] == false)
+      continue;
+    for (final order in _records(_map(context)['orders'])) {
+      final identity = _identity(order, normal: normal);
+      if (identity != null)
+        active.update((normal, identity), (_) => null, ifAbsent: () => order);
+    }
+  }
+  return active;
+}
+
 List<JsonMap> _project(
   Object? input,
   List<JsonMap> previous, {
   required bool normal,
   required bool contextMatches,
+  required bool appearanceMatches,
+  required String? appearanceScope,
+  required bool calculationFailed,
   required bool current,
   Set<String> pausedRareKeys = const {},
 }) {
@@ -167,7 +285,7 @@ List<JsonMap> _project(
     if (key != null)
       liveCounts.update(key, (count) => count + 1, ifAbsent: () => 1);
   }
-  if (contextMatches) {
+  if (contextMatches || appearanceMatches) {
     for (final row in previous) {
       final key = _identity(_map(row['order']), normal: normal);
       if (key != null) (previousByKey[key] ??= []).add(row);
@@ -191,10 +309,11 @@ List<JsonMap> _project(
           ifAbsent: () => 0,
         );
         final matches = key == null ? null : previousByKey[key];
+        final sameOrder =
+            key != null && liveCounts[key] == 1 && matches?.length == 1;
         final matched =
-            key != null &&
-            liveCounts[key] == 1 &&
-            matches?.length == 1 &&
+            contextMatches &&
+            sameOrder &&
             _demand(order) == _demand(_map(matches!.single['order']));
         return <String, Object?>{
           if (matched) ...matches.single,
@@ -205,6 +324,10 @@ List<JsonMap> _project(
           'presentationSchedulingPaused':
               !normal && pausedRareKeys.contains(_rarePresentationKey(order)),
           'presentationPending': !matched,
+          // 只准同一笔、已成功显示过的精确身份保留短暂的版面。需求或厨具规则已改时
+          // 不复制旧配方、预算和预计评价；是否确有可沿用的尺寸由各挂载中的卡片判断。
+          'presentationRefreshing': !matched && sameOrder && !calculationFailed,
+          'presentationAppearanceScope': appearanceScope,
           'presentationStale': matched && !current,
           if (!matched && normal) ...{
             // 这只是原点单的名称与 ID，不补目录、不推导配方、不伪造 executionFood。

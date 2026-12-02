@@ -1,6 +1,7 @@
 import 'json.dart';
 
-/// 共享配置 schema 11 的字段集合。低耐心自动启用与调度名单共用修订、持久化及同步，
+/// 共享配置 schema 16。两类订单卡片的顶部色条可单独开关，跟随主设备同步。
+/// 低耐心自动启用与调度名单共用修订、持久化及同步，
 /// 默认为关闭；普客、稀客分别保存独立辅助开关及 1–3 色调色板，
 /// 每种颜色对应一笔辅助订单，不再保存可与颜色数量冲突的独立订单上限。
 /// 模块总开关随配置保存，实际写入仍受主设备、
@@ -9,7 +10,7 @@ class CompanionProfile {
   CompanionProfile(JsonMap value) : json = jsonMap(value) {
     final expected = {...booleanFields, ...integerRanges.keys, ...otherFields};
     if (json.length != expected.length || !expected.containsAll(json.keys)) {
-      throw const FormatException('共享配置字段与 schema 11 不一致。');
+      throw const FormatException('共享配置字段与 schema $schemaVersion 不一致。');
     }
     for (final key in booleanFields) {
       jsonBool(json, key);
@@ -51,7 +52,17 @@ class CompanionProfile {
     }
   }
   final JsonMap json;
-  static const schemaVersion = 11;
+  static const schemaVersion = 16;
+
+  /// 经营阶段使用的两项排序参数。与其他目标一并保存、传给 Worker，单独在扩展页编辑。
+  static const effectObjectiveKeys = {'cookTime', 'reorderChance'};
+
+  /// 两项原为常开能力。新设备和旧检查点升级后均保留原有推荐，用户可在扩展页分别关闭。
+  static const nightEffectModuleFields = <String>[
+    'cookerEffectsModuleEnabled',
+    'buffEffectsModuleEnabled',
+  ];
+
   // 磁盘旧格式必须先校验这四个旧值，迁移时统一移除，避免辅助设备回写旧字段。
   static const legacyFavoriteFields = <String>[
     'autoPrepRecipeFavoritesOnly',
@@ -62,7 +73,9 @@ class CompanionProfile {
   static const booleanFields = <String>[
     'automationEnabled',
     'gameUiEnabled',
+    ...nightEffectModuleFields,
     ...gameUiKindFields,
+    ...orderColorBandFields,
     'rareGuestParticipationModuleEnabled',
     'rareGuestParticipationAutoResumeEnabled',
     'autoRareOrderEnabled',
@@ -113,6 +126,12 @@ class CompanionProfile {
     'normalGameUiEnabled',
   ];
 
+  /// v16 之前卡片总是绘制已分配的订单色条。历史配置保持开启，不参与 v1 总开关推导。
+  static const orderColorBandFields = <String>[
+    'rareOrderColorBandEnabled',
+    'normalOrderColorBandEnabled',
+  ];
+
   /// 仅本机历史 checkpoint 可调用此迁移入口。无版本的旧记录按 schema 1
   /// 处理；v1/v2 先验证旧字段并删除订单排序，v3 保留字段，三者均显式迁移评分模式。
   /// 不在运行中保留旧排序分支，也不能用补默认值掩盖损坏或未来版本数据。
@@ -122,22 +141,12 @@ class CompanionProfile {
       throw const FormatException('历史共享配置版本必须为整数。');
     }
     if (version == schemaVersion) return CompanionProfile(value);
-    if (version != null &&
-        version != 1 &&
-        version != 2 &&
-        version != 3 &&
-        version != 4 &&
-        version != 5 &&
-        version != 6 &&
-        version != 7 &&
-        version != 8 &&
-        version != 9 &&
-        version != 10) {
+    final legacyVersion = (version as int?) ?? 1;
+    if (legacyVersion < 1 || legacyVersion >= schemaVersion) {
       throw const FormatException('不支持的历史共享配置版本。');
     }
-    final legacyVersion = (version as int?) ?? 1;
     final legacyFields = {
-      ...legacyFavoriteFields,
+      if (legacyVersion < 11) ...legacyFavoriteFields,
       ...booleanFields,
       ...integerRanges.keys,
       ...otherFields,
@@ -147,6 +156,8 @@ class CompanionProfile {
       if (legacyVersion == 5 || legacyVersion == 6)
         ...legacyHighlightCountFields,
     };
+    if (legacyVersion < 16) legacyFields.removeAll(orderColorBandFields);
+    if (legacyVersion < 14) legacyFields.removeAll(nightEffectModuleFields);
     if (legacyVersion < 10) legacyFields.removeAll(autoResumeDefaults.keys);
     if (legacyVersion < 9) legacyFields.removeAll(gameUiKindFields);
     if (legacyVersion < 5) {
@@ -160,12 +171,48 @@ class CompanionProfile {
         !legacyFields.containsAll(value.keys)) {
       throw FormatException('历史共享配置字段与 schema $legacyVersion 不一致。');
     }
-    for (final key in legacyFavoriteFields) {
-      jsonBool(value, key);
+    if (legacyVersion < 11) {
+      for (final key in legacyFavoriteFields) {
+        jsonBool(value, key);
+      }
     }
     value = Map.of(value)
       ..removeWhere((key, _) => legacyFavoriteFields.contains(key));
-    if (legacyVersion == 10) return CompanionProfile(value);
+    // 先严格验证对应年代的字段，再补入当时恒开的功能；在线读写始终要求显式布尔值。
+    for (final field in orderColorBandFields) {
+      value[field] = true;
+    }
+    if (legacyVersion < 14) {
+      for (final field in nightEffectModuleFields) {
+        value[field] = true;
+      }
+    }
+    // 历史目标先按写入时的协议验证。去掉曾被废弃的厨具可用性，保留原目标顺序、
+    // 权重和开关。仅为旧版没有的目标追加预设初值，自定义沿用均衡初值。
+    // 尤其要保留 v12 用户的耗时权重和位置，新增续单权重为零。
+    final sort = jsonMap(value['recommendationSortProfile']);
+    _validateSort(sort, legacyVersion: legacyVersion);
+    // v14 字段和目标已经完整。按旧版十项严格校验后直接迁入，保留启停、排序位置及既有权重。
+    if (legacyVersion >= 14) return CompanionProfile(value);
+    final retained = jsonObjects(sort['objectives'])
+        .where((row) => row['key'] != 'cookerAvailable')
+        .toList();
+    var preset = jsonString(sort, 'preset');
+    if (preset != 'custom' &&
+        !_matchesPreset({...sort, 'objectives': retained})) {
+      preset = 'custom';
+    }
+    final defaults = sortPreset(preset == 'custom' ? 'balanced' : preset);
+    final retainedKeys = retained.map((row) => row['key']).toSet();
+    value['recommendationSortProfile'] = {
+      'preset': preset,
+      'objectives': [
+        ...retained,
+        ...jsonObjects(defaults['objectives'])
+            .where((row) => !retainedKeys.contains(row['key'])),
+      ],
+    };
+    if (legacyVersion >= 10) return CompanionProfile(value);
     // 旧版本只有全局开关及具体分项；新增分类总开关默认开启，确保升级不会
     // 关闭原本生效的辅助。全局关闭、分项关闭和自定义颜色均保持原值。
     final kindDefaults = <String, Object?>{
@@ -252,26 +299,19 @@ class CompanionProfile {
     }
     migrated['rareGuestParticipationModuleEnabled'] = false;
     migrated['managedRareGuestIds'] = <int>[];
-    final sort = jsonMap(value['recommendationSortProfile']);
-    _validateSort(sort, legacyVersion: legacyVersion);
-    final nextSort = <String, Object?>{
-      ...sort,
-      'objectives': jsonObjects(sort['objectives'])
-          .where((row) => row['key'] != 'cookerAvailable')
-          .toList(),
-    };
-    // 只移除没有实际排序效果的旧目标，其他启用、方向和权重完整保留。
-    if (nextSort['preset'] != 'custom' && !_matchesPreset(nextSort)) {
-      nextSort['preset'] = 'custom';
-    }
-    migrated['recommendationSortProfile'] = nextSort;
     return CompanionProfile({...migrated, ...kindDefaults});
   }
 
-  /// 线上固定预设必须完整匹配其定义；只有显式 custom 接受自由参数。
+  /// 固定预设锁定八项基础参数。两个经营效果目标同样要求完整且合法，但允许在任意模式下保存。
   /// legacy 只供一次性 checkpoint 迁移验证旧格式，不成为在线兼容分支。
   static void _validateSort(JsonMap sort, {int legacyVersion = schemaVersion}) {
-    final keys = [...objectiveKeys, if (legacyVersion < 5) 'cookerAvailable'];
+    final keys = [
+      for (final key in objectiveKeys)
+        if ((legacyVersion >= 12 || key != 'cookTime') &&
+            (legacyVersion >= 13 || key != 'reorderChance'))
+          key,
+      if (legacyVersion < 5) 'cookerAvailable',
+    ];
     if (sort.length != 2 || !sort.containsKey('objectives'))
       throw const FormatException('排序配置字段错误。');
     _choice(sort, 'preset', {
@@ -299,7 +339,7 @@ class CompanionProfile {
     if (legacyVersion >= 4 &&
         sort['preset'] != 'custom' &&
         !_matchesPreset(sort, legacyVersion: legacyVersion)) {
-      throw const FormatException('固定评分预设不能修改参数，请使用自定义模式。');
+      throw const FormatException('固定评分预设的参数不匹配。');
     }
   }
 
@@ -329,10 +369,12 @@ class CompanionProfile {
         'direction': 'desc',
       };
     }
-    return jsonObjects(sort['objectives']).every(
-      (row) =>
-          canonicalJson(row) == canonicalJson(expected[jsonString(row, 'key')]),
-    );
+    return jsonObjects(sort['objectives']).every((row) {
+      final key = jsonString(row, 'key');
+      // v12 至 v14 的耗时和续单参数当时属于固定预设；读取旧记录仍须核实原来的数值。
+      return legacyVersion >= 15 && effectObjectiveKeys.contains(key) ||
+          canonicalJson(row) == canonicalJson(expected[key]);
+    });
   }
 
   static const integerRanges = <String, (int, int)>{
@@ -360,24 +402,47 @@ class CompanionProfile {
     'totalCost',
     'profit',
     'beverageStock',
+    'cookTime',
+    'reorderChance',
   ];
 
-  /// C# RecommendationEngine 的四组表单预设。这里只提供用户选择后的完整
-  /// 配置值，不在客户端计算分数或重排候选；实际推荐结果始终由业务模块产生。
-  /// 八项目标采用协议固定顺序，权重和方向决定排序，数组位置不是优先级。
+  /// 按本次出队时的最新排序配置切换基础模式。自定义继承所有值，固定预设逐键替换八个
+  /// 基础目标；两项经营效果的启停、权重、方向以及用户原有的目标顺序均保留。
+  static JsonMap selectSortMode(JsonMap currentSort, String mode) {
+    _validateSort(currentSort);
+    if (mode == 'custom') return jsonMap({...currentSort, 'preset': mode});
+    final defaults = {
+      for (final row in jsonObjects(sortPreset(mode)['objectives']))
+        row['key']: row,
+    };
+    return jsonMap({
+      'preset': mode,
+      'objectives': [
+        for (final row in jsonObjects(currentSort['objectives']))
+          effectObjectiveKeys.contains(row['key'])
+              ? row
+              : defaults[row['key']]!,
+      ],
+    });
+  }
+
+  /// C# RecommendationEngine 的四组基准模板，供新建配置、历史迁移及固定参数校验使用。
+  /// 切换模式使用 [selectSortMode]，保留扩展已经保存的效果权重。
+  /// 十项目标采用协议固定顺序。续单机会默认使用零权重，升级后仍沿用原先偏好。
   /// 隔离真实宿主测试逐组比较 C# 导出，避免两端默认值悄然漂移。
   static JsonMap sortPreset(String preset) {
     const weights = <String, List<int>>{
-      'balanced': [70, 60, 90, 45, 55, 30, 35, 35],
-      'resources': [55, 45, 90, 65, 100, 70, 20, 80],
-      'profit': [60, 50, 85, 25, 35, 25, 100, 25],
-      'simple': [50, 45, 90, 100, 45, 45, 25, 40],
+      'balanced': [70, 60, 90, 45, 55, 30, 35, 35, 55, 0],
+      'resources': [55, 45, 90, 65, 100, 70, 20, 80, 20, 0],
+      'profit': [60, 50, 85, 25, 35, 25, 100, 25, 25, 0],
+      'simple': [50, 45, 90, 100, 45, 45, 25, 40, 70, 0],
     };
     const ascending = {
       'negativeRisk',
       'extraCount',
       'resourcePressure',
       'totalCost',
+      'cookTime',
     };
     final selected = weights[preset];
     if (selected == null) throw const FormatException('未知排序预设。');
@@ -402,6 +467,8 @@ class CompanionProfile {
     for (final key in booleanFields) key: false,
     // 分类开关默认开启，但全局模块和具体辅助分项仍默认关闭，不隐式启用游戏操作。
     for (final key in gameUiKindFields) key: true,
+    for (final key in orderColorBandFields) key: true,
+    for (final key in nightEffectModuleFields) key: true,
     'filterMissingCookers': true,
     'missionRecipePriorityEnabled': true,
     'autoRareConcurrency': 2,

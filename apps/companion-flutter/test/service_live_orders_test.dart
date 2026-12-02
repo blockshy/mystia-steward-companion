@@ -16,6 +16,7 @@ import 'package:mystia_steward_companion/ui/page_activity.dart';
 import 'package:mystia_steward_companion/ui/steward_theme.dart';
 
 import 'support/fixture_model.dart';
+import 'support/steward_test_fonts.dart';
 
 /// 与旧几何夹具不同，本测试显式拆开现场 snapshot 和延迟不变的 business 树，
 /// 使用生产纯投影；不能让测试通过更新 business 冒充真实快照已及时显示。
@@ -84,7 +85,59 @@ class _LiveModel extends FixtureModel {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WidgetController.hitTestWarningShouldBeFatal = true;
+  test('订单诊断只附到唯一的现场身份，忽略离场、重复、串型和同桌换客', () {
+    final model = _LiveModel(desktop: true);
+    addTearDown(model.dispose);
+    final order = model.order(2, normal: true);
+    final row = <String, Object?>{'order': order};
+    final diagnostic = <String, Object?>{
+      'kind': 'normal',
+      'orderKey': '协调器动作键',
+      'colorOrderIdentity': order,
+    };
+    List<DataMap> attach(List<DataMap> rows, List<DataMap> diagnostics) =>
+        attachServiceDiagnostics(rows, diagnostics, normal: true);
+    expect(
+      attach([row], [diagnostic]).single['presentationDiagnostic'],
+      same(diagnostic),
+    );
+    for (final rejected in [
+      [diagnostic, diagnostic],
+      [
+        {...diagnostic, 'kind': 'rare'},
+      ],
+      [
+        {
+          ...diagnostic,
+          'colorOrderIdentity': {...order, 'orderKey': 'ptr:99'},
+        },
+      ],
+      [
+        {
+          ...diagnostic,
+          'colorOrderIdentity': {...order, 'orderLifecycleSequence': 99},
+        },
+      ],
+    ]) {
+      expect(
+        attach([row], rejected).single.containsKey('presentationDiagnostic'),
+        isFalse,
+      );
+    }
+    expect(
+      attach(
+        [row, row],
+        [diagnostic],
+      ).where((r) => r.containsKey('presentationDiagnostic')),
+      isEmpty,
+    );
+    expect(attach([], [diagnostic]), isEmpty);
+  });
   setUpAll(() async {
+    // 可选的本机几何复核使用与产品相同的中文字形，常规 CI 不依赖系统字体。
+    if (Platform.environment['MYSTIA_UI_NOTO_FONT'] != null) {
+      await loadPreferredStewardTestFont();
+    }
     final font = Platform.environment['MYSTIA_UI_FONT'];
     if (font != null) {
       final bytes = await File(font).readAsBytes();
@@ -136,8 +189,7 @@ void main() {
       '不存在的客人',
     );
     await tester.pumpAndSettle();
-    expect(channel.value?.busy, isFalse);
-    expect(channel.value?.message, isNot(contains('正在计算方案')));
+    expect(channel.value, isNull);
     await tester.enterText(
       find.byKey(const ValueKey('service-name-filter')),
       '',
@@ -147,8 +199,7 @@ void main() {
     // 后台仍在计算稀客；本页没有普客，不能因全局计算标志继续转圈。
     await tester.tap(tab('普客'));
     await tester.pumpAndSettle();
-    expect(channel.value?.busy, isFalse);
-    expect(channel.value?.message, isNot(contains('正在计算方案')));
+    expect(channel.value, isNull);
 
     model.localPreferences['serviceFocusShowRare'] = false;
     model.localPreferences['serviceFocusShowNormal'] = true;
@@ -270,9 +321,84 @@ void main() {
     expect(channel.value?.message, contains('方案待更新'));
     expect(model.writes, isEmpty);
   });
-  for (final (width, scale) in [(640.0, 1.0), (640.0, 1.5), (390.0, 1.5)]) {
+  testWidgets('已出现的稀客同单送酒后立即撤回旧配方，刷新间隙保住实测正文高度', (tester) async {
+    final model = _LiveModel(desktop: true);
+    final channel = PageActivityChannel();
+    addTearDown(model.dispose);
+    addTearDown(channel.dispose);
+    final theme = stewardTheme(dark: false, touch: false);
+    await tester.pumpWidget(
+      material.MaterialApp(
+        localizationsDelegates: FLocalizations.localizationsDelegates,
+        supportedLocales: FLocalizations.supportedLocales,
+        theme: theme.toApproximateMaterialTheme(),
+        builder: (context, child) => FTheme(data: theme, child: child!),
+        home: PageActivityScope(
+          channel: channel,
+          child: ListenableBuilder(
+            listenable: model,
+            builder: (_, _) => ServicePage(model),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final row = records(model.serviceOrders['recommendations']).single;
+    final region = find.byKey(
+      ValueKey('summary-plan-${row['presentationKey']}'),
+    );
+    final ready = tester.getSize(region).height;
+    model.snapshot['nightBusiness'] = {
+      'orders': [
+        {...model.order(1), 'hasServedBeverage': true},
+      ],
+    };
+    model.publish();
+    await tester.pump();
+    final waiting = tester.getSize(region).height;
+    expect(find.text('仅旧订单方案'), findsNothing);
+    expect(waiting, ready, reason: '同桌同单送酒后的待更新帧不能塌缩：$ready → $waiting');
+    await tester.pump(const Duration(milliseconds: 2290));
+    expect(tester.getSize(region).height, ready, reason: '覆盖实测最长目标更新间隙');
+    // 明确的下一版结果即使很短，也要立即释放保高；之前的版面不能当永久最小值。
+    model.business['recommendations'] = <String, Object?>{
+      'recommendations': <DataMap>[],
+      'recommendationIssues': [
+        {
+          'order': {...model.order(1), 'hasServedBeverage': true},
+          'message': '检查已完成',
+        },
+      ],
+    };
+    model.publish();
+    await tester.pump();
+    expect(tester.getSize(region).height, lessThan(ready));
+    expect(find.text('检查已完成'), findsWidgets);
+    // 下一次同单刷新没有及时结果：三秒到期后只能留下短提示，不因继续收取等待帧延长。
+    model.snapshot['nightBusiness'] = {
+      'orders': [
+        {...model.order(1), 'fund': 1},
+      ],
+    };
+    model.publish();
+    await tester.pump();
+    await tester.pump(servicePresentationRefreshWindow);
+    expect(
+      tester.getSize(region).height,
+      tester
+          .getSize(
+            find.descendant(
+              of: region,
+              matching: find.byType(ServicePlanPlaceholder),
+            ),
+          )
+          .height,
+    );
+  });
+  const compactSizes = [(640.0, 1.0), (640.0, 1.5), (390.0, 1.5)];
+  for (final (width, scale) in compactSizes) {
     for (final focus in [false, true]) {
-      testWidgets('新订单立即显示真实点单，方案替换占位不移动后卡 $width/$scale focus=$focus', (
+      testWidgets('新订单先显示紧凑等待，方案到达后只按实际高度重排一次 $width/$scale focus=$focus', (
         tester,
       ) async {
         final model = _LiveModel(desktop: width >= 640);
@@ -362,16 +488,28 @@ void main() {
         expect(find.text('仅旧订单方案'), findsWidgets);
         expect(find.text('仅旧订单酒水'), findsWidgets);
         final rect = tester.getRect(card);
-        expect(rect, before);
-        expect(tester.getTopLeft(nextCard), nextBefore);
+        expect(rect.topLeft, before.topLeft);
+        expect(
+          tester.getTopLeft(nextCard).dy - nextBefore.dy,
+          closeTo(rect.height - before.height, .01),
+        );
         await tester.pump(const Duration(milliseconds: 250));
         expect(tester.getRect(card), rect);
         expect(tester.takeException(), isNull);
         expect(model.writes, isEmpty);
       });
     }
+  }
+  for (final (width, scale) in [...compactSizes, (1280.0, 1.0)]) {
     testWidgets('刷新状态不改普稀卡片和专注内容高度 $width/$scale', (tester) async {
       final model = _LiveModel(desktop: width >= 640);
+      model.profile = {
+        ...model.profile,
+        'automationEnabled': true,
+        'gameUiEnabled': true,
+        'rareOrderColorBandEnabled': true,
+        'normalOrderColorBandEnabled': true,
+      };
       final channel = PageActivityChannel();
       addTearDown(model.dispose);
       addTearDown(channel.dispose);
@@ -409,6 +547,21 @@ void main() {
       ];
       model.business['isCurrent'] = true;
       model.business['pending'] = false;
+      model.snapshot['nightBusinessGeneration'] = 1;
+      model.business['gameUiTargets'] = {
+        'orderColors': [
+          for (final (kind, order) in [
+            ('rare', model.order(1)),
+            ('normal', normal),
+          ])
+            {
+              ...order,
+              'kind': kind,
+              'businessGeneration': 1,
+              'color': '#AA22EE',
+            },
+        ],
+      };
       final theme = stewardTheme(dark: false, touch: !model.desktop);
       await tester.pumpWidget(
         material.MaterialApp(
@@ -440,7 +593,7 @@ void main() {
         of: find.byType(WorkspaceTabs<String>),
         matching: find.text(value),
       );
-      Future<void> assertStable(Finder card, String food) async {
+      Future<void> assertStable(Finder card, String food, String kind) async {
         expect(card, findsOneWidget);
         final bounds = tester.getRect(card);
         for (final (current, calculating) in [
@@ -463,6 +616,126 @@ void main() {
           expect(find.text('方案待更新'), findsNothing);
           expect(tester.takeException(), isNull);
         }
+        // 这次真正修改当前预算，旧正文应先撤回，色条仍属于本桌。跨三组字号/宽度，
+        // 普稀列表及专注分别实测；仅翻转全局 current 的场景无法覆盖这个间隙。
+        final section = kind == 'rare' ? 'nightBusiness' : 'normalBusiness';
+        final previous = model.snapshot[section];
+        final actual = records(object(previous)['orders']).single;
+        final region = find.descendant(
+          of: card,
+          matching: find.byType(ServicePlanRegion),
+        );
+        final height = tester.getSize(region).height;
+        final stripe = tester.widget(card) is FButton
+            ? find
+                  .ancestor(of: card, matching: find.byType(OrderColorBand))
+                  .first
+            : find.descendant(of: card, matching: find.byType(OrderColorBand));
+        expect(
+          tester.widget<OrderColorBand>(stripe).color,
+          const Color(0xFFAA22EE),
+        );
+        final paintedStripe = find.descendant(
+          of: stripe,
+          matching: find.byKey(const ValueKey('order-color-band')),
+        );
+        final stripeBounds = tester.getRect(paintedStripe);
+        // 开关热更新需覆盖列表和专注的真实绘制路径。关闭同类或总开关只撤掉亮条，
+        // 另一类的设置对本单无效，开关过程不改变卡高、方案和既有配色身份。
+        final savedProfile = model.profile;
+        for (final field in [
+          'gameUiEnabled',
+          '${kind}GameUiEnabled',
+          '${kind}OrderColorBandEnabled',
+          kind == 'rare'
+              ? 'normalOrderColorBandEnabled'
+              : 'rareOrderColorBandEnabled',
+        ]) {
+          model.profile = {...savedProfile, field: false};
+          model.publish();
+          await tester.pump();
+          expect(
+            paintedStripe,
+            field.startsWith(kind == 'rare' ? 'normal' : 'rare')
+                ? findsOneWidget
+                : findsNothing,
+          );
+          expect(tester.getRect(card), bounds);
+        }
+        model.profile = savedProfile;
+        model.publish();
+        await tester.pump();
+        expect(tester.getRect(paintedStripe), stripeBounds);
+        // 在同一张实际订单卡依次发布长阻断、短时历史回执、正式空回执与新阶段。
+        // 对比包含文字和亮条的整卡几何，而非仅检查显示文案或订单颜色的配置值。
+        if (tester.widget(card) is FButton) {
+          final diagnostic = <String, Object?>{
+            'kind': kind,
+            'colorOrderIdentity': actual,
+            'orderKey': '动作键',
+            'stepLabel': '制作',
+          };
+          for (final (state, expected) in <(DataMap?, String)>[
+            (
+              {
+                ...diagnostic,
+                'canAutomate': false,
+                'actionBlockReason': '当前没有能够处理这笔订单并满足评价偏好的空闲厨具，请等待对应厨具完成制作。',
+              },
+              '暂不可执行',
+            ),
+            ({...diagnostic, 'presentationDiagnosticReference': true}, '上次回执'),
+            (null, '暂无执行任务'),
+            ({...diagnostic, 'stepLabel': '已送酒，等待料理'}, '已送酒'),
+          ]) {
+            model.business['automation'] = {
+              '${kind}Diagnostics': [if (state != null) state],
+            };
+            model.publish();
+            await tester.pump();
+            expect(
+              find.descendant(
+                of: card,
+                matching: find.textContaining(RegExp('自动化 · .*' + expected)),
+              ),
+              findsNothing,
+            );
+            expect(tester.getRect(card), bounds);
+            expect(tester.getRect(paintedStripe), stripeBounds);
+          }
+        }
+        model.snapshot[section] = {
+          'orders': [
+            {...actual, 'fund': 20},
+          ],
+        };
+        model.publish();
+        await tester.pump();
+        expect(
+          find.descendant(of: card, matching: find.text(food)),
+          findsNothing,
+        );
+        expect(tester.getSize(region).height, height);
+        expect(tester.getRect(card), bounds);
+        expect(tester.getRect(paintedStripe), stripeBounds);
+        expect(
+          tester.widget<OrderColorBand>(stripe).color,
+          const Color(0xFFAA22EE),
+        );
+        model.snapshot[section] = previous;
+        model.publish();
+        await tester.pump();
+        expect(
+          find.descendant(of: card, matching: find.text(food)),
+          findsWidgets,
+        );
+        expect(tester.getRect(card), bounds);
+        expect(tester.getRect(paintedStripe), stripeBounds);
+        debugPrint(
+          '经营卡片几何 width=$width scale=$scale kind=$kind '
+          'cardHeight=${bounds.height} bandHeight=${stripeBounds.height} '
+          'bandY=${stripeBounds.top} refreshDelta=0',
+        );
       }
 
       for (final (kind, tabLabel, food) in [
@@ -477,16 +750,22 @@ void main() {
               : 'normalOrderDetailPlans'],
         ).single;
         final identity = row['presentationKey'] as String;
-        await assertStable(find.byKey(ValueKey<String>(identity)), food);
+        await assertStable(find.byKey(ValueKey<String>(identity)), food, kind);
         model.localPreferences['serviceFocusShowRare'] = kind == 'rare';
         model.localPreferences['serviceFocusShowNormal'] = kind == 'normal';
         model.publish();
         await tester.tap(tab('专注'));
         await tester.pumpAndSettle();
-        await assertStable(find.byKey(ValueKey('focus-$kind-$identity')), food);
+        await assertStable(
+          find.byKey(ValueKey('focus-$kind-$identity')),
+          food,
+          kind,
+        );
       }
       expect(model.writes, isEmpty);
     });
+  }
+  for (final (width, scale) in compactSizes) {
     testWidgets('现场增删送达无需等待旧结果，经营与专注一致 $width/$scale', (tester) async {
       final model = _LiveModel(desktop: width >= 640);
       final channel = PageActivityChannel();

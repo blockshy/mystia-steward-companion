@@ -1326,8 +1326,13 @@ static void VerifyProductionOrderReceiptBoundary()
     // 不再把所有门禁放在一个大型方法里，但必须显式确认入口调用顺序与失败短路，不能用 -1 < -1 误通过。
     AssertContains(precheck, "!target.OrderBinding.HasValue",
         "Cooking precheck no longer requires an exact order/controller receipt identity.");
-    AssertContains(commit, "InvokeRuntimeStorageOut(\"IngredientOut\"",
+    AssertContains(commit, "couldReturnIngredients = CommitCookingPayment(",
         "The synchronous commit no longer owns ingredient deduction.");
+    // 实际库存调用按游戏原生的基础料与加料 Range 批次进行。开锅通知只由倒计时的原生回调触发。
+    var payment = File.ReadAllText(Path.Combine(saveRoot, "RuntimeOrderPreparationService.CookingPayment.cs"));
+    AssertContains(ExtractSourceBlock(payment, "private static bool CommitCookingPayment("),
+        "ApplyCookingIngredientRange(\"IngredientOutRange\"", "The native cooking expense no longer uses ingredient ranges.");
+    AssertDoesNotContain(commit, "\"CallCookerStartCallback\"", "A duplicate manual cooker-start callback was restored.");
     AssertTrue(
         start.IndexOf("PrepareCookingStart(ref frame)", StringComparison.Ordinal) >= 0
         && start.IndexOf("PrepareCookingStart(ref frame)", StringComparison.Ordinal)

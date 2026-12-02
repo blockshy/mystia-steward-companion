@@ -183,6 +183,21 @@ try
     Check(!Directory.Exists(Path.Combine(root, first.Generation)), "成功切代回收旧受管目录");
 
     var changedPlan = plan with { SourceFingerprint = new string('b', 64) };
+    // 旧代只含标准厨具。即便游戏资源本身未变，型号集合的变化也必须换代。
+    // 合成型号与标准类型故意重号，二者分别发布、读取并从磁盘恢复。
+    var modelPlan = plan with { Items = plan.Items.Concat(new[] { new GameMediaKey("cooker-model", 1, "实物锅") }).ToArray() };
+    Check(store.TryLoad(modelPlan) == null, "只有标准类型的旧代不能复用为包含型号的新代");
+    var modelStore = new GameMediaStore(Path.Combine(root, "model-fixture"));
+    using (var models = new GameMediaService(modelStore))
+    {
+        models.Configure(new SyntheticExtractor(modelPlan, png));
+        Until(models, "ready");
+        var typed = models.Manifest();
+        Check(typed.Missing.Any(item => item.Key == "cooker:1") && typed.Items.Any(item => item.Key == "cooker-model:1"),
+            "标准缺图不能覆盖同号实物");
+        Check(models.Image(typed.Generation, "cooker-model:1").SequenceEqual(png) && modelStore.TryLoad(modelPlan) != null,
+            "实物图片应可按其原始命名空间读取和恢复");
+    }
     Check(store.TryLoad(changedPlan) == null, "资源指纹变化拒绝旧缓存");
     Check(store.TryLoad(plan with { Items = plan.Items.Take(2).ToArray() }) == null, "目录集合变化拒绝缓存");
     Throws<InvalidDataException>(() => GameMediaStore.ValidatePlan(plan with {

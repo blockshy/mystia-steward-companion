@@ -6,6 +6,7 @@ import 'package:forui/forui.dart';
 
 import '../app/workbench_model.dart';
 import 'gamepad_navigation.dart';
+import 'order_scroll_controller.dart';
 import 'semantic_tag.dart';
 import 'steward_opacity.dart';
 import 'steward_style.dart';
@@ -200,18 +201,22 @@ class StewardIconButton extends StatelessWidget {
   const StewardIconButton({
     required this.label,
     required this.icon,
+    this.variant = FButtonVariant.ghost,
     this.onPressed,
     super.key,
   });
   final String label;
   final IconData icon;
+
+  /// 确认可用带底色的主题变体，悬停、禁用和手柄焦点继续由同一个 Forui 按钮绘制。
+  final FButtonVariant variant;
   final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) => FTooltip(
     tipBuilder: (context, controller) => Text(label),
     child: FButton.icon(
-      variant: FButtonVariant.ghost,
+      variant: variant,
       style: stewardIconButtonStyle(context),
       semanticsLabel: label,
       semanticsTooltip: label,
@@ -231,6 +236,7 @@ class StewardField extends StatelessWidget {
     this.secret = false,
     this.numeric = false,
     this.showLabel = true,
+    this.compact = false,
     this.hint,
     super.key,
   });
@@ -243,6 +249,9 @@ class StewardField extends StatelessWidget {
 
   /// 搜索/格式说明可放进输入框；隐藏视觉标题后仍保留非空 title 作为无障碍名称。
   final bool showLabel;
+
+  /// 窄工具栏只收紧输入框左右留白，保持平台命中高度和原生编辑行为。
+  final bool compact;
   final String? hint;
   @override
   Widget build(BuildContext context) => Semantics(
@@ -251,7 +260,7 @@ class StewardField extends StatelessWidget {
       // 空字符串不是“没有标签”：Text('') 仍占一行高度，必须使用 null。
       label: showLabel && title.isNotEmpty ? Text(title) : null,
       hint: hint,
-      style: stewardFieldStyle(context),
+      style: stewardFieldStyle(context, compact: compact),
       textAlignVertical: TextAlignVertical.center,
       control: FTextFieldControl.managed(
         controller: controller,
@@ -886,6 +895,40 @@ class EmptyState extends StatelessWidget {
   );
 }
 
+/// 在订单卡上缘绘制服务端已分配的原色。亮条跟随内容透明度，低背景透明度下
+/// 仍能辨认；内缩使圆角和选中边框可见，不改变子项测量、指针命中或辅助语义。
+class OrderColorBand extends StatelessWidget {
+  const OrderColorBand({required this.color, required this.child, super.key});
+  final Color? color;
+  final Widget child;
+  static const neutralBackground = Color(0xff929aa6);
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.passthrough,
+    children: [
+      child,
+      // 保持正文所在的组件树稳定。开关或配色变化只增删亮条，保留详情展开状态和焦点。
+      if (color != null)
+        Positioned(
+          top: 1,
+          left: 5,
+          right: 5,
+          height: 3,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              key: const ValueKey('order-color-band'),
+              decoration: BoxDecoration(
+                color: context.stewardPaint.foreground(color!),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+}
+
 /// 行选择由稳定业务标识维护；刷新只替换事实，不把用户滚动位置和焦点重置到首行。
 class DenseListDetail extends StatefulWidget {
   const DenseListDetail({
@@ -897,6 +940,7 @@ class DenseListDetail extends StatefulWidget {
     this.standaloneDetail,
     this.titleContent,
     this.itemTint,
+    this.showColorBand = true,
     this.summary,
     this.richSummary = false,
     this.empty = '当前没有可展示的信息',
@@ -913,6 +957,9 @@ class DenseListDetail extends StatefulWidget {
   /// 业务页可提供未经透明度处理的背景色；列表/详情统一应用背景透明度，
   /// 不污染文字、图片或选中边框，也不改变行身份及选择行为。
   final Color? Function(DataMap)? itemTint;
+
+  /// 亮条与订单底色分别绘制，共用同一份身份核验后的颜色。
+  final bool showColorBand;
   final String Function(DataMap) subtitle;
 
   /// 多种独立信息（如点单、料理、酒水）可各占一行，避免尾部字段被总行数截断。
@@ -935,7 +982,7 @@ class DenseListDetail extends StatefulWidget {
 class _DenseListDetailState extends State<DenseListDetail> {
   String? selectedId;
   bool showDetail = false;
-  final scroll = ScrollController();
+  final scroll = OrderScrollController();
   @override
   void dispose() {
     scroll.dispose();
@@ -944,6 +991,8 @@ class _DenseListDetailState extends State<DenseListDetail> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.itemTint != null)
+      scroll.beforeUpdate(widget.items.map(widget.identity));
     if (widget.items.isEmpty) return EmptyState(widget.empty, '');
     final selected = widget.items
         .where((item) => widget.identity(item) == selectedId)
@@ -964,35 +1013,56 @@ class _DenseListDetailState extends State<DenseListDetail> {
             onPressed: () => setState(() => showDetail = false),
           ),
         ]);
-        final currentTint = widget.itemTint?.call(current);
+        final assignedTint = widget.itemTint?.call(current);
+        final orderSurface = widget.itemTint != null;
+        final currentTint = orderSurface
+            ? assignedTint ?? OrderColorBand.neutralBackground
+            : null;
         final detailBuilder = wide
             ? widget.detail
             : widget.standaloneDetail ?? widget.detail;
-        final details = DecoratedBox(
-          // 可选订单底色保持低对比度，普通详情只画边界；两者均保留背景透明度设置。
-          key: const ValueKey('dense-detail-surface'),
-          decoration: BoxDecoration(
-            color: currentTint != null
-                ? context.stewardPaint.surface(currentTint, alpha: .09)
-                : null,
-            border: Border.all(
-              color: context.stewardPaint.foreground(
-                context.theme.colors.border,
-                alpha: .65,
-              ),
+        final decoration = BoxDecoration(
+          color: currentTint != null
+              ? context.stewardPaint.surface(currentTint, alpha: .09)
+              : null,
+          border: Border.all(
+            color: context.stewardPaint.foreground(
+              context.theme.colors.border,
+              alpha: .65,
             ),
-            borderRadius: BorderRadius.circular(8),
           ),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(12),
-            child: !wide && short
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [returnToList, detailBuilder(current)],
-                  )
-                : detailBuilder(current),
-          ),
+          borderRadius: BorderRadius.circular(8),
         );
+        final detailContent = !wide && short
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [returnToList, detailBuilder(current)],
+              )
+            : detailBuilder(current);
+        // 滚动视口保留整列高度。订单底色只附在实际正文上，短消息到达时立即自然收拢；
+        // 非订单页继续使用原有的整列边框和独立滚动操作。
+        final details = orderSurface
+            ? SingleChildScrollView(
+                child: OrderColorBand(
+                  color: widget.showColorBand ? assignedTint : null,
+                  child: DecoratedBox(
+                    key: const ValueKey('dense-detail-surface'),
+                    decoration: decoration,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: detailContent,
+                    ),
+                  ),
+                ),
+              )
+            : DecoratedBox(
+                key: const ValueKey('dense-detail-surface'),
+                decoration: decoration,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: detailContent,
+                ),
+              );
         if (!wide && showDetail && selected != null) {
           // Android 系统返回先回列表；隐藏工作区不能拦截当前页面的返回事件。
           final active = TickerMode.valuesOf(context).enabled;
@@ -1031,13 +1101,18 @@ class _DenseListDetailState extends State<DenseListDetail> {
           key: PageStorageKey(widget.key ?? widget.empty),
           controller: scroll,
           itemCount: widget.items.length,
+          findChildIndexCallback: orderSurface ? scroll.indexOf : null,
           itemBuilder: (context, index) {
             final item = widget.items[index];
             final id = widget.identity(item);
-            final tint = widget.itemTint?.call(item);
+            final assigned = widget.itemTint?.call(item);
+            final tint = orderSurface
+                ? assigned ?? OrderColorBand.neutralBackground
+                : null;
             final active =
                 id == widget.identity(current) && (wide || selected != null);
             return Padding(
+              key: orderSurface ? scroll.rowKey(id) : null,
               // 极短视口优先完整呈现首行标题，只撤去行外留白；按钮自身内边距、
               // 内容与命中尺寸不缩减，正常高度仍保留原来的上下3px行间距。
               padding: EdgeInsets.symmetric(
@@ -1066,57 +1141,61 @@ class _DenseListDetailState extends State<DenseListDetail> {
                         : null,
                     borderRadius: BorderRadius.circular(6),
                   ),
-                  child: DecoratedBox(
-                    // 与横向Tab一样把选中边界画在前景，悬停和按下不能盖住当前选择。
-                    position: DecorationPosition.foreground,
-                    decoration: BoxDecoration(
-                      border: Border.all(
-                        color: active
-                            ? context.stewardPaint.foreground(
-                                context.theme.colors.primary,
-                                alpha: .7,
-                              )
-                            : context.stewardPaint.foreground(
-                                context.theme.colors.border,
-                                alpha: .35,
-                              ),
+                  child: OrderColorBand(
+                    color: widget.showColorBand ? assigned : null,
+                    child: DecoratedBox(
+                      // 与横向Tab一样把选中边界画在前景，悬停和按下不能盖住当前选择。
+                      position: DecorationPosition.foreground,
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: active
+                              ? context.stewardPaint.foreground(
+                                  context.theme.colors.primary,
+                                  alpha: .7,
+                                )
+                              : context.stewardPaint.foreground(
+                                  context.theme.colors.border,
+                                  alpha: .35,
+                                ),
+                        ),
+                        borderRadius: BorderRadius.circular(6),
                       ),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: FButton(
-                      key: ValueKey(id),
-                      variant: FButtonVariant.ghost,
-                      style: stewardButtonStyle(context),
-                      mainAxisAlignment: MainAxisAlignment.start,
-                      onPress: () => setState(() {
-                        selectedId = id;
-                        showDetail = true;
-                      }),
-                      child: Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            widget.titleContent?.call(item) ??
-                                Text(
-                                  widget.title(item),
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.35,
+                      child: FButton(
+                        key: ValueKey(id),
+                        variant: FButtonVariant.ghost,
+                        style: stewardButtonStyle(context),
+                        mainAxisAlignment: MainAxisAlignment.start,
+                        onPress: () => setState(() {
+                          selectedId = id;
+                          showDetail = true;
+                        }),
+                        child: Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              widget.titleContent?.call(item) ??
+                                  Text(
+                                    widget.title(item),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      height: 1.35,
+                                    ),
                                   ),
-                                ),
-                            const SizedBox(height: 5),
-                            widget.summary?.call(item) ??
-                                Text(
-                                  widget.subtitle(item),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    height: 1.35,
-                                    color: context.theme.colors.mutedForeground,
+                              const SizedBox(height: 5),
+                              widget.summary?.call(item) ??
+                                  Text(
+                                    widget.subtitle(item),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      height: 1.35,
+                                      color:
+                                          context.theme.colors.mutedForeground,
+                                    ),
                                   ),
-                                ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),

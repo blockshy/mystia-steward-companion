@@ -246,7 +246,7 @@ void main() {
         expect(items, findsNWidgets(2));
         for (final item in items.evaluate()) {
           final rectangle = tester.getRect(find.byWidget(item.widget));
-          expect(rectangle.width, lessThanOrEqualTo(stewardSelectWidth));
+          expect(rectangle.width, lessThanOrEqualTo(stewardSelectMenuWidth));
           expect(rectangle.left, greaterThanOrEqualTo(0));
           expect(rectangle.right, lessThanOrEqualTo(390));
         }
