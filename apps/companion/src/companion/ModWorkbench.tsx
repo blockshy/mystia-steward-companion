@@ -15,6 +15,7 @@ import {
 } from '@/companion/connection-recovery';
 import { useCustomRecipes } from '@/companion/hooks/useCustomRecipes';
 import { useFavorites } from '@/companion/hooks/useFavorites';
+import { useRecommendationBridge } from '@/companion/features/bridge/useRecommendationBridge';
 import { useGameUiTargetPublisher } from '@/companion/hooks/useGameUiTargetPublisher';
 import { useOrderAutomationIntervals } from '@/companion/hooks/useOrderAutomationIntervals';
 import { getNightBusinessAutomationPauseMessage } from '@/companion/domain/automation-runtime';
@@ -2276,6 +2277,12 @@ export function ModWorkbench() {
   ]);
 
   const runtimeSets = useMemo(() => buildRuntimeSets(runtime, recommendationData), [recommendationData, runtime]);
+  // 网页桥接只在桌面壳内可用；Android 没有注册 BridgeState，浏览器预览也没有 Tauri。
+  const recommendationBridge = useRecommendationBridge({
+    supported: companionPlatform === 'desktop' && isTauriRuntime(),
+    enabled: companionPreferences.recommendationSource === 'web',
+  });
+  const specialBusinessActive = snapshot?.specialBusiness?.active === true;
   const normalOrderSignature = useMemo(
     () => `${buildNormalOrderAutomationSignature(snapshot?.normalBusiness?.orders ?? [])}|jobs:${(snapshot?.automationCookingJobs ?? [])
       .filter((job) => job.targetKind === 'normal')
@@ -5396,6 +5403,9 @@ export function ModWorkbench() {
                     favoriteError={favoriteError}
                     preferences={companionPreferences}
                     active
+                    recommendationSource={companionPreferences.recommendationSource}
+                    bridge={recommendationBridge}
+                    specialBusinessActive={specialBusinessActive}
                     onPlaceChange={(place) => {
                       setManualPlace(place);
                       setRareCustomerId(null);
@@ -5641,6 +5651,8 @@ export function ModWorkbench() {
               settingsTab={settingsTab}
               updateManager={updateManager}
               deviceAuthority={companionDeviceAuthority}
+              bridge={recommendationBridge}
+              specialBusinessActive={specialBusinessActive}
               onPreferenceChange={updateCompanionPreferences}
               onConnectionConfigApplied={applyConnectionDetails}
               onSettingsTabChange={setSettingsTab}

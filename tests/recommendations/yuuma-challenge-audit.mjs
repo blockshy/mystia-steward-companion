@@ -729,9 +729,9 @@ const commonBeamCandidates = buildRareFoodCandidates(
   strictReachabilityContext,
 );
 assert.equal(
-  commonBeamCandidates.some((candidate) => candidate.meetsSpecialFoodTarget),
-  false,
-  'The regression fixture must actually exceed and defeat the unchanged common beam.',
+  commonBeamCandidates.some((candidate) => candidate.matchedSpecialFoodTargetTags.length === 2),
+  true,
+  'Exact common search must also retain the reachable two-Tag combination beyond the old beam.',
 );
 
 const wackyPreferenceIngredients = Array.from({ length: 80 }, (_, index) =>
@@ -767,8 +767,8 @@ const wackyStyleCandidates = buildRareFoodCandidates(
 );
 assert.equal(
   wackyStyleCandidates.some((candidate) => candidate.matchedSpecialFoodTargetTags.length === 2),
-  false,
-  'The default Wacky-style any-Tag search must retain its original preference-first beam ordering.',
+  true,
+  'Exact any-Tag search must retain the full target combination as well as preference-first candidates.',
 );
 
 const missingRuntimeIdentitySelection = selectSpecialBusinessNormalExecutionTarget({

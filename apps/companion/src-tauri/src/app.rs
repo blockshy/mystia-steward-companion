@@ -1443,6 +1443,7 @@ pub fn run() {
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(persisted_window_state_flags())
                 .skip_initial_state("main")
+                .skip_initial_state("recommendation-auth")
                 .build(),
         );
 
@@ -1461,6 +1462,8 @@ pub fn run() {
         let switch_state = app.state::<WindowSwitchState>().0.clone();
         let preferences = app.state::<CompanionPreferenceState>().0.clone();
         let mouse_passthrough = app.state::<MousePassthroughState>().0.clone();
+        // 本地 WSS 桥接只在桌面运行；服务本身不监听端口，直到前端显式启动。
+        app.manage(crate::bridge::BridgeState::new(&app_handle));
         start_instance_control_server(
             instance_control_listener,
             app_handle.clone(),
@@ -1502,7 +1505,13 @@ pub fn run() {
             apply_companion_preferences,
             set_mouse_passthrough,
             get_mouse_passthrough,
-            companion_platform
+            companion_platform,
+            crate::bridge::bridge_status,
+            crate::bridge::bridge_start,
+            crate::bridge::bridge_open,
+            crate::bridge::bridge_request,
+            crate::bridge::bridge_cancel,
+            crate::bridge::bridge_stop
         ])
         .run(tauri::generate_context!())
         .expect("failed to run mystia-steward-companion");

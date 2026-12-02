@@ -105,10 +105,6 @@ import {
 } from '@/recommendation-engine';
 
 const NON_ORDERABLE_RARE_FOOD_TAGS = new Set(['流行喜爱', '流行厌恶']);
-const EXECUTION_FOOD_CANDIDATE_LIMIT = 24;
-const EXECUTION_BEVERAGE_CANDIDATE_LIMIT = 16;
-const EXPANDED_EXECUTION_FOOD_CANDIDATE_LIMIT = 96;
-const EXPANDED_EXECUTION_BEVERAGE_CANDIDATE_LIMIT = 48;
 const EXECUTION_PLAN_LIMIT = 80;
 const AUTOMATION_EXECUTION_PLAN_LIMIT = 32;
 const AUTOMATION_RECOMMENDATION_ROW_LIMIT = 4;
@@ -227,6 +223,7 @@ export function buildOrderRecommendations(
       specialFoodTarget,
       specialBusinessRule.requiredExtraIngredientIds,
       specialBusinessRule.forbiddenExtraIngredientIds,
+      sortContext.favoriteRecipeKeys,
     );
     const beverageCandidateKey = buildBeverageCandidateCacheKey(data, customer, beverageTag, candidateContext);
     let foodCandidates = caches.foodCandidates.get(foodCandidateKey);
@@ -238,6 +235,7 @@ export function buildOrderRecommendations(
         {
           requiredExtraIngredientIds: specialBusinessRule.requiredExtraIngredientIds,
           forbiddenExtraIngredientIds: specialBusinessRule.forbiddenExtraIngredientIds,
+          preservedExtraIngredientKeys: [...(sortContext.favoriteRecipeKeys ?? [])],
         },
       );
       caches.foodCandidates.set(foodCandidateKey, foodCandidates);
@@ -1021,23 +1019,21 @@ function selectExecutionFoodCandidates(
     candidateHasNoHardFailures(food.conditionResults)
     && canPairFoodWithinBudget(food, beverageCandidates, budget, budgetPolicy),
   );
-  const limit = usesExpandedExecutionCandidateSearch(sortContext)
-    ? EXPANDED_EXECUTION_FOOD_CANDIDATE_LIMIT
-    : EXECUTION_FOOD_CANDIDATE_LIMIT;
-  const limited = limitCandidatesByPinRank(
+  // 不按固定条数截断：精确状态搜索已经把候选收窄到可观测等价类代表，剩余条数只由真实
+  // 食谱、材料与硬约束决定。置顶候选仍排在最前，便于展示行和任务目标优先消费。
+  const orderedCandidates = orderCandidatesByPinRank(
     eligible,
-    limit,
     (food) => getFoodExecutionCandidateRank(food, sortContext),
   );
   if (!missionCandidate
     || !eligible.includes(missionCandidate)
-    || limited.includes(missionCandidate)) {
-    return limited;
+    || orderedCandidates.includes(missionCandidate)) {
+    return orderedCandidates;
   }
   return [
     missionCandidate,
-    ...limited.filter((food) => food !== missionCandidate),
-  ].slice(0, limit);
+    ...orderedCandidates.filter((food) => food !== missionCandidate),
+  ];
 }
 
 function findMissionExecutionPair(
@@ -1085,57 +1081,34 @@ function selectExecutionBeverageCandidates(
     candidateHasNoHardFailures(beverage.conditionResults)
     && canPairBeverageWithinBudget(beverage, foodCandidates, budget, budgetPolicy),
   );
-  const limit = usesExpandedExecutionCandidateSearch(sortContext)
-    ? EXPANDED_EXECUTION_BEVERAGE_CANDIDATE_LIMIT
-    : EXECUTION_BEVERAGE_CANDIDATE_LIMIT;
-  const limited = limitCandidatesByPinRank(
+  const orderedCandidates = orderCandidatesByPinRank(
     eligible,
-    limit,
     (beverage) => getBeverageExecutionCandidateRank(beverage, sortContext),
   );
   if (!missionCandidate
     || !eligible.includes(missionCandidate)
-    || limited.includes(missionCandidate)) {
-    return limited;
+    || orderedCandidates.includes(missionCandidate)) {
+    return orderedCandidates;
   }
   return [
     missionCandidate,
-    ...limited.filter((beverage) => beverage !== missionCandidate),
-  ].slice(0, limit);
+    ...orderedCandidates.filter((beverage) => beverage !== missionCandidate),
+  ];
 }
 
-function limitCandidatesByPinRank<TCandidate>(
+/**
+ * 按置顶排名稳定排序候选，不丢弃任何合法候选。
+ *
+ * 旧实现会在置顶候选之后按固定条数截断，导致更低排名但真正全局最优的方案消失。
+ */
+function orderCandidatesByPinRank<TCandidate>(
   candidates: TCandidate[],
-  limit: number,
   getPinRank: (candidate: TCandidate) => number,
 ): TCandidate[] {
-  const pinned = candidates
+  const ranked = candidates
     .map((candidate, index) => ({ candidate, index, rank: getPinRank(candidate) }))
-    .filter((entry) => entry.rank > 0)
     .sort((left, right) => right.rank - left.rank || left.index - right.index);
-  const selected = new Set<TCandidate>();
-  const rows: TCandidate[] = [];
-
-  for (const entry of pinned) {
-    if (rows.length >= limit) return rows;
-    if (selected.has(entry.candidate)) continue;
-    selected.add(entry.candidate);
-    rows.push(entry.candidate);
-  }
-  for (const candidate of candidates) {
-    if (rows.length >= limit) break;
-    if (selected.has(candidate)) continue;
-    selected.add(candidate);
-    rows.push(candidate);
-  }
-
-  return rows;
-}
-
-function usesExpandedExecutionCandidateSearch(sortContext: RecommendationPlanSortContext): boolean {
-  return sortContext.specialPreferDamageLevel === true
-    || sortContext.specialPreferYuyukoPositiveSpell === true
-    || sortContext.specialYuyukoProgressEvaluationMode != null;
+  return ranked.map((entry) => entry.candidate);
 }
 
 function getFoodCandidatePinRank(
@@ -2191,6 +2164,7 @@ function buildFoodCandidateCacheKey(
   specialFoodTarget?: SpecialBusinessFoodTargetPolicy,
   requiredExtraIngredientIds: readonly number[] = [],
   forbiddenExtraIngredientIds: readonly number[] = [],
+  preservedExtraIngredientKeys: ReadonlySet<string> = new Set(),
 ): string {
   return [
     'foodCandidates',
@@ -2200,6 +2174,8 @@ function buildFoodCandidateCacheKey(
     `specialFood:${serializeSpecialBusinessFoodTarget(specialFoodTarget)}`,
     `requiredExtras:${[...requiredExtraIngredientIds].sort((left, right) => left - right).join(',')}`,
     `forbiddenExtras:${[...forbiddenExtraIngredientIds].sort((left, right) => left - right).join(',')}`,
+    // 收藏组合会改变候选集合（等价合并必须为收藏身份保留分支），因此必须进入缓存身份。
+    `preservedExtras:${[...preservedExtraIngredientKeys].sort().join(';')}`,
     `recipes:${serializeNumberSet(context.availableRecipeIds)}`,
     `ingredients:${serializeNumberSet(context.availableIngredientIds)}`,
     `excludedIngredients:${serializeNumberSet(context.excludedIngredientIds)}`,

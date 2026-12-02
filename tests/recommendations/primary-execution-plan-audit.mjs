@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import {
   buildPrimaryExecutionPlanPolicy,
@@ -9,7 +10,7 @@ import {
 
 const root = new URL('../../', import.meta.url);
 const vite = await createServer({
-  configFile: new URL('../../apps/companion/vite.config.ts', import.meta.url).pathname,
+  configFile: fileURLToPath(new URL('../../apps/companion/vite.config.ts', import.meta.url)),
   server: { middlewareMode: true },
   appType: 'custom',
   logLevel: 'silent',
@@ -721,7 +722,7 @@ async function assertSourceContracts() {
     readFile(new URL('apps/companion/src/companion/pages/shared.tsx', root), 'utf8'),
     readFile(new URL('apps/companion/src/companion/workers/order-recommendations.worker.ts', root), 'utf8'),
     readFile(new URL('apps/companion/src/companion/domain/game-ui-targets.ts', root), 'utf8'),
-  ]);
+  ]).then((sources) => sources.map((source) => source.replace(/\r\n/g, '\n')));
 
   const normalizeIndex = service.indexOf('normalizePrimaryExecutionPlans(');
   const truncateIndex = service.indexOf('executionPlans: executionPlans.slice(0, executionPlanLimit)');
@@ -733,9 +734,9 @@ async function assertSourceContracts() {
     service.includes('const missionExecutionPair = findMissionExecutionPair(')
       && service.includes('missionExecutionPair?.food ?? null')
       && service.includes('missionExecutionPair?.beverage ?? null')
-      && service.includes('...limited.filter((food) => food !== missionCandidate)')
-      && service.includes('...limited.filter((beverage) => beverage !== missionCandidate)'),
-    'One exact legal mission food/beverage pair must survive both candidate limits without bypassing primary policy.',
+      && service.includes('...orderedCandidates.filter((food) => food !== missionCandidate)')
+      && service.includes('...orderedCandidates.filter((beverage) => beverage !== missionCandidate)'),
+    'One exact legal mission food/beverage pair must survive candidate ordering without bypassing primary policy.',
   );
   for (const gate of [
     "plan.bucket !== 'blocked'",

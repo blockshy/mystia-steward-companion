@@ -614,13 +614,15 @@ function assertYuyukoRetakeBaseCandidateSurvivesBeamTruncation() {
     buildYuyukoNormalSelectionArgs('Challenge_Yuyuko', true),
   );
   assert.ok(selection.target,
-    '重修版精确订单必须在通用 beam 截断后仍保留可执行的无加料原菜。');
-  assert.equal(selection.target.executionMode, 'refresh',
-    '所有加料只重复基础喜好 Tag 时，应退回无加料 Normal 清单。');
-  assert.deepEqual(selection.target.extraIngredientIds, [],
-    '安全清单必须选择显式合并的无加料候选，不能被前 16 个加料状态替代。');
-  assert.deepEqual(selection.target.expectedFoodModifierTags, ['煮锅'],
-    '清理目标必须发布与原生 GetTagDiff addedTags 一致的预期修饰 Tag。');
+    '精确搜索必须找到补满五格后可推进的加料组合。');
+  assert.equal(selection.target.executionMode, 'progress',
+    '重复基础喜好 Tag 的材料仍能补满五格触发新的大份喜好，不应退回刷新。');
+  assert.equal(selection.target.extraIngredientIds.length, 4,
+    '一份基础材料需要四种加料才能触发动态大份。');
+  assert.equal(new Set(selection.target.extraIngredientIds).size, 4,
+    '四个加料槽位必须来自不同材料。');
+  assert.deepEqual(selection.target.expectedFoodModifierTags, ['煮锅', '大份'],
+    '推进目标必须发布动态大份与厨具的精确修饰 Tag。');
 }
 
 function assertYuyukoRetakeSearchIgnoresRepeatedBasePreferenceTags() {
@@ -1311,14 +1313,14 @@ async function assertSourceContracts() {
     '排序上下文必须显式建模二阶段正面符卡候选。');
 
   const foodSelection = functionSlice(service, 'selectExecutionFoodCandidates', 'selectExecutionBeverageCandidates');
-  const beverageSelection = functionSlice(service, 'selectExecutionBeverageCandidates', 'limitCandidatesByPinRank');
-  assert.ok(foodSelection.includes('usesExpandedExecutionCandidateSearch(sortContext)'),
-    '二阶段料理搜索必须进入扩容候选路径。');
-  assert.ok(beverageSelection.includes('usesExpandedExecutionCandidateSearch(sortContext)'),
-    '二阶段酒水搜索必须进入扩容候选路径。');
-  const expandedSearch = functionSlice(service, 'usesExpandedExecutionCandidateSearch', 'getFoodCandidatePinRank');
-  assert.ok(expandedSearch.includes('specialPreferYuyukoPositiveSpell === true'),
-    '扩容候选判定必须包含二阶段正面符卡标记。');
+  const beverageSelection = functionSlice(service, 'selectExecutionBeverageCandidates', 'orderCandidatesByPinRank');
+  assert.ok(foodSelection.includes('orderCandidatesByPinRank('),
+    '二阶段料理搜索必须保留所有合法候选并按专用规则排序。');
+  assert.ok(beverageSelection.includes('orderCandidatesByPinRank('),
+    '二阶段酒水搜索必须保留所有合法候选并按专用规则排序。');
+  const candidateOrdering = functionSlice(service, 'orderCandidatesByPinRank', 'getFoodCandidatePinRank');
+  assert.equal(candidateOrdering.includes('.slice('), false,
+    '精确候选排序不得重新引入宽度截断。');
   assert.ok(service.includes('getYuyukoPositiveSpellFoodCandidateRank'),
     '料理候选必须使用二阶段专用排序。');
   assert.ok(service.includes('getYuyukoPositiveSpellBeverageCandidateRank'),
