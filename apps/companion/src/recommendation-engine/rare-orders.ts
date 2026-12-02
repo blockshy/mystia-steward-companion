@@ -11,11 +11,12 @@ import {
   type RecommendationSortProfile,
 } from '@/recommendation-engine/sort-profile';
 import {
-  findTagsThatCanSuppress,
   hasForbiddenIngredientTag,
   resolveFoodTags,
   resolveTagPriority,
 } from '@/recommendation-engine/tag-resolution';
+import { buildDynamicFoodTagsForCount } from '@/recommendation-engine/dynamic-food-tags';
+import { searchExactIngredientStates } from '@/recommendation-engine/exact-ingredient-search';
 import {
   buildKoishiFeedPlanningInfo,
   estimateKoishiBrokenShieldFeedScore,
@@ -38,9 +39,6 @@ import type {
 } from '@/recommendation-engine/types';
 import { isMissionRecipeExecutionPlan } from '@/recommendation-engine/mission-recipe-priority';
 
-const DEFAULT_BEAM_WIDTH = 64;
-const DEFAULT_FOOD_PLAN_CANDIDATE_LIMIT = 80;
-const DEFAULT_BEVERAGE_PLAN_CANDIDATE_LIMIT = 40;
 const MAX_FOOD_INGREDIENT_COUNT = 5;
 const LOW_STOCK_THRESHOLD = 5;
 
@@ -62,9 +60,18 @@ interface BuildRareOrderPlansFromCandidatesOptions extends BuildRareOrderPlansOp
 }
 
 export interface BuildRareFoodCandidatesOptions {
+  /**
+   * 兼容旧入口的语义标记。精确搜索对同一组 Tag 状态不再做宽度截断，双 Tag 可达性由
+   * 等价状态合并自然保留，因此该选项不再改变搜索宽度。
+   */
   preserveTwoTagSpecialTargetReachability?: boolean;
   requiredExtraIngredientIds?: readonly number[];
   forbiddenExtraIngredientIds?: readonly number[];
+  /**
+   * 必须完整保留的加料组合，元素为 `recipeId:升序ID用逗号连接`。收藏与自定义料理按精确
+   * 材料身份置顶，合并掉这些分支会让置顶方案消失。
+   */
+  preservedExtraIngredientKeys?: readonly string[];
 }
 
 interface IngredientSearchState {
@@ -83,8 +90,9 @@ interface IngredientSearchState {
 /**
  * 为单个稀客点单构建料理与酒水的组合推荐方案。
  *
- * 函数先分别生成料理候选和酒水候选，再组合成完整方案并按推荐权重排序。候选数量会先被截断，
- * 避免稀客经营中同时处理多笔订单时组合爆炸影响 UI 和 Worker 响应。
+ * 函数先分别生成料理候选和酒水候选，再组合成完整方案并按推荐权重排序。候选生成已使用精确
+ * 状态搜索并只合并可观测等价状态，这里不再按固定条数截断；展示与自动化各自的输出上限由
+ * 调用方的 `limit` 决定。
  */
 export function buildRareOrderPlans({
   data,
@@ -117,8 +125,8 @@ export function buildRareOrderPlans({
     limit,
     sortProfile,
     sortContext,
-    foodCandidates: foodCandidates.slice(0, DEFAULT_FOOD_PLAN_CANDIDATE_LIMIT),
-    beverageCandidates: beverageCandidates.slice(0, DEFAULT_BEVERAGE_PLAN_CANDIDATE_LIMIT),
+    foodCandidates,
+    beverageCandidates,
   });
 }
 
@@ -432,13 +440,10 @@ function buildFoodCandidatesForRecipe(
     ...baseIngredientIds,
     ...requiredExtraIngredients.map((ingredient) => ingredient.id),
   ]);
-  const ingredientPool = buildRelevantIngredientPool({
+  const ingredientPool = buildSearchableIngredientPool({
     recipe,
     usableIngredients,
-    baseState,
-    demand,
     baseIngredientIds: reservedIngredientIds,
-    tagPriorityRules: context.tagPriorityRules,
   });
   const bestStates = searchIngredientStates({
     recipe,
@@ -447,9 +452,10 @@ function buildFoodCandidatesForRecipe(
     extraSlots: extraSlots - requiredExtraIngredients.length,
     demand,
     context,
-    preserveSpecialTargetReachability:
-      options.preserveTwoTagSpecialTargetReachability === true
-      && getSpecialFoodTarget(demand).tags.length === 2,
+    preservedExtraIngredientKeys: resolveRecipePreservedKeys(
+      recipe,
+      options.preservedExtraIngredientKeys ?? [],
+    ),
   });
 
   return bestStates.map((state) =>
@@ -622,40 +628,35 @@ function getAvailableExtraIngredientSlots(
 }
 
 /**
- * 缩小额外食材搜索池。
+ * 额外食材候选池。
  *
- * 全量材料组合会迅速膨胀；这里仅保留能满足点单 Tag、稀客正向偏好，或能压制负面 Tag 的食材。
- * 禁用/排除材料和与配方冲突的禁忌 Tag 已在进入搜索前过滤。
+ * 旧实现只保留“带点单/喜好/可压制 Tag”的材料，会同时漏掉两类真正影响结果的组合：
+ * 一是补满五格触发动态“大份” Tag 的中性材料，二是需要先引入厌恶 Tag、再由另一种材料
+ * 压制它的多步压制链。这里保留全部可用材料，再用精确状态搜索按可观测等价类合并，
+ * 因此不再依赖不可证明的相关性剪枝。
  */
-function buildRelevantIngredientPool({
+function buildSearchableIngredientPool({
   recipe,
   usableIngredients,
-  baseState,
-  demand,
   baseIngredientIds,
-  tagPriorityRules,
 }: {
   recipe: RecipeCatalogItem;
   usableIngredients: IngredientCatalogItem[];
-  baseState: IngredientSearchState;
-  demand: RareTagOrderDemand;
   baseIngredientIds: Set<number>;
-  tagPriorityRules: RecommendationRuntimeContext['tagPriorityRules'];
 }): IngredientCatalogItem[] {
-  const usefulTags = new Set([
-    demand.requiredFoodTag,
-    ...demand.customer.positiveTags,
-    ...getSpecialFoodTarget(demand).tags,
-    ...findTagsThatCanSuppress(baseState.activeTags, demand.customer.negativeTags, tagPriorityRules),
-  ]);
-
   return usableIngredients
     .filter((ingredient) => !baseIngredientIds.has(ingredient.id))
     .filter((ingredient) => !hasForbiddenIngredientTag(ingredient, recipe))
-    .filter((ingredient) => ingredient.tags.some((tag) => usefulTags.has(tag)))
     .sort((left, right) => left.id - right.id);
 }
 
+/**
+ * 精确搜索某一配方的额外食材组合。
+ *
+ * 每层（已选材料数量）从上一层完整展开，只合并“对后续任何材料、任何酒水、任何排序配置
+ * 都不可区分”的状态：同一层且生效 Tag 集合完全相同的状态，其后续签名必然相同。分组内按
+ * (额外成本, 库存压力) 的四个方向做 Paser 之外，收藏/自定义料理的完整前缀一律保留。
+ */
 function searchIngredientStates({
   recipe,
   baseState,
@@ -663,7 +664,7 @@ function searchIngredientStates({
   extraSlots,
   demand,
   context,
-  preserveSpecialTargetReachability,
+  preservedExtraIngredientKeys,
 }: {
   recipe: RecipeCatalogItem;
   baseState: IngredientSearchState;
@@ -671,38 +672,93 @@ function searchIngredientStates({
   extraSlots: number;
   demand: RareTagOrderDemand;
   context: RecommendationRuntimeContext;
-  preserveSpecialTargetReachability: boolean;
+  preservedExtraIngredientKeys: readonly string[];
 }): IngredientSearchState[] {
-  const states = new Map<string, IngredientSearchState>([[stateKey(baseState), baseState]]);
-  let frontier = [baseState];
+  const ingredientsById = new Map(ingredientPool.map((ingredient) => [ingredient.id, ingredient]));
+  const preservedIdKeys = preservedExtraIngredientKeys
+    .map((key) => key.includes(':') ? key.slice(key.indexOf(':') + 1) : key)
+    .filter((key) => key.length > 0);
+  const resolved = searchExactIngredientStates({
+    candidates: ingredientPool.map((ingredient) => ({
+      cost: ingredient.price,
+      id: ingredient.id,
+      pressure: calculateResourcePressure([ingredient], context.ownedIngredientQty),
+      tags: ingredient.tags,
+    })),
+    fixedCost: baseState.extraCost,
+    fixedIngredientIds: baseState.ingredients.map((ingredient) => ingredient.id),
+    fixedPressure: baseState.resourcePressure,
+    fixedTags: baseState.ingredients.flatMap((ingredient) => ingredient.tags),
+    maxCount: extraSlots,
+    preservedKeyIds: preservedIdKeys,
+    resolveSignature: (tags, extraCount) => buildIngredientSignature(
+      recipe, tags, baseState.ingredients.length + extraCount,
+    ),
+  });
 
-  for (let depth = 1; depth <= extraSlots; depth++) {
-    const expanded: IngredientSearchState[] = [];
-    for (const state of frontier) {
-      const used = new Set(state.ingredients.map((ingredient) => ingredient.id));
-      for (const ingredient of ingredientPool) {
-        if (used.has(ingredient.id)) continue;
-        expanded.push(evaluateIngredientState(recipe, [...state.ingredients, ingredient], demand, context));
-      }
-    }
-
-    if (expanded.length === 0) break;
-    // Beam search 保留每层最优的一小批状态，兼顾推荐质量和经营中多订单实时计算性能。
-    const nextFrontier = preserveSpecialTargetReachability
-      ? keepBestStatesBySpecialTargetReachability(
-        expanded,
-        DEFAULT_BEAM_WIDTH,
-        demand,
-        context,
-      )
-      : keepBestStates(expanded, DEFAULT_BEAM_WIDTH);
-    for (const state of nextFrontier) states.set(stateKey(state), state);
-    frontier = nextFrontier;
+  const states: IngredientSearchState[] = [];
+  for (const state of resolved) {
+    const ingredients = state.ingredientIds
+      .map((id) => ingredientsById.get(id))
+      .filter((ingredient): ingredient is IngredientCatalogItem => ingredient !== undefined);
+    if (ingredients.length !== state.ingredientIds.length) continue;
+    states.push(evaluateIngredientState(
+      recipe,
+      [...baseState.ingredients, ...ingredients],
+      demand,
+      context,
+    ));
   }
 
-  return preserveSpecialTargetReachability
-    ? keepBestStatesBySpecialTargetReachability([...states.values()], 16, demand, context)
-    : keepBestStates([...states.values()], 16);
+  // 固定材料自身（例如特殊经营强制加料、零加料原菜）始终是可执行状态，必须保留。
+  if (!states.some((state) => stateKey(state) === stateKey(baseState))) {
+    states.push(baseState);
+  }
+  return dedupeIngredientStates(states);
+}
+
+/**
+ * 生效 Tag 签名。
+ *
+ * 必须使用**原始 Tag 集合**，不能用解析后的 `activeTags`：压制关系会把被压制 Tag 从
+ * active 中删除，两个 active 相同的状态在追加同一材料后可能因为原始 Tag 不同而解析出
+ * 不同结果（例如一个已带回血 Tag、另一个没有），因此只有 raw 集合才满足“签名相同则加入
+ * 任意后续材料后仍相同”的同余要求。
+ *
+ * raw 集合包含配方基础 Tag、动态 Tag（按已选材料数量计算的价格/份量）与全部额外材料 Tag；
+ * 流行与明星店属于纯函数派生，由 raw 唯一决定，无需重复计入签名。
+ */
+function buildIngredientSignature(
+  recipe: RecipeCatalogItem,
+  extraTags: readonly string[],
+  extraCount: number,
+): string {
+  const rawTags = new Set<string>();
+  for (const tag of recipe.positiveTags) rawTags.add(tag);
+  for (const tag of buildDynamicFoodTagsForCount(recipe, extraCount)) rawTags.add(tag);
+  for (const tag of extraTags) rawTags.add(tag);
+  return [...rawTags].sort().join('\u0001');
+}
+
+function dedupeIngredientStates(states: IngredientSearchState[]): IngredientSearchState[] {
+  return [...new Map(states.map((state) => [stateKey(state), state])).values()]
+    .sort(compareIngredientStates);
+}
+
+/**
+ * 取出属于当前配方的收藏/自定义料理组合。
+ *
+ * 键格式为 `recipeId:升序ID用逗号连接`；只有同一配方的键才需要在本轮搜索中完整保留，
+ * 否则会把无关分支也带进状态表。
+ */
+function resolveRecipePreservedKeys(
+  recipe: RecipeCatalogItem,
+  keys: readonly string[],
+): string[] {
+  const prefix = `${recipe.id}:`;
+  return keys
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => key.slice(prefix.length));
 }
 
 function evaluateIngredientState(
@@ -1023,58 +1079,6 @@ function stateKey(state: IngredientSearchState): string {
   return state.ingredients.map((ingredient) => ingredient.id).sort((left, right) => left - right).join(',');
 }
 
-function keepBestStates(states: IngredientSearchState[], limit: number): IngredientSearchState[] {
-  return [...new Map(states.map((state) => [stateKey(state), state])).values()]
-    .sort(compareIngredientStates)
-    .slice(0, limit);
-}
-
-function keepBestStatesBySpecialTargetReachability(
-  states: IngredientSearchState[],
-  limit: number,
-  demand: RareTagOrderDemand,
-  context: RecommendationRuntimeContext,
-): IngredientSearchState[] {
-  // 血池地狱固定为双 Tag。原始 Tag 随加料单调累积；较强 Tag 一旦压制目标，后续加料无法撤销；
-  // 因此同一深度为 matched/reachable/blocked 的每种组合保留一个代表，就能保留所有可达分支。
-  // 双 Tag 最多产生 3^2 个分桶，低于每层和最终候选上限。
-  const sorted = [...new Map(states.map((state) => [stateKey(state), state])).values()]
-    .sort(compareIngredientStates);
-  const representatives = new Map<string, IngredientSearchState>();
-  for (const state of sorted) {
-    const signature = buildSpecialTargetReachabilitySignature(state, demand, context);
-    if (!representatives.has(signature)) representatives.set(signature, state);
-  }
-
-  const selected = [...representatives.values()]
-    .sort(compareIngredientStates)
-    .slice(0, limit);
-  const selectedKeys = new Set(selected.map(stateKey));
-  for (const state of sorted) {
-    if (selected.length >= limit) break;
-    const key = stateKey(state);
-    if (selectedKeys.has(key)) continue;
-    selected.push(state);
-    selectedKeys.add(key);
-  }
-  return selected;
-}
-
-function buildSpecialTargetReachabilitySignature(
-  state: IngredientSearchState,
-  demand: RareTagOrderDemand,
-  context: RecommendationRuntimeContext,
-): string {
-  return getSpecialFoodTarget(demand).tags.map((targetTag) => {
-    if (state.activeTags.includes(targetTag)) return 'matched';
-    const withTarget = resolveTagPriority(
-      [...state.activeTags, targetTag],
-      context.tagPriorityRules,
-    );
-    return withTarget.activeTags.includes(targetTag) ? 'reachable' : 'blocked';
-  }).join('|');
-}
-
 function compareIngredientStates(left: IngredientSearchState, right: IngredientSearchState): number {
   const leftSpecial = left.meetsSpecialFoodTarget ? 1 : 0;
   const rightSpecial = right.meetsSpecialFoodTarget ? 1 : 0;
@@ -1183,15 +1187,18 @@ function buildObjectiveRanges(
   ];
 
   for (const key of keys) {
-    const values = plans.map((plan) => getPlanObjectiveValue(plan, key));
-    if (values.length === 0) {
-      ranges.set(key, { min: 0, max: 0 });
-      continue;
+    // 逐个更新极值。移除候选截断后单个场景可能有数万方案，展开进 Math.min(...values)
+    // 会触碰调用栈参数上限并抛 RangeError。
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    let count = 0;
+    for (const plan of plans) {
+      const value = getPlanObjectiveValue(plan, key);
+      if (value < min) min = value;
+      if (value > max) max = value;
+      count += 1;
     }
-    ranges.set(key, {
-      min: Math.min(...values),
-      max: Math.max(...values),
-    });
+    ranges.set(key, count === 0 ? { min: 0, max: 0 } : { min, max });
   }
 
   return ranges;
