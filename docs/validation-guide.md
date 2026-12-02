@@ -45,7 +45,8 @@ package scripts 是聚合入口；其当前子测试列表以 [`package.json`](.
 | 功能范围 | 命令 |
 | --- | --- |
 | 通用响应式布局 | `corepack pnpm audit:ui` |
-| 推荐主计划、特殊经营候选与阻塞诊断 | `corepack pnpm audit:recommendations` |
+| 推荐主计划、特殊经营候选、阻塞诊断与精确搜索穷举对照 | `corepack pnpm audit:recommendations` |
+| 在线推荐 V1 请求/结果映射、库存与来源隔离 | `corepack pnpm audit:recommendation-bridge` |
 | 自定义推荐料理 | `corepack pnpm audit:custom-recipes` |
 | 料理与酒水收藏 | `corepack pnpm audit:favorites` |
 | 自动化前端恢复与运行时动作审计 | `corepack pnpm audit:automation` |

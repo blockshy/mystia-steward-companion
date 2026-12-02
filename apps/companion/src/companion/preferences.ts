@@ -65,6 +65,8 @@ const SHOW_DEBUG_DETAILS_STORAGE_KEY = `${STORAGE_PREFIX}-show-debug-details`;
 const SERVICE_ORDER_SORT_MODE_STORAGE_KEY = `${STORAGE_PREFIX}-service-order-sort-mode`;
 const RECOMMENDATION_SORT_PROFILE_STORAGE_KEY = `${STORAGE_PREFIX}-recommendation-sort-profile`;
 const RECOMMENDATION_BUDGET_POLICY_STORAGE_KEY = `${STORAGE_PREFIX}-recommendation-budget-policy`;
+// 网页桥接来源只属于当前窗口：不进入共享设备 profile，避免旧版 C# DLL 拒绝未知字段。
+const RECOMMENDATION_SOURCE_STORAGE_KEY = `${STORAGE_PREFIX}-recommendation-source`;
 const RECIPE_VARIANT_LIMIT_PER_BASE_STORAGE_KEY = `${STORAGE_PREFIX}-recipe-variant-limit-per-base`;
 const EXCLUDED_INGREDIENT_IDS_STORAGE_KEY = `${STORAGE_PREFIX}-excluded-ingredient-ids`;
 const EXCLUDED_BEVERAGE_IDS_STORAGE_KEY = `${STORAGE_PREFIX}-excluded-beverage-ids`;
@@ -105,6 +107,13 @@ export const DEFAULT_RECOMMENDATION_EXCLUSIONS: RecommendationExclusions = {
 
 export type FocusSwitchBehavior = 'hide' | 'keep-visible';
 export type ServiceOrderSortMode = 'ordered' | 'guest';
+/**
+ * 稀客推荐结果来源。
+ *
+ * `builtin` 是内置精确算法（默认）；`web` 表示已打开夜雀助手网页并通过本地 WSS
+ * 桥接取回网页算法结果。该选择只影响稀客推荐页展示，不参与共享设备 profile。
+ */
+export type RecommendationSource = 'builtin' | 'web';
 
 /**
  * 伴随窗口全部用户偏好。
@@ -159,6 +168,10 @@ export interface CompanionPreferences {
   serviceOrderSortMode: ServiceOrderSortMode;
   recommendationSortProfile: RecommendationSortProfile;
   recommendationBudgetPolicy: RecommendationBudgetPolicy;
+  /**
+   * 稀客推荐结果来源；仅当前窗口使用，不写入共享设备 profile。
+   */
+  recommendationSource: RecommendationSource;
   recipeVariantLimitPerBase: number;
   recommendationExclusions: RecommendationExclusions;
 }
@@ -288,6 +301,7 @@ export function readStoredCompanionPreferences(): CompanionPreferences {
     serviceOrderSortMode: readStoredServiceOrderSortMode(),
     recommendationSortProfile: readStoredRecommendationSortProfile(),
     recommendationBudgetPolicy: readStoredRecommendationBudgetPolicy(),
+    recommendationSource: readStoredRecommendationSource(),
     recipeVariantLimitPerBase: readStoredNumber(
       RECIPE_VARIANT_LIMIT_PER_BASE_STORAGE_KEY,
       DEFAULT_RECIPE_VARIANT_LIMIT_PER_BASE,
@@ -363,6 +377,7 @@ export function normalizeCompanionPreferences(
     serviceOrderSortMode: value.serviceOrderSortMode === 'guest' ? 'guest' : 'ordered',
     recommendationSortProfile: normalizeRecommendationSortProfile(value.recommendationSortProfile),
     recommendationBudgetPolicy: normalizeRecommendationBudgetPolicy(value.recommendationBudgetPolicy),
+    recommendationSource: value.recommendationSource === 'web' ? 'web' : 'builtin',
     recipeVariantLimitPerBase: normalizeRecipeVariantLimitPerBase(value.recipeVariantLimitPerBase),
     recommendationExclusions: normalizeRecommendationExclusions(value.recommendationExclusions),
   };
@@ -547,6 +562,7 @@ export function persistCompanionPreferences(preferences: CompanionPreferences) {
   localStorage.setItem(NORMAL_TARGET_HIGHLIGHT_COLOR_STORAGE_KEY, normalized.normalTargetHighlightColor);
   localStorage.setItem(SHOW_DEBUG_DETAILS_STORAGE_KEY, normalized.showDebugDetails ? '1' : '0');
   localStorage.setItem(SERVICE_ORDER_SORT_MODE_STORAGE_KEY, normalized.serviceOrderSortMode);
+  localStorage.setItem(RECOMMENDATION_SOURCE_STORAGE_KEY, normalized.recommendationSource);
   localStorage.setItem(
     RECOMMENDATION_SORT_PROFILE_STORAGE_KEY,
     serializeRecommendationSortProfile(normalized.recommendationSortProfile),
@@ -624,6 +640,10 @@ function readStoredFocusSwitchBehavior(): FocusSwitchBehavior {
 function readStoredServiceOrderSortMode(): ServiceOrderSortMode {
   const value = localStorage.getItem(SERVICE_ORDER_SORT_MODE_STORAGE_KEY);
   return value === 'guest' ? 'guest' : 'ordered';
+}
+
+function readStoredRecommendationSource(): RecommendationSource {
+  return localStorage.getItem(RECOMMENDATION_SOURCE_STORAGE_KEY) === 'web' ? 'web' : 'builtin';
 }
 
 function readStoredRecommendationSortProfile(): RecommendationSortProfile {

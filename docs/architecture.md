@@ -32,6 +32,8 @@ Loopback/LAN local API ── Tauri TCP proxy ── React companion
 - `/snapshot` 发布频繁变化的轻量状态；完整运行时目录由 `/runtime-data` 按内容签名缓存。详见[运行时数据 Provider](runtime-provider.md)。
 - 订单捕获、自动化控制和游戏 UI 目标各有独立 generation/revision/lease，不能用一个布尔状态代替。详见[订单捕获与生命周期](runtime-order-lifecycle.md)、[自动化运行时](automation-runtime.md)和[游戏 UI 集成](game-ui-integration.md)。
 
+桌面版另有可选在线推荐路径：React 稀客页面通过 Tauri 命令向本地 WSS 服务提交请求，由独立后台 WebView 中的官方助手计算并返回完整套餐。该 WebView 没有 Tauri capability，只有用户主动登录时可见；WSS 只接受回环连接与官方 Origin。在线结果仅作手动参考，不进入游戏命令、自动化 lease 或主执行方案。配置与会话生命周期见[伴随窗口界面](companion-ui.md#在线精确推荐与内置授权)。
+
 ## 平台边界
 
 - 游戏电脑必须运行 BepInEx Mod；伴随窗口可在同一台 Windows 电脑或局域网内另一台 Windows/Android 设备运行。

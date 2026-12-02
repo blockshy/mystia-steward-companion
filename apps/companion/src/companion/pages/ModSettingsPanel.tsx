@@ -7,6 +7,8 @@ import {
   writeLocalApiConnectionConfig,
 } from '@/companion/api';
 import { buildInventorySelectOptions, type InventorySortMode } from '@/companion/domain/inventory-sorting';
+import { OnlineRecommendationSettings } from '@/companion/features/bridge/OnlineRecommendationSettings';
+import type { WebRecommendationController } from '@/companion/features/bridge/useRecommendationBridge';
 import type { UpdateManager } from '@/companion/features/updates/useUpdateManager';
 import type { CompanionDeviceAuthorityController } from '@/companion/hooks/useCompanionDeviceAuthority';
 import { ModHelpPanel } from '@/companion/pages/ModHelpPanel';
@@ -66,6 +68,8 @@ export function ModSettingsPanel({
   settingsTab,
   updateManager,
   deviceAuthority,
+  bridge,
+  specialBusinessActive,
   onPreferenceChange,
   onConnectionConfigApplied,
   onSettingsTabChange,
@@ -83,6 +87,8 @@ export function ModSettingsPanel({
   settingsTab: SettingsTab;
   updateManager: UpdateManager;
   deviceAuthority: CompanionDeviceAuthorityController;
+  bridge: WebRecommendationController;
+  specialBusinessActive: boolean;
   onPreferenceChange: (next: Partial<CompanionPreferences>) => void;
   onConnectionConfigApplied: (endpoint: string, apiToken: string) => void;
   onSettingsTabChange: (tab: SettingsTab) => void;
@@ -775,6 +781,12 @@ export function ModSettingsPanel({
       </TabsContent>
 
       <TabsContent value="recommendation" className="space-y-4">
+        <OnlineRecommendationSettings
+          source={preferences.recommendationSource}
+          bridge={bridge}
+          specialBusinessActive={specialBusinessActive}
+          onSourceChange={(recommendationSource) => onPreferenceChange({ recommendationSource })}
+        />
         <SwitchControl
           label="稀客专注模式默认精简"
           helpId="recommendation-focus-compact"

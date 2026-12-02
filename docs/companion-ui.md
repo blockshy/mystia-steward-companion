@@ -54,6 +54,34 @@ Worker、计时器或全局输入作用域。
 页面不得把浏览器内的临时状态当成游戏运行时已经接受的状态。远端结果需要结合连接修订、请求代际或
 内容签名拒绝迟到响应。
 
+## 在线精确推荐与内置授权
+
+桌面版的 `设置 -> 推荐` 可选择“内置精确算法”（默认）或“在线助手（后台运行）”。来源偏好仅保存在当前设备，不写入共享 profile。在线结果仅用于普通稀客页的完整套餐手动参考；经营中、自动化和游戏 UI 目标仍由内置算法产生，特殊经营不使用在线结果。
+
+在线模式在独立、持久化的 `recommendation-session` WebView 会话中加载 `https://izakaya.cc`。仅点击“登录 / 授权”时显示官方页面，WSS 握手成功后自动隐藏；会话有效时，下次启动在后台连接。“重新连接”重载当前后台页，“停止后台连接”销毁该页并停止 WSS，但保留登录会话；下次启动仍按保存的来源偏好处理。改回内置算法则停用后台页。登录失效时需再次主动授权。
+
+远程页面没有 Tauri capability，导航仅允许官方 HTTPS origin，并禁止额外弹窗。桌面桥接事件仅发送到主窗口。不要为方便登录而给远程窗口开放本地命令、跳过 TLS 校验或复用主界面存储目录。
+
+### 本地 TLS 前置条件
+
+在线功能需要部署者先在伴随窗口可执行文件同级的 `bridge-tls/` 中配置 `localhost-cert.pem`（PEM 证书链）和 `localhost-key.pem`（对应 PEM 私钥）。证书必须覆盖实际使用的 `localhost`，回环地址使用时还应包含 `127.0.0.1` / `::1` 的 SAN，并被运行 WebView 的 Windows 用户信任。每台机器应使用自己的密钥，私钥文件应仅允许当前用户和 SYSTEM 读取。
+
+程序只加载证书，不生成密钥、不修改证书信任。证书缺失或无效时显示错误，内置算法仍可使用。部署者必须在用户明确同意后配置当前用户证书信任，并自行处理到期更新；当前实现不提供自动签发或证书安装流程。开发时可以用 `MYSTIA_BRIDGE_TLS_DIR` 指定目录，或用 `MYSTIA_BRIDGE_TLS_CERT` / `MYSTIA_BRIDGE_TLS_KEY` 指定文件。仓库中的 TLS fixture 仅用于测试，不能用于实际部署或加入系统信任。
+
+### 协议与维护入口
+
+本地服务仅监听 `127.0.0.1:38421`，使用 `wss://localhost:38421/bridge` 并精确检查 `https://izakaya.cc` Origin。配对令牌只在内存和页面启动 fragment 中使用，不进入状态事件或日志。心跳、最多四个在途请求、取消、断线结算与网页升级重连由 Rust 桥接负责。
+
+在线请求使用网页的 `material_cost_first` 排序。映射区分 Food ID 与 Recipe ID，按总数量核算材料库存，并拒绝无法表示的双流行趋势。网页返回的重复加料保留次数供手动参考；缺库存、未知 ID、厨具快照不完整等情况会明确标记，不能转成自动化指令。断线不以本地结果冒充网页结果。
+
+- 后端服务与授权窗口：`apps/companion/src-tauri/src/bridge/`
+- 请求与结果映射：`apps/companion/src/companion/bridge/`
+- 设置、后台生命周期与手动套餐列表：`apps/companion/src/companion/features/bridge/`
+- 映射回归：`corepack pnpm audit:recommendation-bridge`
+- 协议与窗口规则：`cargo test --manifest-path apps/companion/src-tauri/Cargo.toml --lib`
+
+Windows 上应实际验证首次授权、成功隐藏、重启免登录、现有隐藏页重连，以及切回内置来源后的停止行为。当前实机验证仅覆盖 Windows，不能据此宣称其他桌面平台已验证。
+
 ## 视觉与响应式约束
 
 界面采用紧凑、扁平、矩形化的项目组件风格。页面优先复用现有 `ListPanel`、设置行、状态条、

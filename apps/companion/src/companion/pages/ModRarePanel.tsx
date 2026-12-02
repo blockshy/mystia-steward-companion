@@ -1,5 +1,8 @@
 import { useEffect, useMemo } from 'react';
 import { Card, CardContent, EmptyRow, EmptyState, ListPanel, SelectBox } from '@/components/ui-kit';
+import type { WebRecommendationController } from '@/companion/features/bridge/useRecommendationBridge';
+import { useWebRareRecommendations } from '@/companion/features/bridge/useWebRareRecommendations';
+import { WebMealRecommendationList } from '@/companion/features/bridge/WebMealRecommendationList';
 import {
   beverageFavoriteKey,
   findBeverageFavorite,
@@ -12,7 +15,7 @@ import {
 } from '@/companion/domain/service-recommendations';
 import { usePageRecommendations } from '@/companion/hooks/usePageRecommendations';
 import { useEffectiveCustomRecipesDisclosure } from '@/companion/hooks/useEffectiveCustomRecipesDisclosure';
-import type { CompanionPreferences } from '@/companion/preferences';
+import type { CompanionPreferences, RecommendationSource } from '@/companion/preferences';
 import type { CustomRecipeData, FavoriteData, RecommendationStateSnapshot, RuntimeSets, ToggleBeverageFavorite, ToggleRecipeFavorite } from '@/companion/types';
 import {
   BeverageRecommendationRow,
@@ -41,6 +44,9 @@ export function ModRarePanel({
   favoriteError,
   preferences,
   active,
+  recommendationSource,
+  bridge,
+  specialBusinessActive,
   onPlaceChange,
   onFollowDetectedPlace,
   onRareCustomerChange,
@@ -63,6 +69,9 @@ export function ModRarePanel({
   favoriteError: string;
   preferences: CompanionPreferences;
   active: boolean;
+  recommendationSource: RecommendationSource;
+  bridge: WebRecommendationController;
+  specialBusinessActive: boolean;
   onPlaceChange: (place: PlaceName) => void;
   onFollowDetectedPlace: () => void;
   onRareCustomerChange: (customerId: number | null) => void;
@@ -117,8 +126,24 @@ export function ModRarePanel({
     selectedCustomer,
   ]);
 
+  const webEnabled = recommendationSource === 'web';
+  const webConnected = bridge.status?.state === 'connected';
+  const webRecommendations = useWebRareRecommendations({
+    enabled: active && webEnabled && !specialBusinessActive,
+    connected: webConnected,
+    request: bridge.request,
+    cancel: bridge.cancel,
+    customer: selectedCustomer,
+    foodTag,
+    beverageTag,
+    runtime,
+    runtimeSets,
+    data,
+    preferences,
+  });
+
   const recommendationPayload = useMemo(
-    () => (active && runtime && selectedCustomer && foodTag && beverageTag
+    () => (active && !webEnabled && runtime && selectedCustomer && foodTag && beverageTag
       ? {
         kind: 'rare' as const,
         runtime,
@@ -141,6 +166,7 @@ export function ModRarePanel({
       preferences,
       runtime,
       selectedCustomer,
+      webEnabled,
     ],
   );
   const pageRecommendations = usePageRecommendations(recommendationPayload);
@@ -158,6 +184,15 @@ export function ModRarePanel({
     foodTag,
     customRecipes,
   );
+  const webNotice = !webEnabled
+    ? ''
+    : !bridge.supported
+      ? '当前运行环境没有桌面桥接后端，无法连接网页。'
+      : specialBusinessActive
+        ? '特殊经营只支持内置算法，网页桥接仅用于普通稀客套餐。'
+        : !webConnected
+          ? `在线助手尚未连接：${describeBridgeState(bridge.status?.state ?? 'stopped')}。请在设置 → 推荐中点击“登录 / 授权”。`
+          : '';
 
   if (!runtime || !runtimeSets) return <RuntimeUnavailable />;
 
@@ -221,6 +256,30 @@ export function ModRarePanel({
             </div>
           )}
 
+          {webEnabled ? (
+            <ListPanel
+              title={`网页推荐套餐 (${webRecommendations.meals.length})`}
+              contentClassName={RECOMMENDATION_SCROLL_AREA}
+              gamepadScrollKey={`rare:${selectedCustomer.id}:${foodTag}:web-meals`}
+              gamepadScrollLabel={`${selectedCustomer.name}网页推荐套餐`}
+            >
+              {webNotice && <EmptyRow text={webNotice} />}
+              {!webNotice && webRecommendations.warning && (
+                <div className="border px-3 py-2 text-xs text-muted-foreground">
+                  {webRecommendations.warning}
+                </div>
+              )}
+              {!webNotice && (
+                <WebMealRecommendationList
+                  meals={webRecommendations.meals}
+                  pending={webRecommendations.pending}
+                  error={webRecommendations.error}
+                  emptyText="网页没有返回符合条件的套餐"
+                  gamepadOccurrenceKey={`rare:${selectedCustomer.id}:${foodTag}:web-meals`}
+                />
+              )}
+            </ListPanel>
+          ) : (
           <div className={DENSE_TWO_COLUMN_GRID}>
             <ListPanel
               title={`料理推荐 (${recipes.length})`}
@@ -288,8 +347,24 @@ export function ModRarePanel({
               </div>
             </ListPanel>
           </div>
+          )}
         </>
       )}
     </div>
   );
+}
+
+function describeBridgeState(state: string): string {
+  switch (state) {
+    case 'starting':
+      return '正在启动';
+    case 'listening':
+      return '等待网页连接';
+    case 'waiting-browser':
+      return '网页握手中';
+    case 'error':
+      return '服务错误';
+    default:
+      return '未启动';
+  }
 }
